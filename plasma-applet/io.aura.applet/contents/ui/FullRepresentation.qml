@@ -1,0 +1,703 @@
+/*
+    SPDX-License-Identifier: GPL-2.0-or-later
+*/
+import QtQuick
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import org.kde.plasma.components as PlasmaComponents3
+import org.kde.plasma.core as PlasmaCore
+import org.kde.plasma.extras as PlasmaExtras
+import org.kde.plasma.plasmoid
+
+PlasmaExtras.Representation {
+    id: rep
+
+    required property var plasmoidRoot
+
+    readonly property bool inPanel: [
+        PlasmaCore.Types.TopEdge,
+        PlasmaCore.Types.RightEdge,
+        PlasmaCore.Types.BottomEdge,
+        PlasmaCore.Types.LeftEdge
+    ].includes(Plasmoid.location)
+
+    readonly property var currentWp: plasmoidRoot.auraState ? plasmoidRoot.auraState.current_wallpaper : null
+    readonly property var activeThemeObj: plasmoidRoot.auraState ? plasmoidRoot.auraState.active_theme : null
+    readonly property var activeSteers: (activeThemeObj && activeThemeObj.steering_notes) ? activeThemeObj.steering_notes : []
+    readonly property int bodyPt: Math.max(12, Math.round(Kirigami.Theme.defaultFont.pointSize * 1.25))
+    readonly property int titlePt: bodyPt + 2
+    readonly property int metaPt: Math.max(11, bodyPt - 1)
+
+    readonly property real desiredHeight: {
+        const hdrH = rep.header ? rep.header.implicitHeight : 56;
+        const bodyH = rep.plasmoidRoot.showSettings ? settingsCol.implicitHeight : mainCol.implicitHeight;
+        return Math.ceil(hdrH + bodyH + Kirigami.Units.largeSpacing * 2);
+    }
+
+    property int nowTickSec: Math.floor(Date.now() / 1000)
+
+    Plasmoid.backgroundHints: inPanel ? PlasmaCore.Types.NoBackground : PlasmaCore.Types.DefaultBackground
+    collapseMarginsHint: true
+    Layout.minimumWidth: Kirigami.Units.gridUnit * 27
+    Layout.preferredWidth: Kirigami.Units.gridUnit * 29
+    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 50, desiredHeight)
+    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 50, desiredHeight)
+
+    Timer {
+        interval: 15000
+        repeat: true
+        running: rep.visible
+        onTriggered: rep.nowTickSec = Math.floor(Date.now() / 1000)
+    }
+
+    function countdownLabel() {
+        const st = plasmoidRoot.auraState;
+        if (!st) {
+            return "Connecting…";
+        }
+        if (st.paused) {
+            return "Paused";
+        }
+        const target = Number(st.next_rotation_at || 0);
+        const mins = Math.max(0, Math.floor((target - nowTickSec) / 60));
+        return mins > 0 ? ("Next in " + mins + "m") : "Rotating…";
+    }
+
+    function solarSubtitle() {
+        const st = plasmoidRoot.auraState;
+        if (!st || !st.solar) {
+            return "Waiting for aurad…";
+        }
+        const phase = String(st.solar.phase || "day");
+        const capPhase = phase.charAt(0).toUpperCase() + phase.slice(1);
+        const mode = st.solar.is_dark ? "Dark" : "Light";
+        const nextLbl = st.solar.next_transition_label ? (" · " + st.solar.next_transition_label) : "";
+        return capPhase + " · " + mode + nextLbl + " · " + countdownLabel();
+    }
+
+    function syncControlsFromState() {
+        const st = plasmoidRoot.auraState;
+        if (!st) {
+            return;
+        }
+        const tintIdx = ["off", "subtle", "balanced"].indexOf(String(st.tint_strength || "subtle").toLowerCase());
+        if (tintIdx >= 0 && tintCombo.currentIndex !== tintIdx) {
+            tintCombo.currentIndex = tintIdx;
+        }
+        const solarMode = (st.solar && st.solar.mode) ? String(st.solar.mode).toLowerCase() : "auto";
+        const solarIdx = ["auto", "light", "dark"].indexOf(solarMode);
+        if (solarIdx >= 0 && solarCombo.currentIndex !== solarIdx) {
+            solarCombo.currentIndex = solarIdx;
+        }
+    }
+
+    Connections {
+        target: rep.plasmoidRoot
+        function onAuraStateChanged() {
+            rep.syncControlsFromState();
+        }
+        function onAuraConfigChanged() {
+            const cfg = rep.plasmoidRoot.auraConfig || {};
+            if (cfg.interval_minutes !== undefined) {
+                intervalSpin.value = Number(cfg.interval_minutes);
+            }
+            if (cfg.fade_duration_ms !== undefined) {
+                fadeSpin.value = Number(cfg.fade_duration_ms);
+            }
+            if (cfg.local_wallpaper_dirs !== undefined) {
+                localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
+            }
+            ollamaCheck.checked = cfg.ollama_enabled !== false;
+            gtk4Check.checked = cfg.sync_gtk4_accent !== false;
+            alacrittyCheck.checked = !!cfg.sync_alacritty;
+            konsoleCheck.checked = !!cfg.sync_konsole;
+        }
+    }
+
+    header: PlasmaExtras.PlasmoidHeading {
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.mediumSpacing
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                PlasmaComponents3.Label {
+                    text: rep.plasmoidRoot.showSettings ? "Aura Settings" : "Aura"
+                    font.pointSize: rep.titlePt
+                    font.weight: Font.DemiBold
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: rep.solarSubtitle()
+                    font.pointSize: rep.metaPt
+                    opacity: 0.78
+                    elide: Text.ElideRight
+                }
+            }
+
+            PlasmaComponents3.ToolButton {
+                icon.name: rep.plasmoidRoot.showSettings ? "go-previous" : "configure"
+                text: rep.plasmoidRoot.showSettings ? "Back" : "Settings"
+                font.pointSize: rep.bodyPt
+                onClicked: {
+                    rep.plasmoidRoot.showSettings = !rep.plasmoidRoot.showSettings;
+                    if (rep.plasmoidRoot.showSettings) {
+                        rep.plasmoidRoot.fetchSettings();
+                    }
+                }
+            }
+        }
+    }
+
+    Item {
+        anchors.fill: parent
+
+        // ---- Main Controls View (full height, no scroll) ----
+        ColumnLayout {
+            id: mainCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Kirigami.Units.mediumSpacing
+            visible: !rep.plasmoidRoot.showSettings
+            spacing: Kirigami.Units.largeSpacing
+
+            // Wallpaper Preview Card
+            Rectangle {
+                id: previewFrame
+                Layout.fillWidth: true
+                Layout.preferredHeight: 230
+                radius: Kirigami.Units.cornerRadius
+                color: Qt.rgba(0.5, 0.5, 0.5, 0.12)
+                border.width: 1
+                border.color: Qt.rgba(0.5, 0.5, 0.5, 0.25)
+                clip: true
+
+                readonly property string imgPath: (rep.currentWp && rep.currentWp.path) ? ("file://" + rep.currentWp.path) : ""
+
+                Image {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    source: previewFrame.imgPath
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                    cache: false
+                    smooth: true
+                }
+
+                PlasmaComponents3.Label {
+                    anchors.centerIn: parent
+                    visible: previewFrame.imgPath === ""
+                    text: "Waiting for wallpaper…"
+                    font.pointSize: rep.bodyPt
+                    opacity: 0.7
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: Qt.rgba(0, 0, 0, 0.35)
+                    visible: rep.plasmoidRoot.busy
+
+                    PlasmaComponents3.BusyIndicator {
+                        anchors.centerIn: parent
+                        running: rep.plasmoidRoot.busy
+                    }
+                }
+            }
+
+            // Title + Attribution + Palette Swatches
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.mediumSpacing
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        text: (rep.currentWp && rep.currentWp.title) ? rep.currentWp.title : "No active wallpaper"
+                        font.pointSize: rep.titlePt
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        textFormat: Text.RichText
+                        font.pointSize: rep.metaPt
+                        opacity: 0.85
+                        elide: Text.ElideRight
+                        onLinkActivated: function(link) {
+                            Qt.openUrlExternally(link);
+                        }
+                        text: {
+                            const w = rep.currentWp;
+                            if (!w) {
+                                return "";
+                            }
+                            const author = w.author || w.source || "";
+                            const lic = w.license ? (" (" + w.license + ")") : "";
+                            if (w.source_url) {
+                                return "<a href='" + w.source_url + "'>" + author + " · " + w.source + "</a>" + lic;
+                            }
+                            return author + " · " + w.source + lic;
+                        }
+                    }
+                }
+
+                Row {
+                    spacing: 6
+                    Repeater {
+                        model: (rep.currentWp && rep.currentWp.palette && rep.currentWp.palette.swatches_hex) ? rep.currentWp.palette.swatches_hex.slice(0, 5) : []
+                        delegate: Rectangle {
+                            required property string modelData
+                            width: 16
+                            height: 16
+                            radius: 8
+                            color: modelData
+                            border.width: 1
+                            border.color: Qt.rgba(0.5, 0.5, 0.5, 0.45)
+                        }
+                    }
+                }
+            }
+
+            // Feedback Row (Thumbs Up / Thumbs Down + Optional Reason)
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    text: {
+                        const w = rep.currentWp;
+                        const up = w ? Number(w.upvotes || 0) : 0;
+                        return up > 0 ? ("👍 " + up) : "👍 Like";
+                    }
+                    onClicked: {
+                        rep.plasmoidRoot.postApi("/api/vote", {vote: 1, reason: reasonField.text.trim()}, false);
+                        reasonField.text = "";
+                    }
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    text: "👎"
+                    PlasmaComponents3.ToolTip.text: "Never show again & skip"
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    onClicked: {
+                        rep.plasmoidRoot.postApi("/api/vote", {vote: -1, reason: reasonField.text.trim()}, true);
+                        reasonField.text = "";
+                    }
+                }
+
+                PlasmaComponents3.TextField {
+                    id: reasonField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    placeholderText: "Why? (optional learning note)"
+                    onAccepted: {
+                        rep.plasmoidRoot.postApi("/api/vote", {vote: 1, reason: text.trim()}, false);
+                        text = "";
+                    }
+                }
+            }
+
+            // Steer Active Theme Input (keeps current theme)
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !rep.activeThemeObj || rep.activeThemeObj.kind !== "favorites"
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.TextField {
+                    id: steerField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    placeholderText: "Steer '" + (rep.activeThemeObj ? rep.activeThemeObj.name : "theme") + "': e.g. more snow peaks, no people..."
+                    onAccepted: {
+                        if (text.trim().length > 0) {
+                            rep.plasmoidRoot.postApi("/api/steer", {instruction: text.trim()}, true);
+                            text = "";
+                        }
+                    }
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    text: "Steer"
+                    onClicked: {
+                        if (steerField.text.trim().length > 0) {
+                            rep.plasmoidRoot.postApi("/api/steer", {instruction: steerField.text.trim()}, true);
+                            steerField.text = "";
+                        }
+                    }
+                }
+            }
+
+            // Active Steer Chips
+            Flow {
+                Layout.fillWidth: true
+                visible: rep.activeSteers.length > 0
+                spacing: Kirigami.Units.smallSpacing
+
+                Repeater {
+                    model: rep.activeSteers
+                    delegate: Rectangle {
+                        required property string modelData
+                        height: 30
+                        width: chipRow.implicitWidth + 12
+                        radius: 6
+                        color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.16)
+                        border.width: 1
+                        border.color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.45)
+
+                        Row {
+                            id: chipRow
+                            anchors.centerIn: parent
+                            spacing: 4
+
+                            PlasmaComponents3.Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "↳ " + modelData
+                                font.pointSize: rep.metaPt
+                            }
+
+                            PlasmaComponents3.ToolButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 22
+                                height: 22
+                                icon.name: "edit-delete-remove"
+                                PlasmaComponents3.ToolTip.text: "Remove steering note"
+                                PlasmaComponents3.ToolTip.visible: hovered
+                                onClicked: rep.plasmoidRoot.postApi("/api/clear_steer", {note: modelData}, false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Theme Prompt Input
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.TextField {
+                    id: themePromptField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    placeholderText: "New theme: skiing, cyberpunk, dogs..."
+                    onAccepted: {
+                        if (text.trim().length > 0) {
+                            rep.plasmoidRoot.postApi("/api/theme", {prompt: text.trim()}, true);
+                            text = "";
+                        }
+                    }
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 40
+                    font.pointSize: rep.bodyPt
+                    text: "Apply"
+                    onClicked: {
+                        if (themePromptField.text.trim().length > 0) {
+                            rep.plasmoidRoot.postApi("/api/theme", {prompt: themePromptField.text.trim()}, true);
+                            themePromptField.text = "";
+                        }
+                    }
+                }
+            }
+
+            // Theme Pills (★ Favorites, ✦ Discover, Custom Themes)
+            Flow {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                Repeater {
+                    model: rep.plasmoidRoot.auraState ? (rep.plasmoidRoot.auraState.themes || []) : []
+                    delegate: Row {
+                        required property var modelData
+                        spacing: 2
+
+                        PlasmaComponents3.Button {
+                            height: 36
+                            font.pointSize: rep.bodyPt
+                            checkable: true
+                            checked: !!modelData.is_active
+                            highlighted: !!modelData.is_active
+                            text: {
+                                if (modelData.kind === "favorites") {
+                                    return "★ " + modelData.name;
+                                }
+                                if (modelData.kind === "discover") {
+                                    return "✦ " + modelData.name;
+                                }
+                                return modelData.name;
+                            }
+                            onClicked: rep.plasmoidRoot.postApi("/api/theme", {prompt: modelData.slug}, true)
+                        }
+
+                        PlasmaComponents3.ToolButton {
+                            visible: modelData.kind === "custom"
+                            width: 28
+                            height: 36
+                            icon.name: "edit-delete-remove"
+                            PlasmaComponents3.ToolTip.text: "Delete '" + modelData.name + "'"
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            onClicked: rep.plasmoidRoot.postApi("/api/delete_theme", {slug: modelData.slug}, false)
+                        }
+                    }
+                }
+            }
+
+            // Notice / Error banner
+            PlasmaComponents3.Label {
+                Layout.fillWidth: true
+                visible: rep.plasmoidRoot.statusNotice !== ""
+                text: rep.plasmoidRoot.statusNotice
+                font.pointSize: rep.metaPt
+                color: Kirigami.Theme.neutralTextColor
+                wrapMode: Text.WordWrap
+            }
+
+            // Bottom Action Bar
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    icon.name: "go-next"
+                    text: "Next"
+                    onClicked: rep.plasmoidRoot.postApi("/api/next", {}, true)
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    icon.name: (rep.plasmoidRoot.auraState && rep.plasmoidRoot.auraState.paused) ? "media-playback-start" : "media-playback-pause"
+                    text: (rep.plasmoidRoot.auraState && rep.plasmoidRoot.auraState.paused) ? "Resume" : "Pause"
+                    onClicked: {
+                        const paused = !!(rep.plasmoidRoot.auraState && rep.plasmoidRoot.auraState.paused);
+                        rep.plasmoidRoot.postApi("/api/pause", {minutes: paused ? 0 : 60}, false);
+                    }
+                }
+
+                PlasmaComponents3.ComboBox {
+                    id: tintCombo
+                    Layout.preferredHeight: 38
+                    Layout.preferredWidth: 105
+                    font.pointSize: rep.bodyPt
+                    model: ["Off", "Subtle", "Balanced"]
+                    onActivated: function(idx) {
+                        const val = ["off", "subtle", "balanced"][idx];
+                        const cur = rep.plasmoidRoot.auraState ? String(rep.plasmoidRoot.auraState.tint_strength || "subtle") : "subtle";
+                        if (val && val !== cur) {
+                            rep.plasmoidRoot.postApi("/api/tint", {strength: val}, false);
+                        }
+                    }
+                }
+
+                PlasmaComponents3.ComboBox {
+                    id: solarCombo
+                    Layout.preferredHeight: 38
+                    Layout.preferredWidth: 105
+                    font.pointSize: rep.bodyPt
+                    model: ["Auto", "Light", "Dark"]
+                    onActivated: function(idx) {
+                        const val = ["auto", "light", "dark"][idx];
+                        const st = rep.plasmoidRoot.auraState;
+                        const cur = (st && st.solar && st.solar.mode) ? String(st.solar.mode) : "auto";
+                        if (val && val !== cur) {
+                            rep.plasmoidRoot.postApi("/api/solar", {mode: val}, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Inline Settings View (full height, no scroll) ----
+        ColumnLayout {
+            id: settingsCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Kirigami.Units.mediumSpacing
+            visible: rep.plasmoidRoot.showSettings
+            spacing: Kirigami.Units.mediumSpacing
+
+            Kirigami.FormLayout {
+                Layout.fillWidth: true
+
+                PlasmaComponents3.SpinBox {
+                    id: intervalSpin
+                    Kirigami.FormData.label: "Interval (min):"
+                    font.pointSize: rep.bodyPt
+                    from: 1
+                    to: 1440
+                    value: 60
+                }
+
+                PlasmaComponents3.SpinBox {
+                    id: fadeSpin
+                    Kirigami.FormData.label: "Fade (ms):"
+                    font.pointSize: rep.bodyPt
+                    from: 200
+                    to: 8000
+                    stepSize: 200
+                    value: 1800
+                }
+
+                PlasmaComponents3.TextField {
+                    id: localDirsField
+                    Kirigami.FormData.label: "Local folders:"
+                    Layout.fillWidth: true
+                    font.pointSize: rep.bodyPt
+                    placeholderText: "~/Pictures/Wallpapers"
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: ollamaCheck
+                    text: "Use local Ollama for smart queries"
+                    font.pointSize: rep.bodyPt
+                    checked: true
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: gtk4Check
+                    text: "Sync GTK4 accent CSS"
+                    font.pointSize: rep.bodyPt
+                    checked: true
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: alacrittyCheck
+                    text: "Write Alacritty color snippet"
+                    font.pointSize: rep.bodyPt
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: konsoleCheck
+                    text: "Write Konsole colorscheme"
+                    font.pointSize: rep.bodyPt
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Button {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    text: "Save Settings"
+                    onClicked: {
+                        const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+                        rep.plasmoidRoot.postApi("/api/config", {
+                            interval_minutes: intervalSpin.value,
+                            fade_duration_ms: fadeSpin.value,
+                            local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
+                            ollama_enabled: ollamaCheck.checked,
+                            sync_gtk4_accent: gtk4Check.checked,
+                            sync_alacritty: alacrittyCheck.checked,
+                            sync_konsole: konsoleCheck.checked
+                        }, false, function() {
+                            rep.plasmoidRoot.showSettings = false;
+                        });
+                    }
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    text: "Restore Desktop"
+                    onClicked: rep.plasmoidRoot.postApi("/api/restore", {}, false)
+                }
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+
+            PlasmaComponents3.Label {
+                text: "Optional Provider API Keys (KWallet)"
+                font.pointSize: rep.bodyPt
+                font.weight: Font.DemiBold
+            }
+
+            Repeater {
+                model: ["unsplash", "pexels", "pixabay", "wallhaven"]
+                delegate: RowLayout {
+                    required property string modelData
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    readonly property bool hasKey: {
+                        const list = rep.plasmoidRoot.providerList || [];
+                        for (let i = 0; i < list.length; i++) {
+                            if (list[i].name === modelData) {
+                                return !!list[i].has_key;
+                            }
+                        }
+                        return false;
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.preferredWidth: 96
+                        font.pointSize: rep.bodyPt
+                        text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
+                    }
+
+                    PlasmaComponents3.TextField {
+                        id: keyInput
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 36
+                        font.pointSize: rep.metaPt
+                        echoMode: TextInput.Password
+                        placeholderText: parent.hasKey ? "Stored in KWallet (enter to replace)" : "Optional API key"
+                    }
+
+                    PlasmaComponents3.Button {
+                        Layout.preferredHeight: 36
+                        font.pointSize: rep.metaPt
+                        text: "Save"
+                        onClicked: {
+                            if (keyInput.text.trim().length > 0) {
+                                rep.plasmoidRoot.postApi("/api/key", {provider: modelData, key: keyInput.text.trim()}, false, function(res) {
+                                    if (res && res.providers) {
+                                        rep.plasmoidRoot.providerList = res.providers;
+                                    }
+                                    keyInput.text = "";
+                                });
+                            }
+                        }
+                    }
+
+                    PlasmaComponents3.Button {
+                        Layout.preferredHeight: 36
+                        font.pointSize: rep.metaPt
+                        text: "Clear"
+                        onClicked: {
+                            rep.plasmoidRoot.postApi("/api/key", {provider: modelData, key: ""}, false, function(res) {
+                                if (res && res.providers) {
+                                    rep.plasmoidRoot.providerList = res.providers;
+                                }
+                                keyInput.text = "";
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,152 @@
+"""Configuration loading, validation, and TOML serialization for Aura."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+from aura.paths import ensure_dirs, get_paths
+
+VALID_TINT_STRENGTHS = ("off", "subtle", "balanced")
+VALID_SOLAR_MODES = ("auto", "light", "dark")
+
+
+@dataclass
+class AuraConfig:
+    """User-configurable runtime parameters for the Aura daemon and UI."""
+
+    interval_minutes: int = 60
+    fade_duration_ms: int = 1800
+    tint_strength: str = "subtle"
+    solar_mode: str = "auto"
+    fallback_lat: float = 43.65
+    fallback_lon: float = -79.38
+    dark_base_scheme: str = "BreezeDark"
+    light_base_scheme: str = "BreezeLight"
+    use_custom_fade_plugin: bool = True
+    sync_gtk4_accent: bool = True
+    sync_alacritty: bool = False
+    sync_konsole: bool = False
+    ollama_enabled: bool = True
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen3.5:9b"
+    ollama_keep_alive: str = "30s"
+    prefetch_target: int = 5
+    cache_max_mb: int = 500
+    replay_p_max: float = 0.35
+    replay_k: float = 6.0
+    replay_alpha: float = 0.8
+    replay_cooldown_hours: float = 48.0
+    replay_cooldown_min_seq: int = 18
+    replay_ramp_days: float = 14.0
+    pause_on_fullscreen: bool = True
+    pause_on_low_battery_pct: int = 20
+    api_port: int = 49731
+    local_wallpaper_dirs: list[str] = field(
+        default_factory=lambda: ["~/Pictures/Wallpapers"]
+    )
+    enabled_providers: list[str] = field(
+        default_factory=lambda: [
+            "wallhaven",
+            "openverse",
+            "unsplash",
+            "pexels",
+            "pixabay",
+            "wikimedia",
+            "local",
+        ]
+    )
+
+    def normalize(self) -> AuraConfig:
+        """Clamp and normalize enum and numeric fields to safe bounds."""
+        if self.tint_strength not in VALID_TINT_STRENGTHS:
+            self.tint_strength = "subtle"
+        if self.solar_mode not in VALID_SOLAR_MODES:
+            self.solar_mode = "auto"
+        self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
+        self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
+        self.prefetch_target = max(1, min(25, int(self.prefetch_target)))
+        self.cache_max_mb = max(50, min(20480, int(self.cache_max_mb)))
+        self.replay_p_max = max(0.0, min(0.8, float(self.replay_p_max)))
+        self.replay_k = max(0.5, float(self.replay_k))
+        self.replay_alpha = max(0.0, float(self.replay_alpha))
+        self.replay_cooldown_hours = max(0.0, float(self.replay_cooldown_hours))
+        self.replay_cooldown_min_seq = max(0, int(self.replay_cooldown_min_seq))
+        self.replay_ramp_days = max(1.0, float(self.replay_ramp_days))
+        self.pause_on_low_battery_pct = max(
+            0, min(95, int(self.pause_on_low_battery_pct))
+        )
+        self.api_port = max(1024, min(65535, int(self.api_port)))
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict representation."""
+        return asdict(self)
+
+    def apply_patch(self, patch: dict[str, Any]) -> AuraConfig:
+        """Apply a partial dictionary update onto known config fields."""
+        valid_fields = {f.name: f for f in fields(self)}
+        for key, value in patch.items():
+            if key not in valid_fields:
+                continue
+            current = getattr(self, key)
+            if isinstance(current, bool):
+                setattr(self, key, bool(value))
+            elif isinstance(current, int):
+                setattr(self, key, int(value))
+            elif isinstance(current, float):
+                setattr(self, key, float(value))
+            elif isinstance(current, list) and isinstance(value, list):
+                setattr(self, key, [str(item) for item in value])
+            elif isinstance(current, str):
+                setattr(self, key, str(value))
+        return self.normalize()
+
+
+def _toml_value(val: Any) -> str:
+    """Format a Python scalar or list of strings as TOML."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return f"{val:.6g}" if ("." in str(val) or "e" in str(val).lower()) else f"{val}.0"
+    if isinstance(val, str):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(val, list):
+        items = ", ".join(_toml_value(str(item)) for item in val)
+        return f"[{items}]"
+    raise TypeError(f"Unsupported TOML value type: {type(val)!r}")
+
+
+def save_config(config: AuraConfig, config_path: Path | None = None) -> Path:
+    """Persist AuraConfig cleanly as TOML without external serializer deps."""
+    paths = ensure_dirs()
+    target = config_path or paths.config_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    config.normalize()
+    lines = ["# Aura configuration (auto-generated defaults, safe to edit)"]
+    for f in fields(config):
+        lines.append(f"{f.name} = {_toml_value(getattr(config, f.name))}")
+    lines.append("")
+    tmp_path = target.with_suffix(".toml.tmp")
+    tmp_path.write_text("\n".join(lines), encoding="utf-8")
+    tmp_path.replace(target)
+    return target
+
+
+def load_config(config_path: Path | None = None) -> AuraConfig:
+    """Load AuraConfig from disk, creating default config.toml if absent."""
+    paths = ensure_dirs()
+    target = config_path or paths.config_file
+    cfg = AuraConfig()
+    if not target.exists():
+        save_config(cfg, target)
+        return cfg
+
+    raw = tomllib.loads(target.read_text(encoding="utf-8"))
+    cfg.apply_patch(raw)
+    return cfg

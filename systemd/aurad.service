@@ -1,0 +1,15 @@
+[Unit]
+Description=Aura sun-tracking adaptive wallpaper & subtle theme daemon
+After=plasma-workspace.target plasma-knighttimed.service graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aurad
+Restart=on-failure
+RestartSec=3
+Nice=10
+PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP
+
+[Install]
+WantedBy=graphical-session.target

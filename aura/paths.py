@@ -1,0 +1,89 @@
+"""XDG path helpers for Aura with environment variable overrides for testing."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class AuraPaths:
+    """Resolved filesystem paths for Aura state, cache, and configuration."""
+
+    config_dir: Path
+    config_file: Path
+    hooks_dir: Path
+    alacritty_theme_file: Path
+
+    data_dir: Path
+    db_path: Path
+    favorites_dir: Path
+    original_snapshot_path: Path
+
+    cache_dir: Path
+    wallpapers_cache_dir: Path
+    thumbs_cache_dir: Path
+
+    color_schemes_dir: Path
+    gtk4_dir: Path
+    konsole_dir: Path
+    plasma_wallpapers_dir: Path
+    assets_dir: Path
+
+
+def get_paths() -> AuraPaths:
+    """Resolve Aura paths using XDG defaults and AURA_* overrides."""
+    home = Path.home()
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache"))
+
+    config_dir = Path(os.environ.get("AURA_CONFIG_DIR") or (xdg_config / "aura"))
+    data_dir = Path(os.environ.get("AURA_DATA_DIR") or (xdg_data / "aura"))
+    cache_dir = Path(os.environ.get("AURA_CACHE_DIR") or (xdg_cache / "aura"))
+    color_schemes_dir = Path(
+        os.environ.get("AURA_COLOR_SCHEMES_DIR") or (xdg_data / "color-schemes")
+    )
+    gtk4_dir = Path(os.environ.get("AURA_GTK4_DIR") or (xdg_config / "gtk-4.0"))
+    konsole_dir = Path(os.environ.get("AURA_KONSOLE_DIR") or (xdg_data / "konsole"))
+    plasma_wallpapers_dir = Path(
+        os.environ.get("AURA_PLASMA_WALLPAPERS_DIR") or (xdg_data / "plasma" / "wallpapers")
+    )
+    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+
+    return AuraPaths(
+        config_dir=config_dir,
+        config_file=config_dir / "config.toml",
+        hooks_dir=config_dir / "hooks.d",
+        alacritty_theme_file=config_dir / "alacritty-theme.toml",
+        data_dir=data_dir,
+        db_path=data_dir / "state.db",
+        favorites_dir=data_dir / "favorites",
+        original_snapshot_path=data_dir / "original_desktop.json",
+        cache_dir=cache_dir,
+        wallpapers_cache_dir=cache_dir / "wallpapers",
+        thumbs_cache_dir=cache_dir / "thumbs",
+        color_schemes_dir=color_schemes_dir,
+        gtk4_dir=gtk4_dir,
+        konsole_dir=konsole_dir,
+        plasma_wallpapers_dir=plasma_wallpapers_dir,
+        assets_dir=assets_dir,
+    )
+
+
+def ensure_dirs(paths: AuraPaths | None = None) -> AuraPaths:
+    """Create all Aura-owned directories if they do not yet exist."""
+    resolved = paths or get_paths()
+    for directory in (
+        resolved.config_dir,
+        resolved.hooks_dir,
+        resolved.data_dir,
+        resolved.favorites_dir,
+        resolved.cache_dir,
+        resolved.wallpapers_cache_dir,
+        resolved.thumbs_cache_dir,
+        resolved.color_schemes_dir,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+    return resolved

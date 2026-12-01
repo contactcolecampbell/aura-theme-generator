@@ -1,0 +1,1089 @@
+"""SQLite state store for Aura themes, wallpapers, feedback, bans, and history."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from aura.paths import ensure_dirs, get_paths
+
+MASK64 = (1 << 64) - 1
+SIGN64 = 1 << 63
+
+
+def to_signed_int64(val: int) -> int:
+    """Convert an unsigned 64-bit integer to signed 64-bit for SQLite INTEGER."""
+    masked = val & MASK64
+    return masked - (1 << 64) if masked >= SIGN64 else masked
+
+
+def to_unsigned_int64(val: int) -> int:
+    """Convert a signed SQLite 64-bit integer back to unsigned 64-bit."""
+    return val & MASK64
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    """Compute bit-level Hamming distance between two 64-bit perceptual hashes."""
+    return ((a ^ b) & MASK64).bit_count()
+
+
+def slugify(text: str) -> str:
+    """Create a URL/CLI-safe theme slug from an arbitrary prompt string."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return slug[:48] or "custom-theme"
+
+
+class AuraDB:
+    """Thread-safe/single-writer SQLite persistence layer for Aura."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        paths = ensure_dirs()
+        self.db_path = db_path or paths.db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA foreign_keys=ON;")
+        self._init_schema()
+        self._seed_defaults()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        self.conn.close()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS themes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('custom', 'favorites', 'discover')),
+                prompt TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                queries_json TEXT NOT NULL DEFAULT '{}',
+                taste_profile_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wallpapers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                phash INTEGER,
+                title TEXT DEFAULT '',
+                author TEXT DEFAULT '',
+                author_url TEXT DEFAULT '',
+                source_url TEXT DEFAULT '',
+                license TEXT DEFAULT '',
+                url_full TEXT NOT NULL,
+                url_thumb TEXT DEFAULT '',
+                width INTEGER DEFAULT 0,
+                height INTEGER DEFAULT 0,
+                local_path TEXT,
+                favorite_path TEXT,
+                mean_luma REAL,
+                saturation REAL,
+                busyness REAL,
+                dominant_hue REAL,
+                palette_json TEXT NOT NULL DEFAULT '{}',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK(status IN ('queued', 'shown', 'favorite', 'banned')),
+                upvotes INTEGER NOT NULL DEFAULT 0,
+                show_count INTEGER NOT NULL DEFAULT 0,
+                last_shown_at REAL,
+                last_shown_seq INTEGER,
+                last_upvoted_seq INTEGER,
+                last_upvoted_at REAL,
+                created_at REAL NOT NULL,
+                UNIQUE(source, external_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_wallpapers_status ON wallpapers(status);
+            CREATE INDEX IF NOT EXISTS idx_wallpapers_phash ON wallpapers(phash);
+
+            CREATE TABLE IF NOT EXISTS wallpaper_themes (
+                wallpaper_id INTEGER NOT NULL REFERENCES wallpapers(id) ON DELETE CASCADE,
+                theme_id INTEGER NOT NULL REFERENCES themes(id) ON DELETE CASCADE,
+                solar_phase TEXT NOT NULL CHECK(solar_phase IN ('dawn', 'day', 'dusk', 'night')),
+                match_score REAL NOT NULL DEFAULT 0.0,
+                PRIMARY KEY (wallpaper_id, theme_id, solar_phase)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_wt_theme_phase
+                ON wallpaper_themes(theme_id, solar_phase, match_score DESC);
+
+            CREATE TABLE IF NOT EXISTS feedback_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wallpaper_id INTEGER NOT NULL REFERENCES wallpapers(id) ON DELETE CASCADE,
+                theme_id INTEGER REFERENCES themes(id) ON DELETE SET NULL,
+                vote INTEGER NOT NULL CHECK(vote IN (1, -1)),
+                reason_text TEXT NOT NULL DEFAULT '',
+                solar_phase TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS history_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                wallpaper_id INTEGER NOT NULL REFERENCES wallpapers(id) ON DELETE CASCADE,
+                theme_id INTEGER REFERENCES themes(id) ON DELETE SET NULL,
+                solar_phase TEXT NOT NULL,
+                was_replay INTEGER NOT NULL DEFAULT 0,
+                shown_at REAL NOT NULL,
+                skipped_early INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS banned_phashes (
+                phash INTEGER PRIMARY KEY,
+                wallpaper_id INTEGER,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    def _seed_defaults(self) -> None:
+        now = time.time()
+        with self.conn:
+            for slug, name, kind, prompt in (
+                (
+                    "favorites",
+                    "Favorites",
+                    "favorites",
+                    "Cycle only favorited wallpapers",
+                ),
+                (
+                    "discover",
+                    "Discover",
+                    "discover",
+                    "All new wallpapers inspired by your favorites",
+                ),
+            ):
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO themes
+                        (slug, name, kind, prompt, is_active, queries_json, taste_profile_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 0, '{}', '{}', ?, ?)
+                    """,
+                    (slug, name, kind, prompt, now, now),
+                )
+
+            active_row = self.conn.execute(
+                "SELECT id FROM themes WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            if active_row is None:
+                existing_mountains = self.conn.execute(
+                    "SELECT id FROM themes WHERE slug = 'mountains'"
+                ).fetchone()
+                if existing_mountains is None:
+                    self.conn.execute(
+                        """
+                        INSERT INTO themes
+                            (slug, name, kind, prompt, is_active, queries_json, taste_profile_json, created_at, updated_at)
+                        VALUES (?, ?, 'custom', ?, 1, '{}', '{}', ?, ?)
+                        """,
+                        (
+                            "mountains",
+                            "Mountains",
+                            "alpine mountains",
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE themes SET is_active = 1 WHERE id = ?",
+                        (existing_mountains["id"],),
+                    )
+
+            for key, default_val in (
+                ("current_seq", "0"),
+                ("current_wallpaper_id", ""),
+                ("paused_until", "0"),
+                ("active_scheme_slot", "A"),
+                ("global_taste_json", "{}"),
+            ):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                    (key, default_val),
+                )
+
+    # ---- Meta helpers ----
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(value)),
+            )
+
+    def get_current_seq(self) -> int:
+        val = self.get_meta("current_seq", "0")
+        try:
+            return int(val)
+        except ValueError:
+            return 0
+
+    def get_current_wallpaper(self) -> dict[str, Any] | None:
+        raw_id = self.get_meta("current_wallpaper_id", "")
+        if not raw_id:
+            return None
+        try:
+            wp_id = int(raw_id)
+        except ValueError:
+            return None
+        return self.get_wallpaper(wp_id)
+
+    def get_global_taste(self) -> dict[str, Any]:
+        raw = self.get_meta("global_taste_json", "{}")
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def set_global_taste(self, profile: dict[str, Any]) -> None:
+        self.set_meta("global_taste_json", json.dumps(profile))
+
+    # ---- Theme management ----
+
+    @staticmethod
+    def _row_to_theme(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["is_active"] = bool(d["is_active"])
+        try:
+            d["queries"] = json.loads(d.pop("queries_json") or "{}")
+        except json.JSONDecodeError:
+            d["queries"] = {}
+        try:
+            d["taste_profile"] = json.loads(d.pop("taste_profile_json") or "{}")
+        except json.JSONDecodeError:
+            d["taste_profile"] = {}
+        return d
+
+    def get_active_theme(self) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT * FROM themes WHERE is_active = 1 LIMIT 1"
+        ).fetchone()
+        if row is None:
+            row = self.conn.execute(
+                "SELECT * FROM themes ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE themes SET is_active = 1 WHERE id = ?", (row["id"],)
+                    )
+        theme = self._row_to_theme(row)
+        assert theme is not None
+        return theme
+
+    def get_theme(self, identifier: int | str) -> dict[str, Any] | None:
+        if isinstance(identifier, int):
+            row = self.conn.execute(
+                "SELECT * FROM themes WHERE id = ?", (identifier,)
+            ).fetchone()
+        else:
+            key = identifier.strip()
+            slug_key = slugify(key)
+            row = self.conn.execute(
+                "SELECT * FROM themes WHERE lower(slug) = lower(?) OR lower(name) = lower(?) OR lower(slug) = lower(?) LIMIT 1",
+                (key, key, slug_key),
+            ).fetchone()
+        return self._row_to_theme(row)
+
+    def list_themes(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM themes
+            ORDER BY
+                CASE kind WHEN 'favorites' THEN 0 WHEN 'discover' THEN 1 ELSE 2 END,
+                updated_at DESC
+            """
+        ).fetchall()
+        return [self._row_to_theme(r) for r in rows if r is not None]
+
+    def create_or_activate_theme(
+        self,
+        prompt_or_slug: str,
+        *,
+        queries: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Activate an existing theme or create a new custom theme from a prompt.
+
+        Returns (theme_dict, created_new).
+        """
+        ts = now if now is not None else time.time()
+        cleaned = prompt_or_slug.strip()
+        if not cleaned:
+            return self.get_active_theme(), False
+
+        existing = self.get_theme(cleaned)
+        if existing is not None:
+            with self.conn:
+                self.conn.execute("UPDATE themes SET is_active = 0")
+                self.conn.execute(
+                    "UPDATE themes SET is_active = 1, updated_at = ? WHERE id = ?",
+                    (ts, existing["id"]),
+                )
+            refreshed = self.get_theme(existing["id"])
+            assert refreshed is not None
+            return refreshed, False
+
+        base_slug = slugify(cleaned)
+        slug = base_slug
+        suffix = 2
+        while (
+            self.conn.execute(
+                "SELECT 1 FROM themes WHERE slug = ?", (slug,)
+            ).fetchone()
+            is not None
+        ):
+            slug = f"{base_slug[:42]}-{suffix}"
+            suffix += 1
+
+        display_name = cleaned if len(cleaned) <= 32 else cleaned[:29].rstrip() + "..."
+        if cleaned == cleaned.lower():
+            display_name = display_name.title()
+
+        with self.conn:
+            self.conn.execute("UPDATE themes SET is_active = 0")
+            cur = self.conn.execute(
+                """
+                INSERT INTO themes
+                    (slug, name, kind, prompt, is_active, queries_json, taste_profile_json, created_at, updated_at)
+                VALUES (?, ?, 'custom', ?, 1, ?, '{}', ?, ?)
+                """,
+                (
+                    slug,
+                    display_name,
+                    cleaned,
+                    json.dumps(queries or {}),
+                    ts,
+                    ts,
+                ),
+            )
+            new_id = int(cur.lastrowid)
+        created = self.get_theme(new_id)
+        assert created is not None
+        return created, True
+
+    def activate_theme_by_slug_or_id(
+        self, identifier: int | str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        theme = self.get_theme(identifier)
+        if theme is None:
+            return None
+        ts = now if now is not None else time.time()
+        with self.conn:
+            self.conn.execute("UPDATE themes SET is_active = 0")
+            self.conn.execute(
+                "UPDATE themes SET is_active = 1, updated_at = ? WHERE id = ?",
+                (ts, theme["id"]),
+            )
+        return self.get_theme(theme["id"])
+
+    def update_theme_queries(
+        self, theme_id: int, queries: dict[str, Any], *, now: float | None = None
+    ) -> None:
+        ts = now if now is not None else time.time()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE themes SET queries_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(queries), ts, theme_id),
+            )
+
+    def update_theme_taste(
+        self, theme_id: int, taste_profile: dict[str, Any], *, now: float | None = None
+    ) -> None:
+        ts = now if now is not None else time.time()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE themes SET taste_profile_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(taste_profile), ts, theme_id),
+            )
+
+    def delete_custom_theme(self, identifier: int | str) -> bool:
+        theme = self.get_theme(identifier)
+        if theme is None or theme["kind"] != "custom":
+            return False
+        was_active = theme["is_active"]
+        with self.conn:
+            self.conn.execute("DELETE FROM themes WHERE id = ?", (theme["id"],))
+            if was_active:
+                fallback = self.conn.execute(
+                    "SELECT id FROM themes WHERE kind = 'custom' ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+                if fallback is None:
+                    fallback = self.conn.execute(
+                        "SELECT id FROM themes WHERE slug = 'discover' LIMIT 1"
+                    ).fetchone()
+                if fallback is not None:
+                    self.conn.execute(
+                        "UPDATE themes SET is_active = 1 WHERE id = ?", (fallback["id"],)
+                    )
+        return True
+
+    # ---- Wallpaper & Ban checks ----
+
+    @staticmethod
+    def _row_to_wallpaper(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["palette"] = json.loads(d.pop("palette_json") or "{}")
+        except json.JSONDecodeError:
+            d["palette"] = {}
+        try:
+            d["tags"] = json.loads(d.pop("tags_json") or "[]")
+        except json.JSONDecodeError:
+            d["tags"] = []
+        return d
+
+    def get_wallpaper(self, wallpaper_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM wallpapers WHERE id = ?", (wallpaper_id,)
+        ).fetchone()
+        return self._row_to_wallpaper(row)
+
+    def get_wallpaper_by_external(
+        self, source: str, external_id: str
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM wallpapers WHERE source = ? AND external_id = ?",
+            (source, external_id),
+        ).fetchone()
+        return self._row_to_wallpaper(row)
+
+    def is_external_banned(self, source: str, external_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM wallpapers WHERE source = ? AND external_id = ? AND status = 'banned'",
+            (source, external_id),
+        ).fetchone()
+        return row is not None
+
+    def is_external_seen(self, source: str, external_id: str) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM wallpapers
+            WHERE source = ? AND external_id = ?
+              AND (show_count > 0 OR status IN ('shown', 'favorite', 'banned'))
+            """,
+            (source, external_id),
+        ).fetchone()
+        return row is not None
+
+    def is_phash_banned(self, phash: int | None, max_hamming: int = 6) -> bool:
+        if phash is None:
+            return False
+        target = to_unsigned_int64(phash)
+        rows = self.conn.execute("SELECT phash FROM banned_phashes").fetchall()
+        for row in rows:
+            if hamming_distance64(target, to_unsigned_int64(row["phash"])) <= max_hamming:
+                return True
+        return False
+
+    def is_phash_seen(self, phash: int | None, max_hamming: int = 8) -> bool:
+        if phash is None:
+            return False
+        target = to_unsigned_int64(phash)
+        rows = self.conn.execute(
+            """
+            SELECT phash FROM wallpapers
+            WHERE phash IS NOT NULL
+              AND (show_count > 0 OR status IN ('shown', 'favorite', 'banned'))
+            """
+        ).fetchall()
+        for row in rows:
+            if hamming_distance64(target, to_unsigned_int64(row["phash"])) <= max_hamming:
+                return True
+        return False
+
+    def upsert_wallpaper(
+        self,
+        *,
+        source: str,
+        external_id: str,
+        url_full: str,
+        url_thumb: str = "",
+        title: str = "",
+        author: str = "",
+        author_url: str = "",
+        source_url: str = "",
+        license_name: str = "",
+        width: int = 0,
+        height: int = 0,
+        phash: int | None = None,
+        local_path: str | None = None,
+        mean_luma: float | None = None,
+        saturation: float | None = None,
+        busyness: float | None = None,
+        dominant_hue: float | None = None,
+        palette: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Insert or update a wallpaper without overwriting existing status/upvotes/bans."""
+        ts = now if now is not None else time.time()
+        signed_phash = to_signed_int64(phash) if phash is not None else None
+        palette_json = json.dumps(palette or {})
+        tags_json = json.dumps([str(t) for t in (tags or [])])
+
+        with self.conn:
+            existing = self.conn.execute(
+                "SELECT id FROM wallpapers WHERE source = ? AND external_id = ?",
+                (source, external_id),
+            ).fetchone()
+            if existing is None:
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO wallpapers (
+                        source, external_id, phash, title, author, author_url, source_url,
+                        license, url_full, url_thumb, width, height, local_path,
+                        mean_luma, saturation, busyness, dominant_hue,
+                        palette_json, tags_json, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+                    """,
+                    (
+                        source,
+                        external_id,
+                        signed_phash,
+                        title,
+                        author,
+                        author_url,
+                        source_url,
+                        license_name,
+                        url_full,
+                        url_thumb,
+                        width,
+                        height,
+                        local_path,
+                        mean_luma,
+                        saturation,
+                        busyness,
+                        dominant_hue,
+                        palette_json,
+                        tags_json,
+                        ts,
+                    ),
+                )
+                wp_id = int(cur.lastrowid)
+            else:
+                wp_id = int(existing["id"])
+                self.conn.execute(
+                    """
+                    UPDATE wallpapers SET
+                        phash = COALESCE(?, phash),
+                        title = CASE WHEN ? != '' THEN ? ELSE title END,
+                        author = CASE WHEN ? != '' THEN ? ELSE author END,
+                        author_url = CASE WHEN ? != '' THEN ? ELSE author_url END,
+                        source_url = CASE WHEN ? != '' THEN ? ELSE source_url END,
+                        license = CASE WHEN ? != '' THEN ? ELSE license END,
+                        url_full = CASE WHEN ? != '' THEN ? ELSE url_full END,
+                        url_thumb = CASE WHEN ? != '' THEN ? ELSE url_thumb END,
+                        width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                        height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                        local_path = COALESCE(?, local_path),
+                        mean_luma = COALESCE(?, mean_luma),
+                        saturation = COALESCE(?, saturation),
+                        busyness = COALESCE(?, busyness),
+                        dominant_hue = COALESCE(?, dominant_hue),
+                        palette_json = CASE WHEN ? != '{}' THEN ? ELSE palette_json END,
+                        tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END
+                    WHERE id = ?
+                    """,
+                    (
+                        signed_phash,
+                        title, title,
+                        author, author,
+                        author_url, author_url,
+                        source_url, source_url,
+                        license_name, license_name,
+                        url_full, url_full,
+                        url_thumb, url_thumb,
+                        width, width,
+                        height, height,
+                        local_path,
+                        mean_luma,
+                        saturation,
+                        busyness,
+                        dominant_hue,
+                        palette_json, palette_json,
+                        tags_json, tags_json,
+                        wp_id,
+                    ),
+                )
+        wp = self.get_wallpaper(wp_id)
+        assert wp is not None
+        return wp
+
+    def update_wallpaper_analysis(
+        self,
+        wallpaper_id: int,
+        *,
+        local_path: str | None = None,
+        phash: int | None = None,
+        mean_luma: float | None = None,
+        saturation: float | None = None,
+        busyness: float | None = None,
+        dominant_hue: float | None = None,
+        palette: dict[str, Any] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        signed_phash = to_signed_int64(phash) if phash is not None else None
+        palette_json = json.dumps(palette) if palette is not None else None
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE wallpapers SET
+                    local_path = COALESCE(?, local_path),
+                    phash = COALESCE(?, phash),
+                    mean_luma = COALESCE(?, mean_luma),
+                    saturation = COALESCE(?, saturation),
+                    busyness = COALESCE(?, busyness),
+                    dominant_hue = COALESCE(?, dominant_hue),
+                    palette_json = COALESCE(?, palette_json),
+                    width = COALESCE(?, width),
+                    height = COALESCE(?, height)
+                WHERE id = ?
+                """,
+                (
+                    local_path,
+                    signed_phash,
+                    mean_luma,
+                    saturation,
+                    busyness,
+                    dominant_hue,
+                    palette_json,
+                    width,
+                    height,
+                    wallpaper_id,
+                ),
+            )
+
+    def clear_local_path(self, wallpaper_id: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE wallpapers SET local_path = NULL WHERE id = ?",
+                (wallpaper_id,),
+            )
+
+    def link_wallpaper_theme(
+        self,
+        wallpaper_id: int,
+        theme_id: int,
+        solar_phase: str,
+        match_score: float,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO wallpaper_themes (wallpaper_id, theme_id, solar_phase, match_score)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(wallpaper_id, theme_id, solar_phase)
+                DO UPDATE SET match_score = excluded.match_score
+                """,
+                (wallpaper_id, theme_id, solar_phase, float(match_score)),
+            )
+
+    # ---- Show / Feedback transactions ----
+
+    def record_show(
+        self,
+        wallpaper_id: int,
+        theme_id: int | None,
+        solar_phase: str,
+        *,
+        was_replay: bool = False,
+        skipped_early: bool = False,
+        now: float | None = None,
+    ) -> int:
+        ts = now if now is not None else time.time()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO history_log (wallpaper_id, theme_id, solar_phase, was_replay, shown_at, skipped_early)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    wallpaper_id,
+                    theme_id,
+                    solar_phase,
+                    1 if was_replay else 0,
+                    ts,
+                    1 if skipped_early else 0,
+                ),
+            )
+            seq = int(cur.lastrowid)
+            self.conn.execute(
+                """
+                UPDATE wallpapers SET
+                    status = CASE WHEN status = 'queued' THEN 'shown' ELSE status END,
+                    show_count = show_count + 1,
+                    last_shown_at = ?,
+                    last_shown_seq = ?
+                WHERE id = ?
+                """,
+                (ts, seq, wallpaper_id),
+            )
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('current_seq', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(seq),),
+            )
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('current_wallpaper_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(wallpaper_id),),
+            )
+        return seq
+
+    def record_upvote(
+        self,
+        wallpaper_id: int,
+        theme_id: int | None,
+        solar_phase: str,
+        *,
+        reason: str = "",
+        favorite_path: str | None = None,
+        current_seq: int | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        """Record a thumbs-up vote.
+
+        Enforces at most one counted upvote per appearance (last_upvoted_seq != seq).
+        If the user votes again during the same appearance solely to attach a written
+        reason, saves the reason without inflating upvotes.
+        """
+        ts = now if now is not None else time.time()
+        cleaned_reason = reason.strip()
+        seq = current_seq if current_seq is not None else self.get_current_seq()
+
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT upvotes, last_upvoted_seq, status, favorite_path FROM wallpapers WHERE id = ?",
+                (wallpaper_id,),
+            ).fetchone()
+            if row is None:
+                return False, 0
+
+            if row["status"] == "banned":
+                return False, int(row["upvotes"])
+
+            already_voted_this_seq = (
+                row["last_upvoted_seq"] is not None
+                and int(row["last_upvoted_seq"]) == seq
+                and seq > 0
+            )
+            if already_voted_this_seq:
+                if cleaned_reason:
+                    last_fb = self.conn.execute(
+                        """
+                        SELECT id FROM feedback_events
+                        WHERE wallpaper_id = ? AND vote = 1
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (wallpaper_id,),
+                    ).fetchone()
+                    if last_fb is not None:
+                        self.conn.execute(
+                            "UPDATE feedback_events SET reason_text = ? WHERE id = ?",
+                            (cleaned_reason, last_fb["id"]),
+                        )
+                    else:
+                        self.conn.execute(
+                            """
+                            INSERT INTO feedback_events (wallpaper_id, theme_id, vote, reason_text, solar_phase, created_at)
+                            VALUES (?, ?, 1, ?, ?, ?)
+                            """,
+                            (wallpaper_id, theme_id, cleaned_reason, solar_phase, ts),
+                        )
+                if favorite_path and not row["favorite_path"]:
+                    self.conn.execute(
+                        "UPDATE wallpapers SET favorite_path = ? WHERE id = ?",
+                        (favorite_path, wallpaper_id),
+                    )
+                return False, int(row["upvotes"])
+
+            new_upvotes = int(row["upvotes"]) + 1
+            self.conn.execute(
+                """
+                UPDATE wallpapers SET
+                    status = 'favorite',
+                    upvotes = ?,
+                    favorite_path = COALESCE(?, favorite_path),
+                    last_upvoted_seq = ?,
+                    last_upvoted_at = ?
+                WHERE id = ?
+                """,
+                (new_upvotes, favorite_path, seq, ts, wallpaper_id),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO feedback_events (wallpaper_id, theme_id, vote, reason_text, solar_phase, created_at)
+                VALUES (?, ?, 1, ?, ?, ?)
+                """,
+                (wallpaper_id, theme_id, cleaned_reason, solar_phase, ts),
+            )
+        return True, new_upvotes
+
+    def record_downvote(
+        self,
+        wallpaper_id: int,
+        theme_id: int | None,
+        solar_phase: str,
+        *,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Permanently ban a wallpaper and its perceptual hash across all themes."""
+        ts = now if now is not None else time.time()
+        cleaned_reason = reason.strip()
+        wp = self.get_wallpaper(wallpaper_id)
+        if wp is None:
+            return None
+
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE wallpapers SET
+                    status = 'banned',
+                    local_path = NULL,
+                    favorite_path = NULL
+                WHERE id = ?
+                """,
+                (wallpaper_id,),
+            )
+            if wp["phash"] is not None:
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO banned_phashes (phash, wallpaper_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (to_signed_int64(int(wp["phash"])), wallpaper_id, ts),
+                )
+            self.conn.execute(
+                """
+                INSERT INTO feedback_events (wallpaper_id, theme_id, vote, reason_text, solar_phase, created_at)
+                VALUES (?, ?, -1, ?, ?, ?)
+                """,
+                (wallpaper_id, theme_id, cleaned_reason, solar_phase, ts),
+            )
+        return wp
+
+    # ---- Query helpers for recommender & UI ----
+
+    def clear_theme_queue(self, theme_id: int) -> int:
+        """Delete unshown queued links for a theme so steered searches fetch fresh results."""
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                DELETE FROM wallpaper_themes
+                WHERE theme_id = ?
+                  AND wallpaper_id IN (SELECT id FROM wallpapers WHERE status = 'queued')
+                """,
+                (theme_id,),
+            )
+            return int(cur.rowcount or 0)
+
+    def get_queued_candidates(
+        self,
+        theme_id: int,
+        solar_phase: str,
+        *,
+        require_unseen: bool = False,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        unseen_clause = (
+            "AND w.show_count = 0 AND w.status = 'queued'"
+            if require_unseen
+            else "AND w.status = 'queued'"
+        )
+        rows = self.conn.execute(
+            f"""
+            SELECT w.*, wt.match_score, wt.solar_phase AS matched_phase
+            FROM wallpapers w
+            JOIN wallpaper_themes wt ON wt.wallpaper_id = w.id
+            WHERE wt.theme_id = ?
+              AND wt.solar_phase = ?
+              {unseen_clause}
+            ORDER BY wt.match_score DESC, w.created_at DESC
+            LIMIT ?
+            """,
+            (theme_id, solar_phase, limit),
+        ).fetchall()
+        results = []
+        for r in rows:
+            item = self._row_to_wallpaper(r)
+            if item is not None:
+                results.append(item)
+        return results
+
+    def get_all_favorites(self, theme_id: int | None = None) -> list[dict[str, Any]]:
+        if theme_id is None:
+            rows = self.conn.execute(
+                """
+                SELECT w.*
+                FROM wallpapers w
+                WHERE w.status = 'favorite'
+                ORDER BY w.upvotes DESC, COALESCE(w.last_shown_at, 0) ASC
+                """
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT w.*
+                FROM wallpapers w
+                JOIN wallpaper_themes wt ON wt.wallpaper_id = w.id
+                WHERE w.status = 'favorite'
+                  AND wt.theme_id = ?
+                ORDER BY w.upvotes DESC, COALESCE(w.last_shown_at, 0) ASC
+                """,
+                (theme_id,),
+            ).fetchall()
+        return [wp for r in rows if (wp := self._row_to_wallpaper(r)) is not None]
+
+    def get_favorite_phases(self, wallpaper_id: int) -> set[str]:
+        rows = self.conn.execute(
+            "SELECT DISTINCT solar_phase FROM wallpaper_themes WHERE wallpaper_id = ?",
+            (wallpaper_id,),
+        ).fetchall()
+        return {str(r["solar_phase"]) for r in rows}
+
+    def get_recent_history(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT h.seq, h.wallpaper_id, h.theme_id, h.solar_phase, h.was_replay,
+                   h.shown_at, h.skipped_early,
+                   w.title, w.author, w.source, w.status, w.upvotes,
+                   t.name AS theme_name, t.slug AS theme_slug
+            FROM history_log h
+            LEFT JOIN wallpapers w ON w.id = h.wallpaper_id
+            LEFT JOIN themes t ON t.id = h.theme_id
+            ORDER BY h.seq DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_last_history_entry(self) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM history_log ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_recent_feedback(
+        self, theme_id: int | None = None, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        if theme_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT f.*, w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
+                       w.tags_json, w.title, w.source
+                FROM feedback_events f
+                JOIN wallpapers w ON w.id = f.wallpaper_id
+                WHERE f.theme_id = ?
+                ORDER BY f.created_at DESC
+                LIMIT ?
+                """,
+                (theme_id, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT f.*, w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
+                       w.tags_json, w.title, w.source
+                FROM feedback_events f
+                JOIN wallpapers w ON w.id = f.wallpaper_id
+                ORDER BY f.created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["tags"] = json.loads(d.pop("tags_json") or "[]")
+            except json.JSONDecodeError:
+                d["tags"] = []
+            items.append(d)
+        return items
+
+    def get_feedback_visual_samples(self, theme_id: int | None = None) -> list[dict[str, Any]]:
+        """Return visual feature vectors for upvoted/downvoted wallpapers."""
+        if theme_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT w.id, w.status, w.upvotes, w.mean_luma, w.saturation,
+                       w.busyness, w.dominant_hue, w.tags_json, f.vote
+                FROM feedback_events f
+                JOIN wallpapers w ON w.id = f.wallpaper_id
+                WHERE f.theme_id = ? AND w.mean_luma IS NOT NULL
+                """,
+                (theme_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT w.id, w.status, w.upvotes, w.mean_luma, w.saturation,
+                       w.busyness, w.dominant_hue, w.tags_json, f.vote
+                FROM feedback_events f
+                JOIN wallpapers w ON w.id = f.wallpaper_id
+                WHERE w.mean_luma IS NOT NULL
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["tags"] = json.loads(d.pop("tags_json") or "[]")
+            except json.JSONDecodeError:
+                d["tags"] = []
+            out.append(d)
+        return out
+
+    def get_cached_wallpapers_for_eviction(self, exclude_id: int | None = None) -> list[dict[str, Any]]:
+        """List non-favorite cached wallpapers ordered oldest-shown first for LRU cleanup."""
+        rows = self.conn.execute(
+            """
+            SELECT id, local_path, last_shown_at, created_at
+            FROM wallpapers
+            WHERE local_path IS NOT NULL
+              AND status != 'favorite'
+              AND (? IS NULL OR id != ?)
+            ORDER BY COALESCE(last_shown_at, created_at) ASC
+            """,
+            (exclude_id, exclude_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_favorites(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM wallpapers WHERE status = 'favorite'"
+        ).fetchone()
+        return int(row["c"]) if row else 0

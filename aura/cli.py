@@ -1,0 +1,236 @@
+"""CLI client (`aura`) talking to `io.aura.Daemon` over session D-Bus."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import sys
+from datetime import datetime
+from typing import Any
+
+from dbus_fast.aio import MessageBus
+
+DBUS_NAME = "io.aura.Daemon"
+DBUS_PATH = "/io/aura/Daemon"
+DBUS_IFACE = "io.aura.Daemon"
+
+
+async def _call_daemon(method_name: str, *args: Any) -> Any:
+    bus = await MessageBus().connect()
+    try:
+        intro = await bus.introspect(DBUS_NAME, DBUS_PATH)
+        obj = bus.get_proxy_object(DBUS_NAME, DBUS_PATH, intro)
+        iface = obj.get_interface(DBUS_IFACE)
+        fn = getattr(iface, f"call_{method_name}")
+        raw = await fn(*args)
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return raw
+        return raw
+    finally:
+        bus.disconnect()
+
+
+def _to_snake(name: str) -> str:
+    out = []
+    for idx, ch in enumerate(name):
+        if ch.isupper() and idx > 0:
+            out.append("_")
+        out.append(ch.lower())
+    return "".join(out)
+
+
+def _fmt_time(ts: float) -> str:
+    if not ts:
+        return "n/a"
+    return datetime.fromtimestamp(ts).astimezone().strftime("%H:%M")
+
+
+def _print_status(state: dict[str, Any]) -> None:
+    theme = state.get("active_theme") or {}
+    wp = state.get("current_wallpaper")
+    solar = state.get("solar") or {}
+    paused = state.get("paused", False)
+
+    print(f"Theme:     {theme.get('name')} ({theme.get('kind')}) [{theme.get('slug')}]")
+    steers = theme.get("steering_notes") or []
+    if steers:
+        print(f"Steer:     {' | '.join(str(s) for s in steers)}")
+    print(
+        f"Solar:     {solar.get('phase')} | {'Dark' if solar.get('is_dark') else 'Light'} "
+        f"(mode={solar.get('mode')}, {solar.get('next_transition_label')})"
+    )
+    print(
+        f"Tint:      {state.get('tint_strength')} | Next fade: {_fmt_time(float(state.get('next_rotation_at') or 0))}"
+        f" | Status: {'Paused' if paused else 'Active'}"
+    )
+    print(f"Favorites: {state.get('favorites_count', 0)}")
+    if wp:
+        pal = wp.get("palette") or {}
+        print(
+            f"Wallpaper: #{wp.get('id')} \"{wp.get('title')}\" by {wp.get('author')} "
+            f"[{wp.get('source')}, {wp.get('width')}x{wp.get('height')}] "
+            f"(upvotes={wp.get('upvotes')}, accent={pal.get('accent_hex', '-')})"
+        )
+        print(f"File:      {wp.get('path') or '(pending)'}")
+    else:
+        print("Wallpaper: (none yet)")
+    if state.get("last_error"):
+        print(f"Notice:    {state['last_error']}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="aura", description="Control Aura wallpaper & theme daemon")
+    p.add_argument("--json", action="store_true", help="Print raw JSON output")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show active theme, wallpaper, and solar phase")
+    sub.add_parser("next", help="Smoothly crossfade to the next wallpaper")
+
+    up_p = sub.add_parser("up", help="Thumbs up current wallpaper (optional reason)")
+    up_p.add_argument("reason", nargs="*", help="Why you like this wallpaper")
+
+    down_p = sub.add_parser("down", help="Thumbs down & permanently ban current wallpaper")
+    down_p.add_argument("reason", nargs="*", help="Why you dislike this wallpaper")
+
+    th_p = sub.add_parser("theme", help="Switch to favorites, discover, or a new/existing prompt")
+    th_p.add_argument("prompt", nargs="+", help="Theme name or prompt (e.g. 'skiing', 'favorites', 'discover')")
+
+    st_p = sub.add_parser("steer", help="Refine suggestions while keeping the current theme")
+    st_p.add_argument("--clear", action="store_true", help="Clear active steering notes on current theme")
+    st_p.add_argument("instruction", nargs="*", help="Steering prompt (e.g. 'more snow peaks, no people')")
+
+    sub.add_parser("themes", help="List saved themes")
+
+    del_p = sub.add_parser("delete-theme", help="Delete a custom theme")
+    del_p.add_argument("slug")
+
+    mode_p = sub.add_parser("mode", help="Set solar dark/light mode")
+    mode_p.add_argument("mode", choices=["auto", "light", "dark"])
+
+    tint_p = sub.add_parser("tint", help="Set subtle palette tint strength")
+    tint_p.add_argument("strength", choices=["off", "subtle", "balanced"])
+
+    pause_p = sub.add_parser("pause", help="Pause rotation (minutes, or omit to pause indefinitely)")
+    pause_p.add_argument("minutes", nargs="?", type=int, default=-1)
+
+    sub.add_parser("resume", help="Resume automatic rotation")
+    sub.add_parser("favorites", help="List favorited wallpapers")
+    sub.add_parser("history", help="Show recent wallpaper history")
+
+    keys_p = sub.add_parser("keys", help="Manage optional provider API keys in KWallet")
+    keys_p.add_argument("action", choices=["list", "set", "delete"])
+    keys_p.add_argument("provider", nargs="?", default="")
+
+    sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    async def _run() -> int:
+        if args.cmd == "status":
+            res = await _call_daemon("get_state")
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                _print_status(res)
+            return 0
+
+        if args.cmd == "next":
+            res = await _call_daemon("next_wallpaper", True)
+        elif args.cmd == "up":
+            res = await _call_daemon("vote", 1, " ".join(args.reason).strip())
+        elif args.cmd == "down":
+            res = await _call_daemon("vote", -1, " ".join(args.reason).strip())
+        elif args.cmd == "theme":
+            res = await _call_daemon("set_theme", " ".join(args.prompt).strip())
+        elif args.cmd == "steer":
+            if args.clear:
+                res = await _call_daemon("clear_steer", " ".join(args.instruction).strip())
+            else:
+                text = " ".join(args.instruction).strip()
+                if not text:
+                    print("Provide steering text or use --clear", file=sys.stderr)
+                    return 2
+                res = await _call_daemon("steer_theme", text)
+        elif args.cmd == "themes":
+            res = await _call_daemon("list_themes")
+            if not args.json:
+                for t in res.get("themes") or []:
+                    mark = "*" if t.get("is_active") else " "
+                    print(f" {mark} [{t['kind']:9s}] {t['slug']:22s} — {t['prompt']}")
+                return 0
+        elif args.cmd == "delete-theme":
+            res = await _call_daemon("delete_theme", args.slug)
+        elif args.cmd == "mode":
+            res = await _call_daemon("set_solar_mode", args.mode)
+        elif args.cmd == "tint":
+            res = await _call_daemon("set_tint_strength", args.strength)
+        elif args.cmd == "pause":
+            res = await _call_daemon("set_paused", int(args.minutes))
+        elif args.cmd == "resume":
+            res = await _call_daemon("set_paused", 0)
+        elif args.cmd == "favorites":
+            res = await _call_daemon("get_favorites")
+            if not args.json:
+                for f in res.get("favorites") or []:
+                    print(f"★ {f['upvotes']} | #{f['id']} {f['title']} ({f['source']}) -> {f.get('favorite_path') or f.get('local_path')}")
+                return 0
+        elif args.cmd == "history":
+            res = await _call_daemon("get_history", 25)
+            if not args.json:
+                for h in res.get("history") or []:
+                    replay = " [replay]" if h.get("was_replay") else ""
+                    print(f"#{h['seq']} [{_fmt_time(h['shown_at'])}] ({h['solar_phase']}) {h.get('theme_slug')}: {h.get('title')}{replay}")
+                return 0
+        elif args.cmd == "keys":
+            if args.action == "list":
+                res = await _call_daemon("get_provider_status")
+                if not args.json:
+                    for p in res.get("providers") or []:
+                        req = "key required" if p["requires_key"] else "keyless"
+                        has = "key stored" if p["has_key"] else "no key"
+                        active = "ACTIVE" if p["active"] else "inactive"
+                        print(f" {p['name']:12s} | {active:8s} | {req:12s} | {has}")
+                    return 0
+            elif args.action == "set":
+                if not args.provider:
+                    print("Specify provider name (unsplash, pexels, pixabay, wallhaven)", file=sys.stderr)
+                    return 2
+                secret = getpass.getpass(f"Enter API key for {args.provider}: ")
+                res = await _call_daemon("set_api_key", args.provider, secret)
+            else:
+                if not args.provider:
+                    print("Specify provider name to delete", file=sys.stderr)
+                    return 2
+                res = await _call_daemon("set_api_key", args.provider, "")
+        elif args.cmd == "restore":
+            res = await _call_daemon("restore_desktop")
+        else:
+            return 2
+
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            if isinstance(res, dict) and "state" in res:
+                _print_status(res["state"])
+            else:
+                print(json.dumps(res, indent=2))
+        return 0
+
+    try:
+        return asyncio.run(_run())
+    except Exception as exc:
+        print(f"Error communicating with aurad ({DBUS_NAME}): {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,141 @@
+"""Unit tests for Aura SQLite state store, bans, upvote caps, and theme CRUD."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from aura.db import AuraDB, hamming_distance64, to_signed_int64, to_unsigned_int64
+
+
+class TestAuraDB(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = AuraDB(Path(self.tmp.name) / "state.db")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_seeded_themes_and_protection(self) -> None:
+        themes = self.db.list_themes()
+        slugs = {t["slug"] for t in themes}
+        self.assertIn("favorites", slugs)
+        self.assertIn("discover", slugs)
+        self.assertIn("mountains", slugs)
+        self.assertEqual(self.db.get_active_theme()["slug"], "mountains")
+
+        # Built-in themes cannot be deleted
+        self.assertFalse(self.db.delete_custom_theme("favorites"))
+        self.assertFalse(self.db.delete_custom_theme("discover"))
+
+        # Custom theme creation, activation, and deletion
+        ski, created = self.db.create_or_activate_theme("alpine skiing")
+        self.assertTrue(created)
+        self.assertEqual(ski["kind"], "custom")
+        self.assertTrue(ski["is_active"])
+        self.assertEqual(self.db.get_active_theme()["slug"], ski["slug"])
+
+        self.assertTrue(self.db.delete_custom_theme(ski["slug"]))
+        self.assertIsNone(self.db.get_theme(ski["slug"]))
+
+    def test_upvote_capped_to_one_per_appearance(self) -> None:
+        theme = self.db.get_active_theme()
+        wp = self.db.upsert_wallpaper(
+            source="wallhaven",
+            external_id="abc123",
+            url_full="https://example.com/a.jpg",
+            phash=0xF0F0F0F0F0F0F0F0,
+            width=2560,
+            height=1600,
+        )
+        seq1 = self.db.record_show(wp["id"], theme["id"], "day", now=1000.0)
+        counted1, count1 = self.db.record_upvote(
+            wp["id"], theme["id"], "day", reason="", favorite_path="/tmp/fav.jpg", current_seq=seq1, now=1001.0
+        )
+        self.assertTrue(counted1)
+        self.assertEqual(count1, 1)
+
+        # Second upvote during same appearance adds reason without inflating upvote count
+        counted2, count2 = self.db.record_upvote(
+            wp["id"],
+            theme["id"],
+            "day",
+            reason="crisp alpine light",
+            favorite_path="/tmp/fav.jpg",
+            current_seq=seq1,
+            now=1005.0,
+        )
+        self.assertFalse(counted2)
+        self.assertEqual(count2, 1)
+        events = self.db.get_recent_feedback(theme["id"])
+        self.assertEqual(events[0]["reason_text"], "crisp alpine light")
+
+        # Next appearance allows incrementing upvotes
+        seq2 = self.db.record_show(wp["id"], theme["id"], "day", was_replay=True, now=200000.0)
+        counted3, count3 = self.db.record_upvote(
+            wp["id"], theme["id"], "day", reason="", current_seq=seq2, now=200010.0
+        )
+        self.assertTrue(counted3)
+        self.assertEqual(count3, 2)
+
+    def test_downvote_bans_id_and_phash_even_if_prior_favorite(self) -> None:
+        theme = self.db.get_active_theme()
+        raw_phash = 0xAABBCCDDEEFF0011
+        wp = self.db.upsert_wallpaper(
+            source="openverse",
+            external_id="ov999",
+            url_full="https://example.com/ov.jpg",
+            phash=raw_phash,
+        )
+        seq = self.db.record_show(wp["id"], theme["id"], "night", now=100.0)
+        self.db.record_upvote(
+            wp["id"], theme["id"], "night", favorite_path="/tmp/x.jpg", current_seq=seq
+        )
+        self.assertEqual(self.db.count_favorites(), 1)
+
+        self.db.record_downvote(wp["id"], theme["id"], "night", reason="too cluttered")
+        refreshed = self.db.get_wallpaper(wp["id"])
+        assert refreshed is not None
+        self.assertEqual(refreshed["status"], "banned")
+        self.assertIsNone(refreshed["favorite_path"])
+        self.assertEqual(self.db.count_favorites(), 0)
+        self.assertTrue(self.db.is_external_banned("openverse", "ov999"))
+
+        # Exact and near-duplicate pHash (Hamming distance 3 <= 6) both banned
+        near_phash = raw_phash ^ 0b1011
+        self.assertEqual(hamming_distance64(raw_phash, near_phash), 3)
+        self.assertTrue(self.db.is_phash_banned(raw_phash, max_hamming=6))
+        self.assertTrue(self.db.is_phash_banned(near_phash, max_hamming=6))
+
+        # Far pHash is not banned
+        far_phash = raw_phash ^ 0xFFFFFFFF00000000
+        self.assertFalse(self.db.is_phash_banned(far_phash, max_hamming=6))
+
+        # Signed/unsigned int64 round-trip
+        self.assertEqual(to_unsigned_int64(to_signed_int64(0xFFFFFFFFFFFFFFAA)), 0xFFFFFFFFFFFFFFAA)
+
+    def test_clear_theme_queue_preserves_favorites_and_bans(self) -> None:
+        theme = self.db.get_active_theme()
+        q1 = self.db.upsert_wallpaper(source="wallhaven", external_id="q1", url_full="https://x/q1.jpg")
+        fav = self.db.upsert_wallpaper(source="wallhaven", external_id="f1", url_full="https://x/f1.jpg")
+        ban = self.db.upsert_wallpaper(source="wallhaven", external_id="b1", url_full="https://x/b1.jpg")
+
+        self.db.link_wallpaper_theme(q1["id"], theme["id"], "night", 1.0)
+        self.db.link_wallpaper_theme(fav["id"], theme["id"], "night", 1.0)
+        self.db.link_wallpaper_theme(ban["id"], theme["id"], "night", 1.0)
+
+        seq = self.db.record_show(fav["id"], theme["id"], "night")
+        self.db.record_upvote(fav["id"], theme["id"], "night", current_seq=seq)
+        self.db.record_downvote(ban["id"], theme["id"], "night")
+
+        removed = self.db.clear_theme_queue(theme["id"])
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.db.get_queued_candidates(theme["id"], "night"), [])
+        self.assertEqual(self.db.count_favorites(), 1)
+        self.assertTrue(self.db.is_external_banned("wallhaven", "b1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

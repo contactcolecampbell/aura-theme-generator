@@ -1,0 +1,14 @@
+[project]
+name = "aura"
+version = "0.1.0"
+description = "Sun-tracking adaptive wallpaper & subtle OKLCH theme engine for KDE Plasma 6"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+aurad = "aura.daemon:main"
+aura = "aura.cli:main"
+aura-tray = "aura.tray:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

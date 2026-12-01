@@ -1,0 +1,17 @@
+# Build output and caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Secrets and local data (API keys live in KWallet)
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.db-*
+*.log

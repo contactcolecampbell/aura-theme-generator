@@ -1,0 +1,104 @@
+"""Unit tests for AuraDaemon loopback HTTP + WebSocket UI API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+
+from aura.daemon import AuraDaemon
+from aura.paths import get_paths
+
+
+class TestDaemonHttpApi(unittest.TestCase):
+    def test_loopback_http_endpoints_and_websocket(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                env_patch = {
+                    "AURA_CONFIG_DIR": str(Path(tmp) / "cfg"),
+                    "AURA_DATA_DIR": str(Path(tmp) / "data"),
+                    "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
+                    "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+                }
+                with patch.dict(os.environ, env_patch):
+                    paths = get_paths()
+                    daemon = AuraDaemon(paths)
+                    # Avoid modifying live KDE desktop during unit test
+                    with patch.object(
+                        daemon, "_reapply_current_palette", new=AsyncMock()
+                    ), patch.object(
+                        daemon, "rotate_now", new=AsyncMock(return_value={"ok": True})
+                    ):
+                        port = await daemon.start_http_api("127.0.0.1", 0)
+                        try:
+                            async with aiohttp.ClientSession() as sess:
+                                async with sess.get(f"http://127.0.0.1:{port}/api/state") as r:
+                                    self.assertEqual(r.status, 200)
+                                    st = await r.json()
+                                    self.assertEqual(st["active_theme"]["slug"], "mountains")
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/config") as r:
+                                    self.assertEqual(r.status, 200)
+                                    cfg = await r.json()
+                                    self.assertIn("api_port", cfg)
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/providers") as r:
+                                    self.assertEqual(r.status, 200)
+                                    provs = await r.json()
+                                    self.assertTrue(len(provs["providers"]) >= 5)
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/tint",
+                                    json={"strength": "balanced"},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    res = await r.json()
+                                    self.assertTrue(res["ok"])
+                                    self.assertEqual(res["state"]["tint_strength"], "balanced")
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/steer",
+                                    json={"instruction": "more snow peaks, no vintage drawings"},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    steer_res = await r.json()
+                                    self.assertEqual(steer_res["steered"], "more snow peaks, no vintage drawings")
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/state") as r:
+                                    st2 = await r.json()
+                                    self.assertEqual(st2["active_theme"]["slug"], "mountains")
+                                    self.assertEqual(
+                                        st2["active_theme"]["steering_notes"],
+                                        ["more snow peaks, no vintage drawings"],
+                                    )
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/clear_steer",
+                                    json={"note": ""},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    clr_res = await r.json()
+                                    self.assertTrue(clr_res["ok"])
+                                    self.assertEqual(clr_res["state"]["active_theme"]["steering_notes"], [])
+
+                                async with sess.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
+                                    msg = await ws.receive_json(timeout=2.0)
+                                    self.assertEqual(msg["tint_strength"], "balanced")
+                        finally:
+                            for ws in list(daemon._ws_clients):
+                                await ws.close()
+                            if daemon._http_runner is not None:
+                                await daemon._http_runner.cleanup()
+                            daemon.db.close()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()
