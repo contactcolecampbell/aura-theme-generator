@@ -262,6 +262,10 @@ def _is_valid_non_banned(db: AuraDB, wp: dict[str, Any]) -> bool:
     return True
 
 
+def _is_ai_allowed(wp: dict[str, Any], config: AuraConfig) -> bool:
+    return wp.get("source") != "ai_gen" or bool(config.ai_wallpapers_enabled)
+
+
 def select_next_wallpaper(
     db: AuraDB,
     theme: dict[str, Any],
@@ -363,6 +367,8 @@ def select_next_wallpaper(
             for wp in batch:
                 if wp.get("show_count", 0) > 0 or wp.get("status") != "queued":
                     continue
+                if not _is_ai_allowed(wp, config):
+                    continue
                 if not _is_valid_non_banned(db, wp):
                     continue
                 if not _wp_matches_solar(wp, solar_state):
@@ -378,6 +384,8 @@ def select_next_wallpaper(
             for ph in ("dawn", "day", "dusk", "night"):
                 for wp in db.get_queued_candidates(theme["id"], ph, require_unseen=True, limit=40):
                     if wp.get("show_count", 0) > 0 or wp.get("status") != "queued":
+                        continue
+                    if not _is_ai_allowed(wp, config):
                         continue
                     if not _is_valid_non_banned(db, wp) or db.is_phash_seen(wp.get("phash"), max_hamming=8):
                         continue
@@ -441,6 +449,8 @@ def select_next_wallpaper(
             theme["id"], ph, require_unseen=True, limit=60
         )
         for wp in batch:
+            if not _is_ai_allowed(wp, config):
+                continue
             if not _is_valid_non_banned(db, wp):
                 continue
             if not _wp_matches_solar(wp, solar_state):
@@ -454,6 +464,8 @@ def select_next_wallpaper(
         fallback_order = list(dict.fromkeys(_phase_fallbacks(solar_state.phase) + ["dawn", "day", "dusk", "night"]))
         for ph in fallback_order:
             for wp in db.get_queued_candidates(theme["id"], ph, require_unseen=True, limit=40):
+                if not _is_ai_allowed(wp, config):
+                    continue
                 if not _is_valid_non_banned(db, wp):
                     continue
                 if all(existing["id"] != wp["id"] for existing in fresh_candidates):
@@ -513,9 +525,21 @@ def select_next_wallpaper(
     if fresh_candidates:
         if used_luma_fallback:
             return SelectionDecision(fresh_candidates[0], False, "theme_fallback")
-        # Pick highest match_score among top candidates with slight randomness among near-ties
-        top = fresh_candidates[:3]
-        best = max(top, key=lambda wp: float(wp.get("match_score") or 0.0) + rand.uniform(0.0, 0.03))
+        # Pick highest match_score among top candidates, interleaving AI picks with real photos
+        recent_sources = [str(h.get("source") or "") for h in db.get_recent_history(3)]
+        top = fresh_candidates[:4]
+
+        def _fresh_rank(wp: dict[str, Any]) -> float:
+            sc = float(wp.get("match_score") or 0.0) + rand.uniform(0.0, 0.03)
+            if config.ai_wallpapers_enabled and config.ai_wallpaper_ratio > 0.0:
+                is_ai = wp.get("source") == "ai_gen"
+                if recent_sources[:1] == ["ai_gen"] and not is_ai:
+                    sc += 0.35
+                elif "ai_gen" not in recent_sources[:2] and is_ai:
+                    sc += 0.25
+            return sc
+
+        best = max(top, key=_fresh_rank)
         return SelectionDecision(best, False, "theme_fresh")
 
     return SelectionDecision(None, False, "theme_pool_empty")

@@ -130,6 +130,9 @@ class LLMClient:
             "vision_enabled": bool(
                 self.config.vision_vetting_enabled and active_provider != "none"
             ),
+            "ai_wallpapers_enabled": bool(self.config.ai_wallpapers_enabled),
+            "ai_wallpaper_model": self.config.ai_wallpaper_model,
+            "ai_image_key_available": bool(keys.get("gemini") or keys.get("openai")),
             "llm_keys": keys,
         }
 

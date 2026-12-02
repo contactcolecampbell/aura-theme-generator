@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import signal as posix_signal
 import sys
@@ -20,6 +21,7 @@ from aiohttp import web
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
+from aura.ai_image import build_wallpaper_prompt, generate_ai_wallpaper_detailed
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
@@ -63,6 +65,11 @@ LOG = logging.getLogger("aurad")
 DBUS_NAME = "io.aura.Daemon"
 DBUS_PATH = "/io/aura/Daemon"
 DBUS_IFACE = "io.aura.Daemon"
+
+_AI_GEN_REQUEST_RE = re.compile(
+    r"\b(?:ai[- ]?(?:generated?|image|wallpaper|art|pick)s?|generate\b.{0,30}\b(?:image|wallpaper|picture|scene|one)|create\b.{0,30}\b(?:image|wallpaper|art)|imagine)\b",
+    re.IGNORECASE,
+)
 
 
 def _guess_extension(url: str, fallback: str = ".jpg") -> str:
@@ -162,6 +169,8 @@ class AuraDBusInterface(ServiceInterface):
     @method()
     async def SetApiKey(self, provider: "s", key: "s") -> "s":
         ok = self._daemon.secrets.set_key(str(provider), str(key))
+        self._daemon._clear_ai_error_state()
+        self._daemon.emit_state_changed()
         return json.dumps(
             {
                 "ok": ok,
@@ -241,8 +250,17 @@ class AuraDaemon:
         self._next_rotation_at: float = time.time() + self.config.interval_minutes * 60.0
         self._last_solar_phase: str | None = None
         self._last_solar_is_dark: bool | None = None
+        self._last_ai_gen_at: float = 0.0
+        self._ai_backoff_until: float = 0.0
+        self._last_ai_error: str = ""
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _clear_ai_error_state(self) -> None:
+        self._ai_backoff_until = 0.0
+        self._last_ai_error = ""
+        if self._last_error.startswith(("Gemini image", "OpenAI image")):
+            self._last_error = ""
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -342,6 +360,7 @@ class AuraDaemon:
             "tint_strength": self.config.tint_strength,
             "interval_minutes": self.config.interval_minutes,
             "fade_duration_ms": self.config.fade_duration_ms,
+            "ai_wallpapers_enabled": self.config.ai_wallpapers_enabled,
             "next_rotation_at": self._next_rotation_at,
             "paused": self.is_paused(now),
             "paused_until": paused_until,
@@ -472,6 +491,7 @@ class AuraDaemon:
             ok = self.secrets.set_key(
                 str(data.get("provider", "")), str(data.get("key", ""))
             )
+            self._clear_ai_error_state()
             self.emit_state_changed()
             return web.json_response(
                 {
@@ -806,6 +826,186 @@ class AuraDaemon:
 
         return list(q_dict.get(key) or q_dict.get("day") or [theme["prompt"]])
 
+    def _ready_queued_candidates(
+        self,
+        theme_id: int,
+        solar_phase: str,
+        effective_is_dark: bool,
+        *,
+        require_unseen: bool = True,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        existing = self.db.get_queued_candidates(
+            theme_id, solar_phase, require_unseen=require_unseen, limit=limit
+        )
+        allow_ai = bool(self.config.ai_wallpapers_enabled)
+        return [
+            wp
+            for wp in existing
+            if (allow_ai or wp.get("source") != "ai_gen")
+            and self._resolve_wallpaper_file(wp) is not None
+            and luma_matches_solar(
+                wp.get("mean_luma"),
+                (wp.get("palette") or {}).get("p90_luma"),
+                solar_phase,
+                effective_is_dark,
+            )
+        ]
+
+    def _has_ai_image_key(self) -> bool:
+        return bool(self.llm._get_key("gemini") or self.llm._get_key("openai"))
+
+    def _wants_ai_generation(
+        self,
+        ready_existing: list[dict[str, Any]],
+        *,
+        target: int,
+        force_ai: bool,
+    ) -> bool:
+        if not self.config.ai_wallpapers_enabled or not self._has_ai_image_key():
+            return False
+        if not force_ai and time.time() < self._ai_backoff_until:
+            return False
+        if not force_ai and (time.time() - self._last_ai_gen_at) < 90.0:
+            return False
+        if force_ai:
+            return True
+        if self.config.ai_wallpaper_ratio <= 0.0:
+            return False
+        queued_ai_count = sum(1 for wp in ready_existing if wp.get("source") == "ai_gen")
+        max_ai_queued = max(
+            1, round(max(target, self.config.prefetch_target) * self.config.ai_wallpaper_ratio)
+        )
+        return queued_ai_count < max_ai_queued
+
+    async def _generate_and_stage_ai_wallpaper(
+        self,
+        theme: dict[str, Any],
+        *,
+        solar_phase: str,
+        effective_is_dark: bool,
+        solar_state: SolarState,
+        taste: dict[str, Any],
+        prompt_terms: list[str],
+        boost_tags: list[str],
+        avoid_tags: list[str],
+        vis_pref: Any,
+        recent_sources: list[str],
+        allow_relaxed_luma: bool = False,
+    ) -> dict[str, Any] | None:
+        if not self.config.ai_wallpapers_enabled or self.session is None:
+            return None
+        gemini_key = self.llm._get_key("gemini")
+        openai_key = self.llm._get_key("openai")
+        if not gemini_key and not openai_key:
+            return None
+
+        prompt_text, title = build_wallpaper_prompt(
+            str(theme.get("prompt") or "scenic landscape"),
+            solar_phase=solar_phase,
+            is_dark=effective_is_dark,
+            taste_profile=taste,
+            rng=self.rng,
+        )
+        self._last_ai_gen_at = time.time()
+        gen_res = await generate_ai_wallpaper_detailed(
+            self.session,
+            gemini_api_key=gemini_key,
+            openai_api_key=openai_key,
+            openai_base_url=self.config.llm_openai_base_url,
+            model=self.config.ai_wallpaper_model,
+            prompt=prompt_text,
+            cache_dir=self.paths.wallpapers_cache_dir,
+            display_w=self.display_w,
+            display_h=self.display_h,
+        )
+        if gen_res.image is None:
+            self._last_ai_error = gen_res.error
+            if gen_res.quota_exceeded:
+                self._ai_backoff_until = time.time() + 900.0
+            if gen_res.error:
+                self._last_error = gen_res.error
+                self.emit_state_changed()
+            return None
+
+        gen = gen_res.image
+        self._clear_ai_error_state()
+
+        try:
+            feats = analyze_image(gen.path)
+        except Exception:
+            gen.path.unlink(missing_ok=True)
+            return None
+
+        if self.db.is_phash_banned(feats.phash, max_hamming=6):
+            gen.path.unlink(missing_ok=True)
+            return None
+        if not allow_relaxed_luma and not luma_matches_solar(
+            feats.mean_luma, feats.p90_luma, solar_phase, effective_is_dark
+        ):
+            LOG.info(
+                "Generated AI wallpaper %s failed strict solar luma (mean=%.3f p90=%.3f phase=%s dark=%s)",
+                gen.path.name,
+                feats.mean_luma,
+                feats.p90_luma,
+                solar_phase,
+                effective_is_dark,
+            )
+            gen.path.unlink(missing_ok=True)
+            return None
+
+        tags = list(dict.fromkeys([*prompt_terms[:5], solar_phase, "ai_generated"]))
+        base_score = score_candidate(
+            feats,
+            tags=tags,
+            title=title,
+            source="ai_gen",
+            target_luma_range=solar_state.target_luma_range,
+            display_w=self.display_w,
+            display_h=self.display_h,
+            prompt_terms=prompt_terms,
+            boost_tags=boost_tags,
+            avoid_tags=avoid_tags,
+            visual_pref=vis_pref,
+            recent_sources=recent_sources,
+        )
+        palette_meta = {
+            "dominant_hue_deg": feats.dominant_hue_deg,
+            "accent_hue_deg": feats.accent_hue_deg,
+            "accent_chroma": feats.accent_chroma,
+            "swatches_hex": feats.swatches_hex,
+            "p90_luma": feats.p90_luma,
+        }
+        wp = self.db.upsert_wallpaper(
+            source="ai_gen",
+            external_id=gen.external_id,
+            url_full="",
+            url_thumb="",
+            title=title,
+            author="Gemini AI" if gen.provider == "gemini" else "OpenAI AI",
+            author_url="",
+            source_url="",
+            license_name="AI Generated",
+            width=feats.width,
+            height=feats.height,
+            phash=feats.phash,
+            local_path=str(gen.path),
+            mean_luma=feats.mean_luma,
+            saturation=feats.saturation,
+            busyness=feats.busyness,
+            dominant_hue=feats.dominant_hue_deg,
+            palette=palette_meta,
+            tags=tags,
+        )
+        return {
+            "id": int(wp["id"]),
+            "wp": wp,
+            "local_path": str(gen.path),
+            "title": title,
+            "source": "ai_gen",
+            "base_score": base_score,
+        }
+
     async def ensure_pool(
         self,
         theme: dict[str, Any],
@@ -813,6 +1013,7 @@ class AuraDaemon:
         *,
         target: int = 4,
         target_is_dark: bool | None = None,
+        force_ai: bool = False,
     ) -> int:
         """Ensure at least `target` vetted local queued wallpapers exist for `(theme, solar_phase)`."""
         if theme["kind"] == "favorites" or self.session is None:
@@ -827,120 +1028,24 @@ class AuraDaemon:
             )
 
         require_unseen = True
-        existing = self.db.get_queued_candidates(
-            theme["id"], solar_phase, require_unseen=require_unseen, limit=40
+        ready_existing = self._ready_queued_candidates(
+            theme["id"], solar_phase, effective_is_dark, require_unseen=require_unseen, limit=40
         )
-        ready_existing = [
-            wp
-            for wp in existing
-            if self._resolve_wallpaper_file(wp) is not None
-            and luma_matches_solar(
-                wp.get("mean_luma"),
-                (wp.get("palette") or {}).get("p90_luma"),
-                solar_phase,
-                effective_is_dark,
-            )
-        ]
-        if len(ready_existing) >= target:
+        if len(ready_existing) >= target and not self._wants_ai_generation(
+            ready_existing, target=target, force_ai=force_ai
+        ):
             return len(ready_existing)
 
         async with self._fetch_lock:
-            existing = self.db.get_queued_candidates(
-                theme["id"], solar_phase, require_unseen=require_unseen, limit=40
+            ready_existing = self._ready_queued_candidates(
+                theme["id"], solar_phase, effective_is_dark, require_unseen=require_unseen, limit=40
             )
-            ready_existing = [
-                wp
-                for wp in existing
-                if self._resolve_wallpaper_file(wp) is not None
-                and luma_matches_solar(
-                    wp.get("mean_luma"),
-                    (wp.get("palette") or {}).get("p90_luma"),
-                    solar_phase,
-                    effective_is_dark,
-                )
-            ]
-            if len(ready_existing) >= target:
+            wants_ai = self._wants_ai_generation(
+                ready_existing, target=target, force_ai=force_ai
+            )
+            if len(ready_existing) >= target and not wants_ai:
                 return len(ready_existing)
 
-            phase_suffix = (
-                "night"
-                if solar_phase == "night"
-                else ("sunset" if solar_phase == "dusk" else ("sunrise" if solar_phase == "dawn" else ""))
-            )
-            queries = self._queries_for_theme_and_phase(theme, solar_phase)
-            base_explore = sanitize_search_query(theme["prompt"], max_words=2)
-            explore_q = f"{base_explore} {phase_suffix}".strip() if base_explore else phase_suffix
-            if explore_q and all(explore_q.lower() != q.lower() for q in queries):
-                if self.rng.random() < 0.25 or len(queries) <= 1:
-                    queries = list(queries[:4]) + [explore_q]
-
-            page = self.db.get_search_page(theme["id"], solar_phase)
-            exclude_seen = theme["kind"] == "discover"
-            candidates = await self.providers.search_all(
-                self.session,
-                queries,
-                solar_phase=solar_phase,
-                db=self.db,
-                exclude_seen=exclude_seen,
-                page=page,
-                limit_per_provider=12,
-            )
-            if not candidates and page > 1:
-                self.db.reset_search_page(theme["id"])
-                candidates = await self.providers.search_all(
-                    self.session,
-                    queries,
-                    solar_phase=solar_phase,
-                    db=self.db,
-                    exclude_seen=exclude_seen,
-                    page=1,
-                    limit_per_provider=12,
-                )
-            if not candidates and queries:
-                # Fallback broader search preserving phase lighting cues
-                fallback_q = sanitize_search_query(theme["prompt"], max_words=3) or theme["prompt"]
-                fallback_list = [f"{fallback_q} {phase_suffix}".strip()]
-                if solar_phase == "night":
-                    fallback_list.append(f"{fallback_q} dark".strip())
-                candidates = await self.providers.search_all(
-                    self.session,
-                    fallback_list,
-                    solar_phase=solar_phase,
-                    db=self.db,
-                    exclude_seen=exclude_seen,
-                    page=1,
-                    limit_per_provider=12,
-                )
-            self.db.bump_search_page(theme["id"], solar_phase, max_page=8)
-
-            # Skip candidates already downloaded/queued/shown for same source+id
-            fresh_cands: list[Candidate] = []
-            for cand in candidates:
-                existing_wp = self.db.get_wallpaper_by_external(cand.source, cand.external_id)
-                if existing_wp is not None:
-                    if existing_wp["status"] == "banned":
-                        continue
-                    if exclude_seen and (
-                        existing_wp["show_count"] > 0 or existing_wp["status"] != "queued"
-                    ):
-                        continue
-                    if (
-                        existing_wp["status"] == "queued"
-                        and self._resolve_wallpaper_file(existing_wp)
-                    ):
-                        if luma_matches_solar(
-                            existing_wp.get("mean_luma"),
-                            (existing_wp.get("palette") or {}).get("p90_luma"),
-                            solar_phase,
-                            effective_is_dark,
-                        ):
-                            self.db.link_wallpaper_theme(
-                                existing_wp["id"], theme["id"], solar_phase, 1.0
-                            )
-                        continue
-                fresh_cands.append(cand)
-
-            # Pre-score via thumbnail analysis (fast & catches pHash bans/dupes & day/night mismatch before full download)
             taste = (
                 self.db.get_global_taste()
                 if theme["kind"] == "discover"
@@ -956,42 +1061,141 @@ class AuraDaemon:
             boost_tags = list(taste.get("boost_tags") or [])
             avoid_tags = list(taste.get("avoid_tags") or [])
 
-            scored_cands: list[tuple[float, Candidate]] = []
-            for cand in fresh_cands[:18]:
-                score = await self._prescore_candidate(
-                    cand,
-                    solar_state.target_luma_range,
+            exclude_seen = theme["kind"] == "discover"
+            vision_on = bool(self.llm.status().get("vision_enabled"))
+            needed = max(1, target - len(ready_existing))
+            fresh_cands: list[Candidate] = []
+            staged: list[dict[str, Any]] = []
+
+            if len(ready_existing) < target:
+                phase_suffix = (
+                    "night"
+                    if solar_phase == "night"
+                    else ("sunset" if solar_phase == "dusk" else ("sunrise" if solar_phase == "dawn" else ""))
+                )
+                queries = self._queries_for_theme_and_phase(theme, solar_phase)
+                base_explore = sanitize_search_query(theme["prompt"], max_words=2)
+                explore_q = f"{base_explore} {phase_suffix}".strip() if base_explore else phase_suffix
+                if explore_q and all(explore_q.lower() != q.lower() for q in queries):
+                    if self.rng.random() < 0.25 or len(queries) <= 1:
+                        queries = list(queries[:4]) + [explore_q]
+
+                page = self.db.get_search_page(theme["id"], solar_phase)
+                candidates = await self.providers.search_all(
+                    self.session,
+                    queries,
+                    solar_phase=solar_phase,
+                    db=self.db,
+                    exclude_seen=exclude_seen,
+                    page=page,
+                    limit_per_provider=12,
+                )
+                if not candidates and page > 1:
+                    self.db.reset_search_page(theme["id"])
+                    candidates = await self.providers.search_all(
+                        self.session,
+                        queries,
+                        solar_phase=solar_phase,
+                        db=self.db,
+                        exclude_seen=exclude_seen,
+                        page=1,
+                        limit_per_provider=12,
+                    )
+                if not candidates and queries:
+                    # Fallback broader search preserving phase lighting cues
+                    fallback_q = sanitize_search_query(theme["prompt"], max_words=3) or theme["prompt"]
+                    fallback_list = [f"{fallback_q} {phase_suffix}".strip()]
+                    if solar_phase == "night":
+                        fallback_list.append(f"{fallback_q} dark".strip())
+                    candidates = await self.providers.search_all(
+                        self.session,
+                        fallback_list,
+                        solar_phase=solar_phase,
+                        db=self.db,
+                        exclude_seen=exclude_seen,
+                        page=1,
+                        limit_per_provider=12,
+                    )
+                self.db.bump_search_page(theme["id"], solar_phase, max_page=8)
+
+                # Skip candidates already downloaded/queued/shown for same source+id
+                for cand in candidates:
+                    existing_wp = self.db.get_wallpaper_by_external(cand.source, cand.external_id)
+                    if existing_wp is not None:
+                        if existing_wp["status"] == "banned":
+                            continue
+                        if exclude_seen and (
+                            existing_wp["show_count"] > 0 or existing_wp["status"] != "queued"
+                        ):
+                            continue
+                        if (
+                            existing_wp["status"] == "queued"
+                            and self._resolve_wallpaper_file(existing_wp)
+                        ):
+                            if luma_matches_solar(
+                                existing_wp.get("mean_luma"),
+                                (existing_wp.get("palette") or {}).get("p90_luma"),
+                                solar_phase,
+                                effective_is_dark,
+                            ):
+                                self.db.link_wallpaper_theme(
+                                    existing_wp["id"], theme["id"], solar_phase, 1.0
+                                )
+                            continue
+                    fresh_cands.append(cand)
+
+                # Pre-score via thumbnail analysis (fast & catches pHash bans/dupes & day/night mismatch before full download)
+                scored_cands: list[tuple[float, Candidate]] = []
+                for cand in fresh_cands[:18]:
+                    score = await self._prescore_candidate(
+                        cand,
+                        solar_state.target_luma_range,
+                        prompt_terms=prompt_terms,
+                        boost_tags=boost_tags,
+                        avoid_tags=avoid_tags,
+                        vis_pref=vis_pref,
+                        recent_sources=recent_sources,
+                        exclude_seen=exclude_seen,
+                        solar_phase=solar_phase,
+                        is_dark=effective_is_dark,
+                        strict_luma=True,
+                    )
+                    if score is not None:
+                        scored_cands.append((score, cand))
+
+                scored_cands.sort(key=lambda pair: pair[0], reverse=True)
+                stage_limit = max(needed, 4) if vision_on else needed
+                real_limit = max(1, stage_limit - 1) if wants_ai else stage_limit
+                staged = await self._stage_pool_candidates(
+                    scored_cands,
+                    limit=real_limit,
+                    solar_phase=solar_phase,
+                    effective_is_dark=effective_is_dark,
+                    strict_luma=True,
+                    exclude_seen=exclude_seen,
+                    solar_state=solar_state,
                     prompt_terms=prompt_terms,
                     boost_tags=boost_tags,
                     avoid_tags=avoid_tags,
                     vis_pref=vis_pref,
                     recent_sources=recent_sources,
-                    exclude_seen=exclude_seen,
-                    solar_phase=solar_phase,
-                    is_dark=effective_is_dark,
-                    strict_luma=True,
                 )
-                if score is not None:
-                    scored_cands.append((score, cand))
 
-            scored_cands.sort(key=lambda pair: pair[0], reverse=True)
-            needed = max(1, target - len(ready_existing))
-            vision_on = bool(self.llm.status().get("vision_enabled"))
-            stage_limit = max(needed, 4) if vision_on else needed
-            staged = await self._stage_pool_candidates(
-                scored_cands,
-                limit=stage_limit,
-                solar_phase=solar_phase,
-                effective_is_dark=effective_is_dark,
-                strict_luma=True,
-                exclude_seen=exclude_seen,
-                solar_state=solar_state,
-                prompt_terms=prompt_terms,
-                boost_tags=boost_tags,
-                avoid_tags=avoid_tags,
-                vis_pref=vis_pref,
-                recent_sources=recent_sources,
-            )
+            if wants_ai:
+                ai_item = await self._generate_and_stage_ai_wallpaper(
+                    theme,
+                    solar_phase=solar_phase,
+                    effective_is_dark=effective_is_dark,
+                    solar_state=solar_state,
+                    taste=taste,
+                    prompt_terms=prompt_terms,
+                    boost_tags=boost_tags,
+                    avoid_tags=avoid_tags,
+                    vis_pref=vis_pref,
+                    recent_sources=recent_sources,
+                )
+                if ai_item is not None:
+                    staged.append(ai_item)
 
             vet_scores: dict[int, tuple[float, bool, str]] = {}
             if staged and vision_on and self.session is not None:
@@ -1088,6 +1292,29 @@ class AuraDaemon:
                         item["id"], theme["id"], solar_phase, item["base_score"]
                     )
                     added += 1
+
+                if added == 0 and self.config.ai_wallpapers_enabled and self._has_ai_image_key():
+                    ai_fallback = await self._generate_and_stage_ai_wallpaper(
+                        theme,
+                        solar_phase=solar_phase,
+                        effective_is_dark=effective_is_dark,
+                        solar_state=solar_state,
+                        taste=taste,
+                        prompt_terms=prompt_terms,
+                        boost_tags=boost_tags,
+                        avoid_tags=avoid_tags,
+                        vis_pref=vis_pref,
+                        recent_sources=recent_sources,
+                        allow_relaxed_luma=True,
+                    )
+                    if ai_fallback is not None:
+                        self.db.link_wallpaper_theme(
+                            ai_fallback["id"],
+                            theme["id"],
+                            solar_phase,
+                            ai_fallback["base_score"],
+                        )
+                        added += 1
 
             return len(ready_existing) + added
 
@@ -1884,6 +2111,7 @@ class AuraDaemon:
                     solar_phase=solar_state.phase,
                     is_dark=solar_state.is_dark,
                     chat_history=history_before,
+                    ai_wallpapers_enabled=self.config.ai_wallpapers_enabled,
                 )
         else:
             curated = await run_curator_turn(
@@ -1898,6 +2126,7 @@ class AuraDaemon:
                 solar_phase=solar_state.phase,
                 is_dark=solar_state.is_dark,
                 chat_history=history_before,
+                ai_wallpapers_enabled=self.config.ai_wallpapers_enabled,
             )
 
         if curated.get("ban_current") and current_wp is not None:
@@ -1954,24 +2183,43 @@ class AuraDaemon:
                 ]
                 picks = self._select_chat_picks(luma_matched or pool, limit=4)
             else:
+                explicit_ai_req = bool(_AI_GEN_REQUEST_RE.search(cleaned))
                 self.db.clear_theme_queue(theme["id"])
                 if curated["action"] == "broaden_search" and not curated.get("reset_filters"):
                     self.db.bump_search_page(theme["id"], solar_state.phase)
-                await self.ensure_pool(theme, solar_state.phase, target=4)
+                await self.ensure_pool(
+                    theme,
+                    solar_state.phase,
+                    target=4,
+                    force_ai=explicit_ai_req,
+                )
                 pool = self.db.get_queued_candidates(
                     theme["id"], solar_state.phase, require_unseen=False, limit=16
                 )
                 luma_matched = [
                     wp
                     for wp in pool
-                    if luma_matches_solar(
+                    if (self.config.ai_wallpapers_enabled or wp.get("source") != "ai_gen")
+                    and luma_matches_solar(
                         wp.get("mean_luma"),
                         (wp.get("palette") or {}).get("p90_luma"),
                         solar_state.phase,
                         solar_state.is_dark,
                     )
                 ]
+                if explicit_ai_req and self.config.ai_wallpapers_enabled:
+                    luma_matched.sort(
+                        key=lambda wp: 0 if wp.get("source") == "ai_gen" else 1
+                    )
                 picks = self._select_chat_picks(luma_matched, limit=4)
+                if (
+                    explicit_ai_req
+                    and self.config.ai_wallpapers_enabled
+                    and self._last_ai_error
+                    and not any(p.get("source") == "ai_gen" for p in picks)
+                    and self._last_ai_error not in curated["reply"]
+                ):
+                    curated["reply"] = f"{curated['reply']} ({self._last_ai_error})"
 
         assistant_row = self.db.add_chat_message(
             theme["id"],
@@ -2086,6 +2334,9 @@ class AuraDaemon:
         self.providers.refresh_config(self.config)
         self.solar.fallback_lat = self.config.fallback_lat
         self.solar.fallback_lon = self.config.fallback_lon
+        self._ai_backoff_until = 0.0
+        if not self.config.ai_wallpapers_enabled:
+            self._clear_ai_error_state()
         await self._reapply_current_palette()
         self._wake_event.set()
         self._prefetch_event.set()

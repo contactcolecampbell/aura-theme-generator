@@ -64,6 +64,9 @@ class AuraConfig:
     llm_openai_model: str = "gpt-4.1-mini"
     llm_openai_base_url: str = "https://api.openai.com/v1"
     vision_vetting_enabled: bool = True
+    ai_wallpapers_enabled: bool = False
+    ai_wallpaper_model: str = "gemini-3.1-flash-image"
+    ai_wallpaper_ratio: float = 0.35
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
@@ -91,6 +94,12 @@ class AuraConfig:
         else:
             self.llm_openai_base_url = self.llm_openai_base_url.strip().rstrip("/")
         self.vision_vetting_enabled = bool(self.vision_vetting_enabled)
+        self.ai_wallpapers_enabled = bool(self.ai_wallpapers_enabled)
+        if not isinstance(self.ai_wallpaper_model, str) or not self.ai_wallpaper_model.strip():
+            self.ai_wallpaper_model = "gemini-3.1-flash-image"
+        else:
+            self.ai_wallpaper_model = self.ai_wallpaper_model.strip()
+        self.ai_wallpaper_ratio = max(0.0, min(1.0, float(self.ai_wallpaper_ratio)))
         self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
         self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
         self.prefetch_target = max(1, min(25, int(self.prefetch_target)))

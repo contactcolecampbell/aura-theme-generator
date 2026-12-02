@@ -68,6 +68,11 @@ def _print_status(state: dict[str, Any]) -> None:
         f"Tint:      {state.get('tint_strength')} | Next fade: {_fmt_time(float(state.get('next_rotation_at') or 0))}"
         f" | Status: {'Paused' if paused else 'Active'}"
     )
+    llm_st = state.get("llm") or {}
+    ai_on = state.get("ai_wallpapers_enabled")
+    if ai_on is None:
+        ai_on = llm_st.get("ai_wallpapers_enabled")
+    print(f"AI Images: {'On' if ai_on else 'Off'} ({llm_st.get('ai_wallpaper_model') or 'gemini-3.1-flash-image'})")
     print(f"Favorites: {state.get('favorites_count', 0)}")
     if wp:
         pal = wp.get("palette") or {}
@@ -129,6 +134,9 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p = sub.add_parser("chat", help="Talk with Aura's AI wallpaper curator")
     chat_p.add_argument("--clear", action="store_true", help="Clear current theme chat history")
     chat_p.add_argument("message", nargs="*", help="Message for the curator (omit to view history)")
+
+    ai_p = sub.add_parser("ai", help="Enable, disable, or inspect AI-generated wallpaper mixing")
+    ai_p.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
 
     sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
     return p
@@ -243,6 +251,29 @@ def main(argv: list[str] | None = None) -> int:
                         for idx, p in enumerate(res["picks"], start=1):
                             print(f"   #{idx} id={p.get('id')} {p.get('title')} ({p.get('source')})")
                     return 0
+        elif args.cmd == "ai":
+            if args.action == "status":
+                cfg = await _call_daemon("get_config")
+                if args.json:
+                    print(json.dumps(cfg, indent=2))
+                else:
+                    enabled = bool(cfg.get("ai_wallpapers_enabled"))
+                    print(
+                        f"AI Wallpaper Mixing: {'ON' if enabled else 'OFF'} "
+                        f"(model={cfg.get('ai_wallpaper_model', 'gemini-3.1-flash-image')}, "
+                        f"ratio={cfg.get('ai_wallpaper_ratio', 0.35)})"
+                    )
+                return 0
+            res = await _call_daemon(
+                "update_config",
+                json.dumps({"ai_wallpapers_enabled": args.action == "on"}),
+            )
+            if not args.json and res.get("ok"):
+                enabled = bool((res.get("config") or {}).get("ai_wallpapers_enabled"))
+                print(
+                    f"AI-generated wallpaper mixing is now {'ON' if enabled else 'OFF'}."
+                )
+                return 0
         elif args.cmd == "restore":
             res = await _call_daemon("restore_desktop")
         else:

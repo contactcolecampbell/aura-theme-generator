@@ -34,7 +34,7 @@ _FAV_RE = re.compile(
     re.IGNORECASE,
 )
 _PICK_RE = re.compile(
-    r"\b(?:show|find|pick|picks|suggest|options|more|give|fetch|refresh|new|try)\b",
+    r"\b(?:show|find|pick|picks|suggest|options|more|give|fetch|refresh|new|try|generate|create|imagine)\b",
     re.IGNORECASE,
 )
 
@@ -175,6 +175,7 @@ async def run_curator_turn(
     solar_phase: str,
     is_dark: bool,
     chat_history: list[dict[str, Any]],
+    ai_wallpapers_enabled: bool = False,
 ) -> dict[str, Any]:
     """Run one conversational wallpaper-curator turn, returning structured actions and sanitized queries."""
     theme_prompt = str(theme.get("prompt") or theme.get("name") or "alpine landscape")
@@ -205,6 +206,9 @@ async def run_curator_turn(
         '   - "refresh_picks": user asks for new picks, describes a visual change, dislikes/bans the current image, or steers subjects.\n'
         '   - "update_rules": user only states a standing visual preference.\n'
         '   - "none": purely informational question where current pool/picks should stay unchanged.\n'
+        "6. If the user asks to generate an AI wallpaper: when ai_wallpapers_enabled is true in state, "
+        'choose action="refresh_picks" and mention that a custom AI-generated pick will be included alongside real photos; '
+        "when false, explain they can enable 'Mix AI-generated wallpapers with real photos' in the Settings tab.\n"
         "Return STRICT JSON matching this exact schema:\n"
         "{\n"
         '  "reply": "1-2 concise friendly sentences",\n'
@@ -231,6 +235,7 @@ async def run_curator_turn(
         "theme_prompt": theme_prompt,
         "solar_phase": solar_phase,
         "prefer_dark": bool(is_dark),
+        "ai_wallpapers_enabled": bool(ai_wallpapers_enabled),
         "current_wallpaper": (
             {
                 "id": current_wp.get("id"),

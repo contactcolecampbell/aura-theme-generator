@@ -45,8 +45,8 @@ PlasmaExtras.Representation {
     collapseMarginsHint: true
     Layout.minimumWidth: Kirigami.Units.gridUnit * 27
     Layout.preferredWidth: Kirigami.Units.gridUnit * 29
-    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 54, desiredHeight)
-    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 54, desiredHeight)
+    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 57, desiredHeight)
+    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 57, desiredHeight)
 
     Timer {
         interval: 15000
@@ -119,6 +119,7 @@ PlasmaExtras.Representation {
                 llmProviderCombo.currentIndex = llmIdx;
             }
             visionCheck.checked = cfg.vision_vetting_enabled !== false;
+            aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
             gtk4Check.checked = cfg.sync_gtk4_accent !== false;
             alacrittyCheck.checked = !!cfg.sync_alacritty;
             konsoleCheck.checked = !!cfg.sync_konsole;
@@ -628,7 +629,7 @@ PlasmaExtras.Representation {
             ListView {
                 id: chatList
                 Layout.fillWidth: true
-                Layout.preferredHeight: 420
+                Layout.preferredHeight: 370
                 clip: true
                 spacing: Kirigami.Units.mediumSpacing
                 model: rep.plasmoidRoot.chatMessages || []
@@ -824,6 +825,184 @@ PlasmaExtras.Representation {
                     }
                 }
             }
+
+            PlasmaComponents3.Label {
+                Layout.fillWidth: true
+                visible: rep.plasmoidRoot.statusNotice !== ""
+                text: rep.plasmoidRoot.statusNotice
+                font.pointSize: rep.metaPt
+                color: Kirigami.Theme.neutralTextColor
+                wrapMode: Text.WordWrap
+            }
+
+            // Compact Current Wallpaper / Theme & Quick Feedback Footer
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: chatNowCol.implicitHeight + 14
+                radius: Kirigami.Units.cornerRadius
+                color: Qt.rgba(0.5, 0.5, 0.5, 0.08)
+                border.width: 1
+                border.color: Qt.rgba(0.5, 0.5, 0.5, 0.22)
+
+                ColumnLayout {
+                    id: chatNowCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 7
+                    spacing: Kirigami.Units.smallSpacing
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Rectangle {
+                            id: chatThumbBox
+                            Layout.preferredWidth: 84
+                            Layout.preferredHeight: 52
+                            radius: Math.max(4, Kirigami.Units.cornerRadius - 2)
+                            color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
+                            border.width: 1
+                            border.color: chatThumbMouse.containsMouse ? Kirigami.Theme.highlightColor : Qt.rgba(0.5, 0.5, 0.5, 0.28)
+                            clip: true
+
+                            readonly property string imgPath: (rep.currentWp && rep.currentWp.path) ? ("file://" + rep.currentWp.path) : ""
+
+                            Image {
+                                anchors.fill: parent
+                                anchors.margins: 1
+                                source: chatThumbBox.imgPath
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                cache: false
+                                smooth: true
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0, 0, 0, 0.35)
+                                visible: rep.plasmoidRoot.busy
+
+                                PlasmaComponents3.BusyIndicator {
+                                    anchors.centerIn: parent
+                                    width: 24
+                                    height: 24
+                                    running: rep.plasmoidRoot.busy
+                                }
+                            }
+
+                            MouseArea {
+                                id: chatThumbMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: rep.plasmoidRoot.activeTab = "controls"
+                            }
+
+                            PlasmaComponents3.ToolTip.visible: chatThumbMouse.containsMouse
+                            PlasmaComponents3.ToolTip.text: "Open full Controls view"
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    text: (rep.currentWp && rep.currentWp.title) ? rep.currentWp.title : "No active wallpaper"
+                                    font.pointSize: rep.metaPt
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: (rep.currentWp && rep.currentWp.palette && rep.currentWp.palette.swatches_hex) ? rep.currentWp.palette.swatches_hex.slice(0, 4) : []
+                                        delegate: Rectangle {
+                                            required property string modelData
+                                            width: 10
+                                            height: 10
+                                            radius: 5
+                                            color: modelData
+                                            border.width: 1
+                                            border.color: Qt.rgba(0.5, 0.5, 0.5, 0.45)
+                                        }
+                                    }
+                                }
+                            }
+
+                            PlasmaComponents3.Label {
+                                Layout.fillWidth: true
+                                font.pointSize: Math.max(9, rep.metaPt - 1)
+                                opacity: 0.80
+                                elide: Text.ElideRight
+                                text: "Theme: "
+                                      + (rep.activeThemeObj ? rep.activeThemeObj.name : "Aura")
+                                      + (rep.currentWp && rep.currentWp.source ? (" · " + rep.currentWp.source) : "")
+                            }
+                        }
+
+                        PlasmaComponents3.ToolButton {
+                            icon.name: "go-next"
+                            enabled: !rep.plasmoidRoot.busy
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            PlasmaComponents3.ToolTip.text: "Next wallpaper"
+                            onClicked: rep.plasmoidRoot.postApi("/api/next", {}, true)
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        PlasmaComponents3.Button {
+                            Layout.preferredHeight: 34
+                            font.pointSize: rep.metaPt
+                            enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
+                            text: {
+                                const w = rep.currentWp;
+                                const up = w ? Number(w.upvotes || 0) : 0;
+                                return up > 0 ? ("👍 " + up) : "👍 Like";
+                            }
+                            onClicked: {
+                                rep.plasmoidRoot.postApi("/api/vote", {vote: 1, reason: chatReasonField.text.trim()}, false);
+                                chatReasonField.text = "";
+                            }
+                        }
+
+                        PlasmaComponents3.Button {
+                            Layout.preferredHeight: 34
+                            font.pointSize: rep.metaPt
+                            enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
+                            text: "👎"
+                            PlasmaComponents3.ToolTip.text: "Never show again & skip"
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            onClicked: {
+                                rep.plasmoidRoot.postApi("/api/vote", {vote: -1, reason: chatReasonField.text.trim()}, true);
+                                chatReasonField.text = "";
+                            }
+                        }
+
+                        PlasmaComponents3.TextField {
+                            id: chatReasonField
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 34
+                            font.pointSize: rep.metaPt
+                            enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
+                            placeholderText: "Why? (optional learning note)"
+                            onAccepted: {
+                                rep.plasmoidRoot.postApi("/api/vote", {vote: 1, reason: text.trim()}, false);
+                                text = "";
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // ---- Inline Settings View (full height, no scroll) ----
@@ -887,6 +1066,15 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents3.CheckBox {
+                    id: aiWallpapersCheck
+                    text: "Mix AI-generated wallpapers with real photos"
+                    font.pointSize: rep.bodyPt
+                    checked: false
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.text: "Uses your Gemini (or OpenAI) key to generate custom wallpapers matching your theme and time of day alongside real photos."
+                }
+
+                PlasmaComponents3.CheckBox {
                     id: gtk4Check
                     text: "Sync GTK4 accent CSS"
                     font.pointSize: rep.bodyPt
@@ -926,6 +1114,7 @@ PlasmaExtras.Representation {
                             ollama_enabled: ollamaCheck.checked,
                             llm_provider: chosenLlm,
                             vision_vetting_enabled: visionCheck.checked,
+                            ai_wallpapers_enabled: aiWallpapersCheck.checked,
                             sync_gtk4_accent: gtk4Check.checked,
                             sync_alacritty: alacrittyCheck.checked,
                             sync_konsole: konsoleCheck.checked
