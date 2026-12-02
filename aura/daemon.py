@@ -256,6 +256,7 @@ class AuraDaemon:
         self._last_ai_error: str = ""
         self._last_applied_palette: AdaptivePalette | None = None
         self._theme_transition_gen: int = 0
+        self._theme_transition_task: asyncio.Task[Any] | None = None
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -750,6 +751,8 @@ class AuraDaemon:
 
     async def _delayed_color_reapply(self) -> None:
         await asyncio.sleep(5.0)
+        if self._theme_transition_task is not None and not self._theme_transition_task.done():
+            return
         if not self._stop_event.is_set():
             await self._reapply_current_palette()
 
@@ -1650,6 +1653,7 @@ class AuraDaemon:
             )
 
         prev_palette = self._resolve_previous_palette()
+        self._cancel_theme_transition()
 
         # Pre-compute palette tokens so UI/status shows accent immediately during fade
         palette = generate_palette(
@@ -1684,14 +1688,17 @@ class AuraDaemon:
         self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.emit_state_changed()
 
-        use_smooth = bool(
+        use_drift = bool(
             self.config.smooth_theme_transition
             and prev_palette is not None
             and prev_palette.is_dark == palette.is_dark
-            and self.config.fade_duration_ms >= 500
+            and self.config.theme_drift_seconds >= 5
             and palette_distance(prev_palette, palette) >= 4.0
         )
-        if not use_smooth:
+        if use_drift:
+            assert prev_palette is not None
+            self._start_theme_drift(palette, solar_state, wp, file_path, prev_palette)
+        else:
             # Wait for wallpaper crossfade to finish before single-step/polarity scheme switch
             delay = (
                 min(self.config.fade_duration_ms, 2500) / 1000.0 + 0.15
@@ -1699,15 +1706,14 @@ class AuraDaemon:
                 else 1.35
             )
             await asyncio.sleep(delay)
-
-        await self._apply_palette_object(
-            palette,
-            solar_state,
-            wp,
-            file_path,
-            prev_palette=prev_palette,
-            animate=use_smooth,
-        )
+            await self._apply_palette_object(
+                palette,
+                solar_state,
+                wp,
+                file_path,
+                prev_palette=prev_palette,
+                animate=False,
+            )
         self._prefetch_event.set()
         self.emit_state_changed()
         return {
@@ -1718,6 +1724,46 @@ class AuraDaemon:
             "accent": palette.accent_hex,
             "state": self.build_state_payload(),
         }
+
+    def _cancel_theme_transition(self) -> None:
+        self._theme_transition_gen += 1
+        task = self._theme_transition_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._theme_transition_task = None
+
+    def _start_theme_drift(
+        self,
+        palette: AdaptivePalette,
+        solar_state: SolarState,
+        wp: dict[str, Any],
+        file_path: Path,
+        prev_palette: AdaptivePalette,
+    ) -> None:
+        self._cancel_theme_transition()
+
+        async def _runner() -> None:
+            try:
+                await self._apply_palette_object(
+                    palette,
+                    solar_state,
+                    wp,
+                    file_path,
+                    prev_palette=prev_palette,
+                    animate=True,
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                LOG.warning("Background ambient theme drift failed: %s", exc)
+            finally:
+                if self._theme_transition_task is asyncio.current_task():
+                    self._theme_transition_task = None
+
+        task = asyncio.create_task(_runner())
+        self._theme_transition_task = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def _resolve_previous_palette(self) -> AdaptivePalette | None:
         if self._last_applied_palette is not None:
@@ -1766,10 +1812,15 @@ class AuraDaemon:
         self._theme_transition_gen += 1
         my_gen = self._theme_transition_gen
         if animate:
+            def _on_drift_step(step_slot: str, step_pal: AdaptivePalette) -> None:
+                self._last_applied_palette = step_pal
+                self.db.set_meta("active_scheme_slot", step_slot)
+                self.db.set_meta("last_applied_is_dark", "1" if step_pal.is_dark else "0")
+
             new_slot = await apply_color_scheme_transition(
                 prev_palette,
                 palette,
-                fade_duration_ms=self.config.fade_duration_ms,
+                drift_seconds=float(self.config.theme_drift_seconds),
                 smooth=self.config.smooth_theme_transition,
                 dark_base=self.config.dark_base_scheme,
                 light_base=self.config.light_base_scheme,
@@ -1779,7 +1830,10 @@ class AuraDaemon:
                 sync_konsole=self.config.sync_konsole,
                 paths=self.paths,
                 cancel_check=lambda: self._theme_transition_gen != my_gen or self._stop_event.is_set(),
+                on_step=_on_drift_step,
             )
+            if self._theme_transition_gen != my_gen or self._stop_event.is_set():
+                return self._last_applied_palette or palette
         else:
             new_slot = await apply_color_scheme(
                 palette,
@@ -1834,6 +1888,7 @@ class AuraDaemon:
         file_path = self._resolve_wallpaper_file(wp)
         if file_path is None:
             return
+        self._cancel_theme_transition()
         feats = features_from_dict(
             {
                 **(wp.get("palette") or {}),

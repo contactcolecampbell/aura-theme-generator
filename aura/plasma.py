@@ -243,18 +243,19 @@ async def apply_color_scheme(
     return next_slot
 
 
-def compute_transition_steps(fade_duration_ms: int) -> int:
-    """Choose lightweight stepped color count proportional to wallpaper fade duration."""
-    if int(fade_duration_ms) < 500:
+def compute_ambient_drift_steps(drift_seconds: float) -> int:
+    """Choose 6-8 subtle background OKLCH steps across drift_seconds (1 when < 5s)."""
+    if float(drift_seconds) < 5.0:
         return 1
-    return max(3, min(8, round(int(fade_duration_ms) / 350.0)))
+    return max(6, min(8, round(float(drift_seconds) / 2.8)))
 
 
 async def apply_color_scheme_transition(
     start_palette: AdaptivePalette | None,
     end_palette: AdaptivePalette,
     *,
-    fade_duration_ms: int = 1800,
+    drift_seconds: float = 20.0,
+    initial_delay_s: float = 0.0,
     smooth: bool = True,
     dark_base: str = "BreezeDark",
     light_base: str = "BreezeLight",
@@ -264,17 +265,18 @@ async def apply_color_scheme_transition(
     sync_konsole: bool = False,
     paths: AuraPaths | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    on_step: Callable[[str, AdaptivePalette], None] | None = None,
 ) -> str:
-    """Gradually step same-polarity Plasma colors in OKLCH synced with wallpaper fade duration."""
+    """Slowly drift same-polarity Plasma colors in OKLCH over ~15-25s in small subtle steps."""
     can_animate = (
         smooth
         and start_palette is not None
         and start_palette.is_dark == end_palette.is_dark
         and palette_distance(start_palette, end_palette) >= 4.0
     )
-    steps = compute_transition_steps(fade_duration_ms) if can_animate else 1
+    steps = compute_ambient_drift_steps(drift_seconds) if can_animate else 1
     if steps <= 1:
-        return await apply_color_scheme(
+        new_slot = await apply_color_scheme(
             end_palette,
             dark_base=dark_base,
             light_base=light_base,
@@ -285,16 +287,20 @@ async def apply_color_scheme_transition(
             sync_externals=True,
             paths=paths,
         )
+        if on_step is not None:
+            on_step(new_slot, end_palette)
+        return new_slot
 
     assert start_palette is not None
-    total_s = max(0.5, float(fade_duration_ms) / 1000.0)
+    total_s = max(5.0, float(drift_seconds))
+    lead_s = max(0.0, float(initial_delay_s))
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     current_slot = slot
     prev_applied = start_palette
 
     for idx in range(1, steps + 1):
-        target_elapsed = (idx / steps) * total_s
+        target_elapsed = lead_s + (idx / steps) * total_s
         remaining = target_elapsed - (loop.time() - t0)
         if remaining > 0.01:
             await asyncio.sleep(remaining)
@@ -324,6 +330,8 @@ async def apply_color_scheme_transition(
             paths=paths,
         )
         prev_applied = step_palette
+        if on_step is not None:
+            on_step(current_slot, step_palette)
 
     return current_slot
 

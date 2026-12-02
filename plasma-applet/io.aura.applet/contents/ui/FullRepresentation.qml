@@ -1040,11 +1040,11 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents3.CheckBox {
                     id: smoothThemeCheck
-                    text: "Gradually shift theme colors with fade"
+                    text: "Gradual ambient color drift (~20s)"
                     font.pointSize: rep.bodyPt
                     checked: true
                     PlasmaComponents3.ToolTip.visible: hovered
-                    PlasmaComponents3.ToolTip.text: "Smoothly steps system colors in OKLCH across the wallpaper fade duration (same dark/light mode)."
+                    PlasmaComponents3.ToolTip.text: "Gently steps system colors in OKLCH over ~20 seconds in the background after each wallpaper change (same dark/light mode)."
                 }
 
                 PlasmaComponents3.TextField {

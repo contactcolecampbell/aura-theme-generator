@@ -24,7 +24,7 @@ from aura.palette import (
     render_kde_colors,
     rgb255_to_oklch,
 )
-from aura.plasma import apply_color_scheme_transition, compute_transition_steps
+from aura.plasma import apply_color_scheme_transition, compute_ambient_drift_steps
 
 
 class TestImagingAndPalette(unittest.TestCase):
@@ -121,13 +121,14 @@ class TestImagingAndPalette(unittest.TestCase):
         self.assertNotEqual(mid_pal.accent_bg, pal_amber_dark.accent_bg)
         self.assertGreater(palette_distance(pal_blue_dark, pal_amber_dark), 20.0)
 
-        self.assertEqual(compute_transition_steps(300), 1)
-        self.assertEqual(compute_transition_steps(800), 3)
-        self.assertEqual(compute_transition_steps(1800), 5)
-        self.assertEqual(compute_transition_steps(4000), 8)
+        self.assertEqual(compute_ambient_drift_steps(4), 1)
+        self.assertEqual(compute_ambient_drift_steps(15), 6)
+        self.assertEqual(compute_ambient_drift_steps(20), 7)
+        self.assertEqual(compute_ambient_drift_steps(25), 8)
 
-        # Verify stepped transition ping-pongs slots and writes external files only on final step
+        # Verify ambient drift ping-pongs 7 slots, invokes on_step, and writes external files only on final step
         calls: list[tuple[str, bool, tuple[int, int, int]]] = []
+        step_events: list[tuple[str, tuple[int, int, int]]] = []
 
         async def _fake_apply(pal, *, slot="A", sync_externals=True, **kwargs):
             next_slot = "B" if slot == "A" else "A"
@@ -141,16 +142,39 @@ class TestImagingAndPalette(unittest.TestCase):
                 apply_color_scheme_transition(
                     pal_blue_dark,
                     pal_amber_dark,
-                    fade_duration_ms=1800,
+                    drift_seconds=20.0,
                     smooth=True,
                     slot="A",
+                    on_step=lambda s, p: step_events.append((s, p.accent_bg)),
                 )
             )
-            self.assertEqual(len(calls), 5)
-            self.assertEqual([c[0] for c in calls], ["B", "A", "B", "A", "B"])
-            self.assertEqual([c[1] for c in calls], [False, False, False, False, True])
+            self.assertEqual(len(calls), 7)
+            self.assertEqual([c[0] for c in calls], ["B", "A", "B", "A", "B", "A", "B"])
+            self.assertEqual([c[1] for c in calls], [False, False, False, False, False, False, True])
             self.assertEqual(calls[-1][2], pal_amber_dark.accent_bg)
             self.assertEqual(final_slot, "B")
+            self.assertEqual(len(step_events), 7)
+            self.assertEqual(step_events[-1], ("B", pal_amber_dark.accent_bg))
+
+            # Cancellation stops mid-drift cleanly and keeps on_step state consistent
+            calls.clear()
+            step_events.clear()
+            cancel_slot = asyncio.run(
+                apply_color_scheme_transition(
+                    pal_blue_dark,
+                    pal_amber_dark,
+                    drift_seconds=20.0,
+                    smooth=True,
+                    slot="A",
+                    cancel_check=lambda: len(calls) >= 3,
+                    on_step=lambda s, p: step_events.append((s, p.accent_bg)),
+                )
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(all(not c[1] for c in calls))
+            self.assertEqual(len(step_events), 3)
+            self.assertEqual(cancel_slot, "B")
+            self.assertEqual(step_events[-1][0], "B")
 
             # Cross-polarity dark -> light jumps in 1 crisp step
             calls.clear()
@@ -158,7 +182,7 @@ class TestImagingAndPalette(unittest.TestCase):
                 apply_color_scheme_transition(
                     pal_blue_dark,
                     pal_amber_light,
-                    fade_duration_ms=1800,
+                    drift_seconds=20.0,
                     smooth=True,
                     slot="A",
                 )
@@ -172,7 +196,7 @@ class TestImagingAndPalette(unittest.TestCase):
                 apply_color_scheme_transition(
                     pal_blue_dark,
                     pal_amber_dark,
-                    fade_duration_ms=1800,
+                    drift_seconds=20.0,
                     smooth=False,
                     slot="A",
                 )
@@ -185,7 +209,7 @@ class TestImagingAndPalette(unittest.TestCase):
                 apply_color_scheme_transition(
                     pal_blue_dark,
                     pal_blue_dark,
-                    fade_duration_ms=1800,
+                    drift_seconds=20.0,
                     smooth=True,
                     slot="A",
                 )
