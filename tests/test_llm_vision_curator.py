@@ -53,7 +53,8 @@ class _RecordingSession:
 
 class TestLLMClientVisionCurator(unittest.TestCase):
     def test_gemini_request_multimodal_and_ollama_fallback(self) -> None:
-        cfg = AuraConfig(llm_provider="gemini", llm_gemini_model="gemini-2.5-flash", ollama_enabled=True)
+        cfg = AuraConfig(llm_provider="gemini", ollama_enabled=True)
+        self.assertEqual(cfg.llm_gemini_model, "gemini-3.5-flash-lite")
         secrets = SecretStore(allow_keyring=False)
 
         with patch.dict(os.environ, {"AURA_GEMINI_API_KEY": "gem-test-key"}, clear=False):
@@ -93,9 +94,9 @@ class TestLLMClientVisionCurator(unittest.TestCase):
             self.assertEqual(parsed, {"hello": "world"})
             self.assertEqual(len(sess.calls), 1)
             url, hdrs, body = sess.calls[0]
-            self.assertIn("gemini-2.5-flash:generateContent", url)
+            self.assertIn("gemini-3.5-flash-lite:generateContent", url)
             self.assertEqual(hdrs.get("x-goog-api-key"), "gem-test-key")
-            self.assertEqual(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+            self.assertEqual(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "minimal")
             parts = body["contents"][-1]["parts"]
             self.assertEqual(parts[-1]["inline_data"]["mime_type"], "image/jpeg")
 

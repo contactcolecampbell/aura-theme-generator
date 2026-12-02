@@ -152,21 +152,21 @@ PlasmaExtras.Representation {
                 spacing: 2
 
                 PlasmaComponents3.ToolButton {
-                    icon.name: "view-preview"
-                    text: "Controls"
-                    font.pointSize: rep.metaPt
-                    checkable: true
-                    checked: rep.plasmoidRoot.activeTab === "controls"
-                    onClicked: rep.plasmoidRoot.activeTab = "controls"
-                }
-
-                PlasmaComponents3.ToolButton {
                     icon.name: "dialog-messages"
                     text: "Chat"
                     font.pointSize: rep.metaPt
                     checkable: true
                     checked: rep.plasmoidRoot.activeTab === "chat"
                     onClicked: rep.plasmoidRoot.activeTab = "chat"
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "view-preview"
+                    text: "Controls"
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: rep.plasmoidRoot.activeTab === "controls"
+                    onClicked: rep.plasmoidRoot.activeTab = "controls"
                 }
 
                 PlasmaComponents3.ToolButton {
@@ -930,7 +930,7 @@ PlasmaExtras.Representation {
                             sync_alacritty: alacrittyCheck.checked,
                             sync_konsole: konsoleCheck.checked
                         }, false, function() {
-                            rep.plasmoidRoot.activeTab = "controls";
+                            rep.plasmoidRoot.activeTab = "chat";
                         });
                     }
                 }

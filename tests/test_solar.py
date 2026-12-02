@@ -7,8 +7,10 @@ from datetime import datetime, timezone
 
 from aura.solar import (
     SolarPeriod,
+    _parse_iso6709_coords,
     compute_noaa_schedule,
     evaluate_solar_state,
+    is_dummy_nighttime_schedule,
     parse_nighttime_schedule,
 )
 
@@ -97,6 +99,32 @@ class TestSolar(unittest.TestCase):
             self.assertLess(p.morning_start_ms, p.morning_end_ms)
             self.assertLess(p.morning_end_ms, p.evening_start_ms)
             self.assertLess(p.evening_start_ms, p.evening_end_ms)
+        self.assertFalse(is_dummy_nighttime_schedule(periods))
+
+    def test_dummy_nighttime_schedule_and_iso6709_coords(self) -> None:
+        self.assertEqual(_parse_iso6709_coords("+4439-06336"), (44.65, -63.6))
+        self.assertIsNone(_parse_iso6709_coords("invalid"))
+
+        # Simulate unconfigured knighttimed 06:00/18:00 local schedule across 3 days
+        base_local = datetime(2026, 12, 2, 0, 0).astimezone()
+        dummy_periods = []
+        for day_off in range(3):
+            day = base_local.replace(day=base_local.day + day_off)
+            noon = day.replace(hour=12, minute=0, second=0)
+            morn_s = day.replace(hour=6, minute=0, second=0)
+            morn_e = day.replace(hour=6, minute=30, second=0)
+            eve_s = day.replace(hour=18, minute=0, second=0)
+            eve_e = day.replace(hour=18, minute=30, second=0)
+            dummy_periods.append(
+                SolarPeriod(
+                    noon_ms=int(noon.timestamp() * 1000),
+                    morning_start_ms=int(morn_s.timestamp() * 1000),
+                    morning_end_ms=int(morn_e.timestamp() * 1000),
+                    evening_start_ms=int(eve_s.timestamp() * 1000),
+                    evening_end_ms=int(eve_e.timestamp() * 1000),
+                )
+            )
+        self.assertTrue(is_dummy_nighttime_schedule(dummy_periods))
 
 
 if __name__ == "__main__":

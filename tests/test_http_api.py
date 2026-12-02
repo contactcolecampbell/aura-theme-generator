@@ -29,6 +29,8 @@ class TestDaemonHttpApi(unittest.TestCase):
                 with patch.dict(os.environ, env_patch):
                     paths = get_paths()
                     daemon = AuraDaemon(paths)
+                    daemon.secrets._allow_keyring = False
+                    daemon.secrets._cache.clear()
                     # Avoid modifying live KDE desktop during unit test
                     with patch.object(
                         daemon, "_reapply_current_palette", new=AsyncMock()

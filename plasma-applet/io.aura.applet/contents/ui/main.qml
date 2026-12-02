@@ -22,7 +22,7 @@ PlasmoidItem {
     property bool daemonOnline: false
     property bool busy: false
     property bool chatBusy: false
-    property string activeTab: "controls"  // "controls" | "chat" | "settings"
+    property string activeTab: "chat"  // "chat" | "controls" | "settings"
     property string statusNotice: ""
     property string _lastChatThemeSlug: ""
 
@@ -246,7 +246,10 @@ PlasmoidItem {
         }
     }
 
-    Component.onCompleted: fetchState()
+    Component.onCompleted: {
+        fetchState();
+        fetchChat();
+    }
 
     Plasmoid.contextualActions: [
         PlasmaCore.Action {

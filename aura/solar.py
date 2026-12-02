@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 LOG = logging.getLogger(__name__)
@@ -161,6 +164,95 @@ def _format_local_hhmm(ts_sec: float) -> str:
     return datetime.fromtimestamp(ts_sec).astimezone().strftime("%H:%M")
 
 
+_ISO6709_RE = re.compile(
+    r"^([+-])(\d{2})(\d{2})(\d{2})?([+-])(\d{3})(\d{2})(\d{2})?$"
+)
+
+
+def _parse_iso6709_coords(coord: str) -> tuple[float, float] | None:
+    """Parse ISO 6709 `+DDMM-DDDMM` or `+DDMMSS-DDDMMSS` zone1970.tab coordinates."""
+    m = _ISO6709_RE.match(coord.strip())
+    if not m:
+        return None
+    lat_sign = -1.0 if m.group(1) == "-" else 1.0
+    lat_deg = int(m.group(2))
+    lat_min = int(m.group(3))
+    lat_sec = int(m.group(4) or 0)
+    lon_sign = -1.0 if m.group(5) == "-" else 1.0
+    lon_deg = int(m.group(6))
+    lon_min = int(m.group(7))
+    lon_sec = int(m.group(8) or 0)
+    lat = round(lat_sign * (lat_deg + lat_min / 60.0 + lat_sec / 3600.0), 4)
+    lon = round(lon_sign * (lon_deg + lon_min / 60.0 + lon_sec / 3600.0), 4)
+    return lat, lon
+
+
+def detect_timezone_coordinates() -> tuple[float, float] | None:
+    """Resolve local system IANA timezone coordinates from `/usr/share/zoneinfo/zone1970.tab`."""
+    tz_name = ""
+    try:
+        resolved = os.path.realpath("/etc/localtime")
+        if "/zoneinfo/" in resolved:
+            tz_name = resolved.split("/zoneinfo/", 1)[1].strip()
+    except OSError:
+        tz_name = ""
+    if not tz_name:
+        tz_file = Path("/etc/timezone")
+        if tz_file.exists():
+            try:
+                tz_name = tz_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                tz_name = ""
+    if not tz_name:
+        return None
+
+    tab_path = Path("/usr/share/zoneinfo/zone1970.tab")
+    if not tab_path.exists():
+        return None
+    try:
+        for line in tab_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split("\t")
+            if len(parts) >= 3 and parts[2].strip() == tz_name:
+                coords = _parse_iso6709_coords(parts[1])
+                if coords is not None:
+                    return coords
+    except OSError:
+        return None
+    return None
+
+
+def resolve_fallback_coordinates(fallback_lat: float, fallback_lon: float) -> tuple[float, float]:
+    """Use timezone coordinates when config still holds the untouched default coordinates."""
+    if (round(float(fallback_lat), 2), round(float(fallback_lon), 2)) == (43.65, -79.38):
+        detected = detect_timezone_coordinates()
+        if detected is not None:
+            return detected
+    return float(fallback_lat), float(fallback_lon)
+
+
+def is_dummy_nighttime_schedule(periods: list[SolarPeriod]) -> bool:
+    """Detect KDE knighttimed's unconfigured 06:00/18:00 fallback (when geoclue/location is missing)."""
+    if len(periods) < 2:
+        return False
+    for p in periods:
+        morn_dt = datetime.fromtimestamp(p.morning_start_ms / 1000.0).astimezone()
+        noon_dt = datetime.fromtimestamp(p.noon_ms / 1000.0).astimezone()
+        eve_dt = datetime.fromtimestamp(p.evening_start_ms / 1000.0).astimezone()
+        morn_sec = morn_dt.hour * 3600 + morn_dt.minute * 60 + morn_dt.second
+        noon_sec = noon_dt.hour * 3600 + noon_dt.minute * 60 + noon_dt.second
+        eve_sec = eve_dt.hour * 3600 + eve_dt.minute * 60 + eve_dt.second
+        if (
+            abs(morn_sec - 6 * 3600) > 60
+            or abs(noon_sec - 12 * 3600) > 60
+            or abs(eve_sec - 18 * 3600) > 60
+        ):
+            return False
+    return True
+
+
 def evaluate_solar_state(
     periods: list[SolarPeriod],
     *,
@@ -192,8 +284,9 @@ def evaluate_solar_state(
         )
 
     if not periods:
-        # Fallback defensive schedule centered on current local clock
-        periods = compute_noaa_schedule(43.65, -79.38)
+        # Fallback defensive schedule anchored to local timezone coordinates
+        lat, lon = resolve_fallback_coordinates(43.65, -79.38)
+        periods = compute_noaa_schedule(lat, lon)
 
     # Find relevant period covering now_ms (from morning_start to next day's morning_start)
     current_period: SolarPeriod | None = None
@@ -308,9 +401,15 @@ class SolarTracker:
         self._on_schedule_updated = on_schedule_updated
         self._periods: list[SolarPeriod] = []
         self._source: str = "noaa"
+        self._last_noaa_coords: tuple[float, float] | None = None
         self._bus: Any = None
         self._mgr: Any = None
         self._cookie: int | None = None
+
+    def _compute_noaa_periods(self) -> list[SolarPeriod]:
+        lat, lon = resolve_fallback_coordinates(self.fallback_lat, self.fallback_lon)
+        self._last_noaa_coords = (lat, lon)
+        return compute_noaa_schedule(lat, lon)
 
     async def start(self) -> None:
         """Connect to org.kde.NightTime if available; otherwise populate NOAA fallback."""
@@ -330,15 +429,19 @@ class SolarTracker:
                 self._cookie = int(res["Cookie"].value)
             if "Schedule" in res:
                 parsed = parse_nighttime_schedule(res["Schedule"].value)
-                if parsed:
+                if parsed and not is_dummy_nighttime_schedule(parsed):
                     self._periods = parsed
                     self._source = "knighttimed"
+                elif parsed:
+                    LOG.info(
+                        "Ignoring unconfigured 06:00/18:00 knighttimed fallback; using NOAA solar schedule"
+                    )
             self._mgr.on_refreshed(self._handle_refreshed)
         except Exception as exc:
             LOG.info("Using NOAA solar fallback (org.kde.NightTime unavailable: %s)", exc)
 
         if not self._periods:
-            self._periods = compute_noaa_schedule(self.fallback_lat, self.fallback_lon)
+            self._periods = self._compute_noaa_periods()
             self._source = "noaa"
 
     def _handle_refreshed(self, data: dict[str, Any]) -> None:
@@ -346,9 +449,17 @@ class SolarTracker:
         if sched is not None:
             raw = sched.value if hasattr(sched, "value") else sched
             parsed = parse_nighttime_schedule(raw)
-            if parsed:
+            if parsed and not is_dummy_nighttime_schedule(parsed):
                 self._periods = parsed
                 self._source = "knighttimed"
+                if self._on_schedule_updated is not None:
+                    self._on_schedule_updated()
+            elif parsed and self._source != "noaa":
+                LOG.info(
+                    "Ignoring unconfigured 06:00/18:00 knighttimed fallback; using NOAA solar schedule"
+                )
+                self._periods = self._compute_noaa_periods()
+                self._source = "noaa"
                 if self._on_schedule_updated is not None:
                     self._on_schedule_updated()
 
@@ -372,11 +483,13 @@ class SolarTracker:
         self, *, solar_mode: str = "auto", now: float | None = None
     ) -> SolarState:
         """Evaluate current solar phase and next dark/light switch time."""
+        current_coords = resolve_fallback_coordinates(self.fallback_lat, self.fallback_lon)
         if self._source == "noaa" and (
             not self._periods
+            or self._last_noaa_coords != current_coords
             or (now or time.time()) * 1000 > self._periods[-1].evening_end_ms
         ):
-            self._periods = compute_noaa_schedule(self.fallback_lat, self.fallback_lon)
+            self._periods = self._compute_noaa_periods()
         return evaluate_solar_state(
             self._periods, now=now, solar_mode=solar_mode, source=self._source
         )

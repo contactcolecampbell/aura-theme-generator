@@ -148,6 +148,8 @@ async def vet_candidates_batch(
     system_prompt = (
         "You are a desktop wallpaper quality curator inspecting a numbered 2x2 contact sheet "
         "(#1 top-left, #2 top-right, #3 bottom-left, #4 bottom-right). "
+        "IMPORTANT: Ignore the small dark/cyan #1, #2, #3, #4 badges in the top-left corner of each tile — "
+        "those are contact-sheet slot numbers added by the harness, NOT text overlays inside the photograph. "
         "Score each slot honestly for use as a clean desktop wallpaper matching the theme. "
         "Reject images with road signs, heavy text overlays, watermarks, infographics/diagrams, "
         "unrelated buildings/portraits, low-res artifacts, or awkward collages. "

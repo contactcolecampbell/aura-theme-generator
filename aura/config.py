@@ -59,7 +59,7 @@ class AuraConfig:
         ]
     )
     llm_provider: str = "gemini"
-    llm_gemini_model: str = "gemini-2.5-flash"
+    llm_gemini_model: str = "gemini-3.5-flash-lite"
     llm_anthropic_model: str = "claude-haiku-4-5"
     llm_openai_model: str = "gpt-4.1-mini"
     llm_openai_base_url: str = "https://api.openai.com/v1"
@@ -75,7 +75,7 @@ class AuraConfig:
         if self.llm_provider not in valid_llm_providers:
             self.llm_provider = "gemini"
         if not isinstance(self.llm_gemini_model, str) or not self.llm_gemini_model.strip():
-            self.llm_gemini_model = "gemini-2.5-flash"
+            self.llm_gemini_model = "gemini-3.5-flash-lite"
         else:
             self.llm_gemini_model = self.llm_gemini_model.strip()
         if not isinstance(self.llm_anthropic_model, str) or not self.llm_anthropic_model.strip():

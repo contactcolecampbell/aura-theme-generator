@@ -590,6 +590,8 @@ class AuraDaemon:
 
         self._spawn_bg(self._scheduler_loop())
         self._spawn_bg(self._prefetch_loop())
+        if current_wp is not None:
+            self._spawn_bg(self._sync_solar_state_if_mismatched())
         active_theme = self.db.get_active_theme()
         if (
             active_theme["kind"] == "custom"
@@ -659,10 +661,12 @@ class AuraDaemon:
                     solar_state.phase,
                     "dark" if solar_state.is_dark else "light",
                 )
-                if not self.is_paused(now):
+                if self.is_paused(now):
+                    await self._reapply_current_palette()
+                else:
                     await self.rotate_now(skipped_early=False)
-                    # Re-apply subtle color scheme after 5s in case Plasma's day/night switcher fired
-                    self._spawn_bg(self._delayed_color_reapply())
+                # Re-apply subtle color scheme after 5s in case Plasma's day/night switcher fired
+                self._spawn_bg(self._delayed_color_reapply())
 
             # Hourly tick due?
             if now >= self._next_rotation_at:
@@ -1281,6 +1285,7 @@ class AuraDaemon:
             paths=self.paths,
         )
         self.db.set_meta("active_scheme_slot", new_slot)
+        self.db.set_meta("last_applied_is_dark", "1" if palette.is_dark else "0")
 
         merged_palette = dict(wp.get("palette") or {})
         merged_palette["accent_hex"] = palette.accent_hex
@@ -1336,6 +1341,50 @@ class AuraDaemon:
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
         await self._apply_palette_for_features(feats, solar_state, wp, file_path)
         self.emit_state_changed()
+
+    def _infer_applied_is_dark(self, current_wp: dict[str, Any] | None) -> bool | None:
+        meta = self.db.get_meta("last_applied_is_dark", "")
+        if meta in ("0", "1"):
+            return meta == "1"
+        if current_wp is not None:
+            win_bg = str((current_wp.get("palette") or {}).get("window_bg_hex") or "").strip()
+            if len(win_bg) == 7 and win_bg.startswith("#"):
+                try:
+                    r = int(win_bg[1:3], 16) / 255.0
+                    g = int(win_bg[3:5], 16) / 255.0
+                    b = int(win_bg[5:7], 16) / 255.0
+                    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    return luma < 0.45
+                except ValueError:
+                    pass
+        return None
+
+    async def _sync_solar_state_if_mismatched(self) -> None:
+        current_wp = self.db.get_current_wallpaper()
+        if current_wp is None:
+            return
+        now = time.time()
+        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+        applied_is_dark = self._infer_applied_is_dark(current_wp)
+        if applied_is_dark is not None and applied_is_dark == solar_state.is_dark:
+            return
+
+        LOG.info(
+            "Syncing startup solar theme (%s -> %s)",
+            applied_is_dark,
+            "dark" if solar_state.is_dark else "light",
+        )
+        self._last_solar_is_dark = solar_state.is_dark
+        mean_luma = current_wp.get("mean_luma")
+        lo, hi = solar_state.target_luma_range
+        luma_mismatch = mean_luma is not None and (
+            float(mean_luma) < (lo - 0.08) or float(mean_luma) > (hi + 0.08)
+        )
+        if not self.is_paused(now) and luma_mismatch:
+            await self.rotate_now(skipped_early=False)
+        else:
+            await self._reapply_current_palette()
+        self._spawn_bg(self._delayed_color_reapply())
 
     # ---- User Commands (Vote, Theme, Settings) ----
 

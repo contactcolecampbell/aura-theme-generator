@@ -74,7 +74,7 @@ class LLMClient:
 
     def _model_for(self, provider: str) -> str:
         if provider == "gemini":
-            return self.config.llm_gemini_model or "gemini-2.5-flash"
+            return self.config.llm_gemini_model or "gemini-3.5-flash-lite"
         if provider == "anthropic":
             return self.config.llm_anthropic_model or "claude-haiku-4-5"
         if provider == "openai":
@@ -240,7 +240,10 @@ class LLMClient:
             "temperature": temperature,
             "responseMimeType": "application/json",
         }
-        if "flash" in model.lower():
+        low_model = model.lower()
+        if "gemini-3" in low_model or "3." in low_model:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+        elif "2.5" in low_model and "flash" in low_model:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         payload = {
@@ -259,10 +262,27 @@ class LLMClient:
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as resp:
-            if resp.status != 200:
+            if resp.status == 400:
+                detail = await resp.text()
+                if "thinkingConfig" in payload.get("generationConfig", {}):
+                    payload["generationConfig"].pop("thinkingConfig", None)
+                    async with session.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout_s),
+                    ) as retry_resp:
+                        if retry_resp.status != 200:
+                            retry_detail = (await retry_resp.text())[:240]
+                            raise RuntimeError(f"HTTP {retry_resp.status}: {retry_detail}")
+                        body = await retry_resp.json(content_type=None)
+                else:
+                    raise RuntimeError(f"HTTP 400: {detail[:240]}")
+            elif resp.status != 200:
                 detail = (await resp.text())[:240]
                 raise RuntimeError(f"HTTP {resp.status}: {detail}")
-            body = await resp.json(content_type=None)
+            else:
+                body = await resp.json(content_type=None)
 
         candidates = body.get("candidates") or []
         if not candidates:
