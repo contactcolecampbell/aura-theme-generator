@@ -45,8 +45,8 @@ PlasmaExtras.Representation {
     collapseMarginsHint: true
     Layout.minimumWidth: Kirigami.Units.gridUnit * 27
     Layout.preferredWidth: Kirigami.Units.gridUnit * 29
-    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 57, desiredHeight)
-    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 57, desiredHeight)
+    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 59, desiredHeight)
+    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 59, desiredHeight)
 
     Timer {
         interval: 15000
@@ -109,6 +109,7 @@ PlasmaExtras.Representation {
             if (cfg.fade_duration_ms !== undefined) {
                 fadeSpin.value = Number(cfg.fade_duration_ms);
             }
+            smoothThemeCheck.checked = cfg.smooth_theme_transition !== false;
             if (cfg.local_wallpaper_dirs !== undefined) {
                 localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
             }
@@ -1037,6 +1038,15 @@ PlasmaExtras.Representation {
                     value: 1800
                 }
 
+                PlasmaComponents3.CheckBox {
+                    id: smoothThemeCheck
+                    text: "Gradually shift theme colors with fade"
+                    font.pointSize: rep.bodyPt
+                    checked: true
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.text: "Smoothly steps system colors in OKLCH across the wallpaper fade duration (same dark/light mode)."
+                }
+
                 PlasmaComponents3.TextField {
                     id: localDirsField
                     Kirigami.FormData.label: "Local folders:"
@@ -1110,6 +1120,7 @@ PlasmaExtras.Representation {
                         rep.plasmoidRoot.postApi("/api/config", {
                             interval_minutes: intervalSpin.value,
                             fade_duration_ms: fadeSpin.value,
+                            smooth_theme_transition: smoothThemeCheck.checked,
                             local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
                             ollama_enabled: ollamaCheck.checked,
                             llm_provider: chosenLlm,

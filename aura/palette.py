@@ -431,6 +431,105 @@ def generate_palette(
     )
 
 
+def ease_in_out_sine(t: float) -> float:
+    """Return smooth sinusoidal ease-in-out factor for t in [0, 1]."""
+    x = max(0.0, min(1.0, float(t)))
+    return 0.5 * (1.0 - math.cos(math.pi * x))
+
+
+def _interpolate_hue_deg(h1: float, h2: float, t: float) -> float:
+    dh = ((h2 - h1 + 540.0) % 360.0) - 180.0
+    return (h1 + dh * t + 360.0) % 360.0
+
+
+def interpolate_rgb255_oklch(c1: RGB255, c2: RGB255, t: float) -> RGB255:
+    """Interpolate two sRGB colors perceptually via OKLCH/OKLab."""
+    x = max(0.0, min(1.0, float(t)))
+    if x <= 0.0 or c1 == c2:
+        return c1
+    if x >= 1.0:
+        return c2
+
+    L1, a1, b1 = rgb255_to_oklab(c1)
+    L2, a2, b2 = rgb255_to_oklab(c2)
+    C1 = math.hypot(a1, b1)
+    C2 = math.hypot(a2, b2)
+
+    if C1 < 0.004 or C2 < 0.004:
+        L = L1 + (L2 - L1) * x
+        a = a1 + (a2 - a1) * x
+        b = b1 + (b2 - b1) * x
+        C = math.hypot(a, b)
+        H = (math.degrees(math.atan2(b, a)) + 360.0) % 360.0
+        return oklch_to_rgb255(L, C, H)
+
+    L = L1 + (L2 - L1) * x
+    C = C1 + (C2 - C1) * x
+    H1 = (math.degrees(math.atan2(b1, a1)) + 360.0) % 360.0
+    H2 = (math.degrees(math.atan2(b2, a2)) + 360.0) % 360.0
+    H = _interpolate_hue_deg(H1, H2, x)
+    return oklch_to_rgb255(L, C, H)
+
+
+def palette_distance(a: AdaptivePalette, b: AdaptivePalette) -> float:
+    """Return max RGB channel delta across primary palette tokens (255 on polarity change)."""
+    if a.is_dark != b.is_dark:
+        return 255.0
+    pairs = (
+        (a.window_bg, b.window_bg),
+        (a.view_bg, b.view_bg),
+        (a.header_bg, b.header_bg),
+        (a.accent_bg, b.accent_bg),
+        (a.accent_fg, b.accent_fg),
+    )
+    max_delta = 0.0
+    for c1, c2 in pairs:
+        for ch1, ch2 in zip(c1, c2):
+            diff = abs(ch1 - ch2)
+            if diff > max_delta:
+                max_delta = float(diff)
+    return max_delta
+
+
+def interpolate_palette(
+    start: AdaptivePalette, end: AdaptivePalette, t: float
+) -> AdaptivePalette:
+    """Perceptually interpolate two same-polarity AdaptivePalette snapshots at fraction t."""
+    x = max(0.0, min(1.0, float(t)))
+    if x <= 0.0:
+        return start
+    if x >= 1.0 or start.is_dark != end.is_dark:
+        return end
+
+    all_keys = set(start.overrides) | set(end.overrides)
+    blended_overrides: dict[tuple[str, str], RGB255] = {}
+    for key in all_keys:
+        c1 = start.overrides.get(key)
+        c2 = end.overrides.get(key)
+        if c1 is not None and c2 is not None:
+            blended_overrides[key] = interpolate_rgb255_oklch(c1, c2, x)
+        elif c2 is not None:
+            blended_overrides[key] = c2
+        elif c1 is not None:
+            blended_overrides[key] = c1
+
+    return AdaptivePalette(
+        is_dark=end.is_dark,
+        tint_strength=end.tint_strength,
+        dominant_hue_deg=_interpolate_hue_deg(start.dominant_hue_deg, end.dominant_hue_deg, x),
+        accent_hue_deg=_interpolate_hue_deg(start.accent_hue_deg, end.accent_hue_deg, x),
+        window_bg=interpolate_rgb255_oklch(start.window_bg, end.window_bg, x),
+        view_bg=interpolate_rgb255_oklch(start.view_bg, end.view_bg, x),
+        header_bg=interpolate_rgb255_oklch(start.header_bg, end.header_bg, x),
+        accent_bg=interpolate_rgb255_oklch(start.accent_bg, end.accent_bg, x),
+        accent_fg=interpolate_rgb255_oklch(start.accent_fg, end.accent_fg, x),
+        link_fg=interpolate_rgb255_oklch(start.link_fg, end.link_fg, x),
+        selection_fg=interpolate_rgb255_oklch(start.selection_fg, end.selection_fg, x),
+        swatches_hex=end.swatches_hex,
+        overrides=blended_overrides,
+    )
+
+
 def render_kde_colors(
     template_path: Path,
     palette: AdaptivePalette,

@@ -38,10 +38,11 @@ from aura.intelligence import (
     sanitize_search_query,
 )
 from aura.llm import LLMClient
-from aura.palette import AdaptivePalette, generate_palette, run_user_hooks
+from aura.palette import AdaptivePalette, generate_palette, palette_distance, run_user_hooks
 from aura.paths import AuraPaths, ensure_dirs, get_paths
 from aura.plasma import (
     apply_color_scheme,
+    apply_color_scheme_transition,
     apply_wallpaper,
     detect_display_resolution,
     is_fullscreen_or_inhibited,
@@ -253,6 +254,8 @@ class AuraDaemon:
         self._last_ai_gen_at: float = 0.0
         self._ai_backoff_until: float = 0.0
         self._last_ai_error: str = ""
+        self._last_applied_palette: AdaptivePalette | None = None
+        self._theme_transition_gen: int = 0
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -1646,6 +1649,8 @@ class AuraDaemon:
                 phash=int(wp.get("phash") or 0),
             )
 
+        prev_palette = self._resolve_previous_palette()
+
         # Pre-compute palette tokens so UI/status shows accent immediately during fade
         palette = generate_palette(
             feats,
@@ -1679,15 +1684,30 @@ class AuraDaemon:
         self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.emit_state_changed()
 
-        # Wait for wallpaper crossfade to finish before applying Plasma color scheme
-        delay = (
-            min(self.config.fade_duration_ms, 2500) / 1000.0 + 0.15
-            if plugin_used == "io.aura.fade"
-            else 1.35
+        use_smooth = bool(
+            self.config.smooth_theme_transition
+            and prev_palette is not None
+            and prev_palette.is_dark == palette.is_dark
+            and self.config.fade_duration_ms >= 500
+            and palette_distance(prev_palette, palette) >= 4.0
         )
-        await asyncio.sleep(delay)
+        if not use_smooth:
+            # Wait for wallpaper crossfade to finish before single-step/polarity scheme switch
+            delay = (
+                min(self.config.fade_duration_ms, 2500) / 1000.0 + 0.15
+                if plugin_used == "io.aura.fade"
+                else 1.35
+            )
+            await asyncio.sleep(delay)
 
-        await self._apply_palette_object(palette, solar_state, wp, file_path)
+        await self._apply_palette_object(
+            palette,
+            solar_state,
+            wp,
+            file_path,
+            prev_palette=prev_palette,
+            animate=use_smooth,
+        )
         self._prefetch_event.set()
         self.emit_state_changed()
         return {
@@ -1699,24 +1719,79 @@ class AuraDaemon:
             "state": self.build_state_payload(),
         }
 
+    def _resolve_previous_palette(self) -> AdaptivePalette | None:
+        if self._last_applied_palette is not None:
+            return self._last_applied_palette
+        prev_wp = self.db.get_current_wallpaper()
+        if prev_wp is None:
+            return None
+        prev_pal_meta = prev_wp.get("palette") or {}
+        if prev_wp.get("mean_luma") is None and not prev_pal_meta:
+            return None
+        prev_feats = features_from_dict(
+            {
+                **prev_pal_meta,
+                "mean_luma": prev_wp.get("mean_luma"),
+                "saturation": prev_wp.get("saturation"),
+                "busyness": prev_wp.get("busyness"),
+                "dominant_hue_deg": prev_wp.get("dominant_hue"),
+            },
+            width=int(prev_wp.get("width") or 0),
+            height=int(prev_wp.get("height") or 0),
+            phash=int(prev_wp.get("phash") or 0),
+        )
+        inferred_dark = self._infer_applied_is_dark(prev_wp)
+        if inferred_dark is None:
+            inferred_dark = self.solar.current_state(solar_mode=self.config.solar_mode).is_dark
+        try:
+            return generate_palette(
+                prev_feats,
+                is_dark=inferred_dark,
+                tint_strength=self.config.tint_strength,
+            )
+        except Exception:
+            return None
+
     async def _apply_palette_object(
         self,
         palette: AdaptivePalette,
         solar_state: SolarState,
         wp: dict[str, Any],
         file_path: Path,
+        *,
+        prev_palette: AdaptivePalette | None = None,
+        animate: bool = False,
     ) -> AdaptivePalette:
         slot = self.db.get_meta("active_scheme_slot", "A")
-        new_slot = await apply_color_scheme(
-            palette,
-            dark_base=self.config.dark_base_scheme,
-            light_base=self.config.light_base_scheme,
-            slot=slot,
-            sync_gtk4_accent=self.config.sync_gtk4_accent,
-            sync_alacritty=self.config.sync_alacritty,
-            sync_konsole=self.config.sync_konsole,
-            paths=self.paths,
-        )
+        self._theme_transition_gen += 1
+        my_gen = self._theme_transition_gen
+        if animate:
+            new_slot = await apply_color_scheme_transition(
+                prev_palette,
+                palette,
+                fade_duration_ms=self.config.fade_duration_ms,
+                smooth=self.config.smooth_theme_transition,
+                dark_base=self.config.dark_base_scheme,
+                light_base=self.config.light_base_scheme,
+                slot=slot,
+                sync_gtk4_accent=self.config.sync_gtk4_accent,
+                sync_alacritty=self.config.sync_alacritty,
+                sync_konsole=self.config.sync_konsole,
+                paths=self.paths,
+                cancel_check=lambda: self._theme_transition_gen != my_gen or self._stop_event.is_set(),
+            )
+        else:
+            new_slot = await apply_color_scheme(
+                palette,
+                dark_base=self.config.dark_base_scheme,
+                light_base=self.config.light_base_scheme,
+                slot=slot,
+                sync_gtk4_accent=self.config.sync_gtk4_accent,
+                sync_alacritty=self.config.sync_alacritty,
+                sync_konsole=self.config.sync_konsole,
+                paths=self.paths,
+            )
+        self._last_applied_palette = palette
         self.db.set_meta("active_scheme_slot", new_slot)
         self.db.set_meta("last_applied_is_dark", "1" if palette.is_dark else "0")
 

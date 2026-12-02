@@ -19,6 +19,7 @@ class AuraConfig:
 
     interval_minutes: int = 60
     fade_duration_ms: int = 1800
+    smooth_theme_transition: bool = True
     tint_strength: str = "subtle"
     solar_mode: str = "auto"
     fallback_lat: float = 43.65
@@ -102,6 +103,7 @@ class AuraConfig:
         self.ai_wallpaper_ratio = max(0.0, min(1.0, float(self.ai_wallpaper_ratio)))
         self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
         self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
+        self.smooth_theme_transition = bool(self.smooth_theme_transition)
         self.prefetch_target = max(1, min(25, int(self.prefetch_target)))
         self.cache_max_mb = max(50, min(20480, int(self.cache_max_mb)))
         self.replay_p_max = max(0.0, min(0.8, float(self.replay_p_max)))

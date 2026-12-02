@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from PIL import Image
@@ -12,12 +14,17 @@ from aura.db import hamming_distance64
 from aura.imaging import analyze_image, compute_dhash64
 from aura.palette import (
     contrast_ratio,
+    ease_in_out_sine,
     generate_palette,
+    interpolate_palette,
+    interpolate_rgb255_oklch,
     oklch_to_rgb255,
+    palette_distance,
     parse_kde_colors_file,
     render_kde_colors,
     rgb255_to_oklch,
 )
+from aura.plasma import apply_color_scheme_transition, compute_transition_steps
 
 
 class TestImagingAndPalette(unittest.TestCase):
@@ -83,6 +90,108 @@ class TestImagingAndPalette(unittest.TestCase):
             self.assertEqual(reparsed["[General]"]["ColorScheme"], "AuraDynamicA")
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    def test_oklch_palette_interpolation_and_stepped_transition(self) -> None:
+        self.assertAlmostEqual(ease_in_out_sine(0.0), 0.0, places=6)
+        self.assertAlmostEqual(ease_in_out_sine(0.5), 0.5, places=6)
+        self.assertAlmostEqual(ease_in_out_sine(1.0), 1.0, places=6)
+
+        # Chromatic midpoint stays vivid (unlike linear RGB washout)
+        mid_accent = interpolate_rgb255_oklch((40, 120, 230), (235, 145, 40), 0.5)
+        _, mid_c, _ = rgb255_to_oklch(mid_accent)
+        self.assertGreaterEqual(mid_c, 0.08)
+
+        # Near-achromatic neutrals stay neutral cleanly
+        mid_neutral = interpolate_rgb255_oklch((30, 32, 35), (36, 33, 31), 0.5)
+        _, neu_c, _ = rgb255_to_oklch(mid_neutral)
+        self.assertLess(neu_c, 0.02)
+
+        blue_img = self._make_gradient_image(15, 45, 160, 40, 130, 240)
+        amber_img = self._make_gradient_image(180, 90, 20, 245, 170, 50)
+        pal_blue_dark = generate_palette(analyze_image(blue_img), is_dark=True, tint_strength="balanced")
+        pal_amber_dark = generate_palette(analyze_image(amber_img), is_dark=True, tint_strength="balanced")
+        pal_amber_light = generate_palette(analyze_image(amber_img), is_dark=False, tint_strength="balanced")
+
+        self.assertIs(interpolate_palette(pal_blue_dark, pal_amber_dark, 0.0), pal_blue_dark)
+        self.assertIs(interpolate_palette(pal_blue_dark, pal_amber_dark, 1.0), pal_amber_dark)
+        self.assertIs(interpolate_palette(pal_blue_dark, pal_amber_light, 0.5), pal_amber_light)
+
+        mid_pal = interpolate_palette(pal_blue_dark, pal_amber_dark, 0.5)
+        self.assertNotEqual(mid_pal.accent_bg, pal_blue_dark.accent_bg)
+        self.assertNotEqual(mid_pal.accent_bg, pal_amber_dark.accent_bg)
+        self.assertGreater(palette_distance(pal_blue_dark, pal_amber_dark), 20.0)
+
+        self.assertEqual(compute_transition_steps(300), 1)
+        self.assertEqual(compute_transition_steps(800), 3)
+        self.assertEqual(compute_transition_steps(1800), 5)
+        self.assertEqual(compute_transition_steps(4000), 8)
+
+        # Verify stepped transition ping-pongs slots and writes external files only on final step
+        calls: list[tuple[str, bool, tuple[int, int, int]]] = []
+
+        async def _fake_apply(pal, *, slot="A", sync_externals=True, **kwargs):
+            next_slot = "B" if slot == "A" else "A"
+            calls.append((next_slot, sync_externals, pal.accent_bg))
+            return next_slot
+
+        with patch("aura.plasma.apply_color_scheme", side_effect=_fake_apply), patch(
+            "aura.plasma.asyncio.sleep", new=AsyncMock()
+        ):
+            final_slot = asyncio.run(
+                apply_color_scheme_transition(
+                    pal_blue_dark,
+                    pal_amber_dark,
+                    fade_duration_ms=1800,
+                    smooth=True,
+                    slot="A",
+                )
+            )
+            self.assertEqual(len(calls), 5)
+            self.assertEqual([c[0] for c in calls], ["B", "A", "B", "A", "B"])
+            self.assertEqual([c[1] for c in calls], [False, False, False, False, True])
+            self.assertEqual(calls[-1][2], pal_amber_dark.accent_bg)
+            self.assertEqual(final_slot, "B")
+
+            # Cross-polarity dark -> light jumps in 1 crisp step
+            calls.clear()
+            asyncio.run(
+                apply_color_scheme_transition(
+                    pal_blue_dark,
+                    pal_amber_light,
+                    fade_duration_ms=1800,
+                    smooth=True,
+                    slot="A",
+                )
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1])
+
+            # smooth=False or negligible difference uses 1 step
+            calls.clear()
+            asyncio.run(
+                apply_color_scheme_transition(
+                    pal_blue_dark,
+                    pal_amber_dark,
+                    fade_duration_ms=1800,
+                    smooth=False,
+                    slot="A",
+                )
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1])
+
+            calls.clear()
+            asyncio.run(
+                apply_color_scheme_transition(
+                    pal_blue_dark,
+                    pal_blue_dark,
+                    fade_duration_ms=1800,
+                    smooth=True,
+                    slot="A",
+                )
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1])
 
 
 if __name__ == "__main__":

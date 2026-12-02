@@ -9,11 +9,14 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from aura.palette import (
     AdaptivePalette,
+    ease_in_out_sine,
     find_color_scheme_path,
+    interpolate_palette,
+    palette_distance,
     remove_gtk4_accent_import,
     render_kde_colors,
     write_alacritty_theme,
@@ -192,6 +195,7 @@ async def apply_color_scheme(
     sync_gtk4_accent: bool = True,
     sync_alacritty: bool = False,
     sync_konsole: bool = False,
+    sync_externals: bool = True,
     paths: AuraPaths | None = None,
 ) -> str:
     """Write ping-ponged AuraDynamic{slot}.colors and apply it live in KDE Plasma."""
@@ -219,23 +223,109 @@ async def apply_color_scheme(
     if rc != 0:
         LOG.warning("plasma-apply-colorscheme %s returned %s: %s", scheme_name, rc, err)
 
-    if sync_gtk4_accent:
-        try:
-            write_gtk4_accent_css(palette, p.gtk4_dir)
-        except Exception as exc:
-            LOG.debug("GTK4 accent sync failed: %s", exc)
-    if sync_alacritty:
-        try:
-            write_alacritty_theme(palette, p.alacritty_theme_file)
-        except Exception as exc:
-            LOG.debug("Alacritty theme sync failed: %s", exc)
-    if sync_konsole:
-        try:
-            write_konsole_scheme(palette, p.konsole_dir)
-        except Exception as exc:
-            LOG.debug("Konsole theme sync failed: %s", exc)
+    if sync_externals:
+        if sync_gtk4_accent:
+            try:
+                write_gtk4_accent_css(palette, p.gtk4_dir)
+            except Exception as exc:
+                LOG.debug("GTK4 accent sync failed: %s", exc)
+        if sync_alacritty:
+            try:
+                write_alacritty_theme(palette, p.alacritty_theme_file)
+            except Exception as exc:
+                LOG.debug("Alacritty theme sync failed: %s", exc)
+        if sync_konsole:
+            try:
+                write_konsole_scheme(palette, p.konsole_dir)
+            except Exception as exc:
+                LOG.debug("Konsole theme sync failed: %s", exc)
 
     return next_slot
+
+
+def compute_transition_steps(fade_duration_ms: int) -> int:
+    """Choose lightweight stepped color count proportional to wallpaper fade duration."""
+    if int(fade_duration_ms) < 500:
+        return 1
+    return max(3, min(8, round(int(fade_duration_ms) / 350.0)))
+
+
+async def apply_color_scheme_transition(
+    start_palette: AdaptivePalette | None,
+    end_palette: AdaptivePalette,
+    *,
+    fade_duration_ms: int = 1800,
+    smooth: bool = True,
+    dark_base: str = "BreezeDark",
+    light_base: str = "BreezeLight",
+    slot: str = "A",
+    sync_gtk4_accent: bool = True,
+    sync_alacritty: bool = False,
+    sync_konsole: bool = False,
+    paths: AuraPaths | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Gradually step same-polarity Plasma colors in OKLCH synced with wallpaper fade duration."""
+    can_animate = (
+        smooth
+        and start_palette is not None
+        and start_palette.is_dark == end_palette.is_dark
+        and palette_distance(start_palette, end_palette) >= 4.0
+    )
+    steps = compute_transition_steps(fade_duration_ms) if can_animate else 1
+    if steps <= 1:
+        return await apply_color_scheme(
+            end_palette,
+            dark_base=dark_base,
+            light_base=light_base,
+            slot=slot,
+            sync_gtk4_accent=sync_gtk4_accent,
+            sync_alacritty=sync_alacritty,
+            sync_konsole=sync_konsole,
+            sync_externals=True,
+            paths=paths,
+        )
+
+    assert start_palette is not None
+    total_s = max(0.5, float(fade_duration_ms) / 1000.0)
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    current_slot = slot
+    prev_applied = start_palette
+
+    for idx in range(1, steps + 1):
+        target_elapsed = (idx / steps) * total_s
+        remaining = target_elapsed - (loop.time() - t0)
+        if remaining > 0.01:
+            await asyncio.sleep(remaining)
+        if cancel_check is not None and cancel_check():
+            break
+
+        is_final = idx == steps
+        step_palette = (
+            end_palette
+            if is_final
+            else interpolate_palette(
+                start_palette, end_palette, ease_in_out_sine(idx / steps)
+            )
+        )
+        if not is_final and palette_distance(prev_applied, step_palette) < 1.0:
+            continue
+
+        current_slot = await apply_color_scheme(
+            step_palette,
+            dark_base=dark_base,
+            light_base=light_base,
+            slot=current_slot,
+            sync_gtk4_accent=sync_gtk4_accent,
+            sync_alacritty=sync_alacritty,
+            sync_konsole=sync_konsole,
+            sync_externals=is_final,
+            paths=paths,
+        )
+        prev_applied = step_palette
+
+    return current_slot
 
 
 async def restore_original_desktop(paths: AuraPaths | None = None) -> dict[str, Any]:
