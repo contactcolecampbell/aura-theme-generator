@@ -145,12 +145,31 @@ async def vet_candidates_batch(
             }
         )
 
+    if solar_phase == "night" or is_dark:
+        lighting_rule = (
+            "CRITICAL TIME-OF-DAY RULE: It is NIGHT / DARK MODE. You MUST set reject=true "
+            "for bright sunny daytime photos, bright blue skies, or sunlit bright snowfields! "
+            "Only accept genuine nighttime, moonlit, starry, floodlit night, or dark twilight/blue-hour scenes. "
+        )
+    elif solar_phase == "day":
+        lighting_rule = (
+            "CRITICAL TIME-OF-DAY RULE: It is DAYTIME / LIGHT MODE. You MUST set reject=true "
+            "for dark nighttime, pitch-black, starry night, or midnight scenes! "
+            "Only accept genuine well-lit daytime, morning, or bright sunlit scenes. "
+        )
+    else:
+        lighting_rule = (
+            "TIME-OF-DAY RULE: It is golden hour / twilight. Prefer warm sunset/sunrise/alpenglow/dusk lighting; "
+            "reject harsh noon glare or pitch-black midnight. "
+        )
+
     system_prompt = (
         "You are a desktop wallpaper quality curator inspecting a numbered 2x2 contact sheet "
         "(#1 top-left, #2 top-right, #3 bottom-left, #4 bottom-right). "
         "IMPORTANT: Ignore the small dark/cyan #1, #2, #3, #4 badges in the top-left corner of each tile — "
         "those are contact-sheet slot numbers added by the harness, NOT text overlays inside the photograph. "
-        "Score each slot honestly for use as a clean desktop wallpaper matching the theme. "
+        + lighting_rule
+        + "Score each slot honestly for use as a clean desktop wallpaper matching the theme. "
         "Reject images with road signs, heavy text overlays, watermarks, infographics/diagrams, "
         "unrelated buildings/portraits, low-res artifacts, or awkward collages. "
         'Return strict JSON only: {"items": [{"slot": 1, "fit": 0.0, "reject": false, "reason": "short phrase"}]}.'

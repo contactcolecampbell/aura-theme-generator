@@ -12,7 +12,7 @@ from aura.config import AuraConfig
 from aura.db import AuraDB
 from aura.imaging import ImageFeatures, features_from_dict
 from aura.intelligence import extract_keywords
-from aura.solar import SolarState
+from aura.solar import SolarState, luma_matches_solar
 
 
 @dataclass(frozen=True)
@@ -146,14 +146,14 @@ def score_candidate(
     """Score a wallpaper candidate from solar luma fit, display fit, tags, and taste."""
     score = 1.0
 
-    # 1. Solar luminance fit
+    # 1. Solar luminance fit (dominant factor so daytime/nighttime photos don't mix)
     lo, hi = target_luma_range
     mid = 0.5 * (lo + hi)
     if lo <= features.mean_luma <= hi:
-        score += 0.45 - 0.35 * abs(features.mean_luma - mid)
+        score += 0.75 - 0.55 * abs(features.mean_luma - mid)
     else:
         dist = min(abs(features.mean_luma - lo), abs(features.mean_luma - hi))
-        score -= min(1.5, dist * 3.0)
+        score -= min(3.5, dist * 6.0)
 
     # 2. Resolution & aspect ratio fit
     if features.width > 0 and features.height > 0:
@@ -228,12 +228,22 @@ def _weighted_sample(
 
 def _phase_fallbacks(solar_phase: str) -> list[str]:
     if solar_phase == "day":
-        return ["day", "dawn", "dusk"]
+        return ["day", "dawn"]
     if solar_phase == "night":
-        return ["night", "dusk", "dawn"]
+        return ["night", "dusk"]
     if solar_phase == "dawn":
-        return ["dawn", "day", "dusk"]
-    return ["dusk", "night", "dawn"]
+        return ["dawn", "day"]
+    return ["dusk", "night"]
+
+
+def _wp_matches_solar(wp: dict[str, Any], solar_state: SolarState) -> bool:
+    p90 = (wp.get("palette") or {}).get("p90_luma")
+    return luma_matches_solar(
+        wp.get("mean_luma"),
+        p90,
+        solar_state.phase,
+        solar_state.is_dark,
+    )
 
 
 def _luma_distance(wp: dict[str, Any], target_luma_range: tuple[float, float]) -> float:
@@ -279,13 +289,13 @@ def select_next_wallpaper(
         if not all_favs:
             return SelectionDecision(None, False, "no_favorites")
 
-        # Prefer favorites matching current solar phase or within target luminance range
-        lo, hi = solar_state.target_luma_range
+        # Prefer favorites matching both solar phase and luminance range
         phase_matched: list[dict[str, Any]] = []
         for wp in all_favs:
+            if not _wp_matches_solar(wp, solar_state):
+                continue
             phases = db.get_favorite_phases(wp["id"])
-            luma = wp.get("mean_luma")
-            if solar_state.phase in phases or (luma is not None and lo <= float(luma) <= hi):
+            if solar_state.phase in phases or wp.get("mean_luma") is not None:
                 phase_matched.append(wp)
         pool = phase_matched if phase_matched else sorted(
             all_favs, key=lambda w: _luma_distance(w, solar_state.target_luma_range)
@@ -354,6 +364,8 @@ def select_next_wallpaper(
                     continue
                 if not _is_valid_non_banned(db, wp):
                     continue
+                if not _wp_matches_solar(wp, solar_state):
+                    continue
                 if db.is_phash_seen(wp.get("phash"), max_hamming=8):
                     continue
                 if all(existing["id"] != wp["id"] for existing in seen_candidates):
@@ -418,6 +430,8 @@ def select_next_wallpaper(
         for wp in batch:
             if not _is_valid_non_banned(db, wp):
                 continue
+            if not _wp_matches_solar(wp, solar_state):
+                continue
             if all(existing["id"] != wp["id"] for existing in fresh_candidates):
                 fresh_candidates.append(wp)
         if fresh_candidates:
@@ -434,6 +448,8 @@ def select_next_wallpaper(
 
     for wp in theme_favs:
         if wp["id"] == current_wp_id:
+            continue
+        if not _wp_matches_solar(wp, solar_state):
             continue
         wp_phases = db.get_favorite_phases(wp["id"])
         lo, hi = solar_state.target_luma_range

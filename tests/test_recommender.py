@@ -218,6 +218,50 @@ class TestRecommender(unittest.TestCase):
         self.assertFalse(dec.was_replay)
         self.assertEqual(dec.wallpaper["id"], brand_new["id"])
 
+    def test_night_day_strict_luma_filtering(self) -> None:
+        theme = self.db.get_active_theme()
+        now = 1_000_000.0
+        night_state = SolarState(
+            phase="night",
+            is_dark=True,
+            target_luma_range=(0.008, 0.14),
+            next_transition_at=None,
+            next_transition_label="Sunrise 07:30",
+            source="test",
+        )
+        bright_day = self.db.upsert_wallpaper(
+            source="wikimedia",
+            external_id="day1",
+            url_full="https://x/day1.jpg",
+            mean_luma=0.35,
+            palette={"p90_luma": 0.60},
+        )
+        dark_night = self.db.upsert_wallpaper(
+            source="wallhaven",
+            external_id="night1",
+            url_full="https://x/night1.jpg",
+            mean_luma=0.06,
+            palette={"p90_luma": 0.16},
+        )
+        # Even if bright_day was erroneously linked with a higher score to night,
+        # night mode must skip it and select dark_night.
+        self.db.link_wallpaper_theme(bright_day["id"], theme["id"], "night", 9.5)
+        self.db.link_wallpaper_theme(dark_night["id"], theme["id"], "night", 1.2)
+        self.db.link_wallpaper_theme(bright_day["id"], theme["id"], "day", 1.2)
+        self.db.link_wallpaper_theme(dark_night["id"], theme["id"], "day", 9.5)
+
+        dec_night = select_next_wallpaper(
+            self.db, theme, night_state, self.cfg, now=now, rng=random.Random(0)
+        )
+        self.assertIsNotNone(dec_night.wallpaper)
+        self.assertEqual(dec_night.wallpaper["id"], dark_night["id"])
+
+        dec_day = select_next_wallpaper(
+            self.db, theme, self.day_state, self.cfg, now=now, rng=random.Random(0)
+        )
+        self.assertIsNotNone(dec_day.wallpaper)
+        self.assertEqual(dec_day.wallpaper["id"], bright_day["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

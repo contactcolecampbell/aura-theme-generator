@@ -11,6 +11,7 @@ from aura.solar import (
     compute_noaa_schedule,
     evaluate_solar_state,
     is_dummy_nighttime_schedule,
+    luma_matches_solar,
     parse_nighttime_schedule,
 )
 
@@ -125,6 +126,20 @@ class TestSolar(unittest.TestCase):
                 )
             )
         self.assertTrue(is_dummy_nighttime_schedule(dummy_periods))
+
+    def test_luma_matches_solar_day_and_night(self) -> None:
+        # Sunlit alpine snow (linear mean_luma=0.28, p90=0.52) passes day, fails night/dark-dusk
+        self.assertTrue(luma_matches_solar(0.28, 0.52, "day", False))
+        self.assertFalse(luma_matches_solar(0.28, 0.52, "night", True))
+        self.assertFalse(luma_matches_solar(0.28, 0.52, "dusk", True))
+
+        # True nighttime ski/mountain photo (mean_luma=0.06, p90=0.17) passes night/dusk, fails day
+        self.assertTrue(luma_matches_solar(0.06, 0.17, "night", True))
+        self.assertTrue(luma_matches_solar(0.06, 0.17, "dusk", True))
+        self.assertFalse(luma_matches_solar(0.06, 0.17, "day", False))
+
+        # Bright highlights over moderate dark average still fail strict night check
+        self.assertFalse(luma_matches_solar(0.16, 0.65, "night", True))
 
 
 if __name__ == "__main__":

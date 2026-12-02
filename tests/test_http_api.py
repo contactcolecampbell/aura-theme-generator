@@ -105,8 +105,15 @@ class TestDaemonHttpApi(unittest.TestCase):
 
                                 pic_dir = Path(tmp) / "pics"
                                 pic_dir.mkdir(parents=True, exist_ok=True)
-                                local_img = pic_dir / "mountains_alpine.jpg"
-                                Image.new("RGB", (2560, 1600), (45, 95, 145)).save(local_img)
+                                Image.new("RGB", (2560, 1600), (20, 35, 65)).save(
+                                    pic_dir / "mountains_night.jpg"
+                                )
+                                Image.new("RGB", (2560, 1600), (75, 115, 150)).save(
+                                    pic_dir / "mountains_twilight.jpg"
+                                )
+                                Image.new("RGB", (2560, 1600), (150, 185, 220)).save(
+                                    pic_dir / "mountains_alpine.jpg"
+                                )
                                 daemon.config.local_wallpaper_dirs = [str(pic_dir)]
                                 daemon.config.enabled_providers = ["local"]
                                 daemon.config.ollama_enabled = False

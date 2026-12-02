@@ -17,11 +17,47 @@ LOG = logging.getLogger(__name__)
 SolarPhase = str  # "dawn" | "day" | "dusk" | "night"
 
 PHASE_LUMA_RANGES: dict[str, tuple[float, float]] = {
-    "day": (0.38, 0.88),
-    "dawn": (0.20, 0.62),
-    "dusk": (0.20, 0.62),
-    "night": (0.04, 0.36),
+    "day": (0.20, 0.85),
+    "dawn": (0.04, 0.26),
+    "dusk": (0.03, 0.22),
+    "night": (0.008, 0.14),
 }
+
+
+def luma_matches_solar(
+    mean_luma: float | None,
+    p90_luma: float | None,
+    solar_phase: str,
+    is_dark: bool,
+) -> bool:
+    """Return True when image linear Rec. 709 luminance matches the current time of day."""
+    if mean_luma is None:
+        return True
+    ml = float(mean_luma)
+    p90 = float(p90_luma) if p90_luma is not None else None
+
+    if solar_phase == "night":
+        if ml > 0.19:
+            return False
+        if p90 is not None and p90 > 0.52 and ml > 0.14:
+            return False
+        return True
+
+    if solar_phase in ("dusk", "dawn") and is_dark:
+        if ml > 0.22:
+            return False
+        if p90 is not None and p90 > 0.56 and ml > 0.17:
+            return False
+        return True
+
+    if solar_phase == "day":
+        if ml < 0.13:
+            return False
+        if p90 is not None and p90 < 0.24:
+            return False
+        return True
+
+    return 0.06 <= ml <= 0.45
 
 
 @dataclass(frozen=True)
@@ -332,7 +368,7 @@ def evaluate_solar_state(
         return SolarState(
             phase="dawn",
             is_dark=is_dark,
-            target_luma_range=PHASE_LUMA_RANGES["dawn"],
+            target_luma_range=(0.015, 0.17) if is_dark else PHASE_LUMA_RANGES["dawn"],
             next_transition_at=next_at,
             next_transition_label=label,
             source=source,
@@ -363,7 +399,7 @@ def evaluate_solar_state(
         return SolarState(
             phase="dusk",
             is_dark=is_dark,
-            target_luma_range=PHASE_LUMA_RANGES["dusk"],
+            target_luma_range=(0.015, 0.17) if is_dark else PHASE_LUMA_RANGES["dusk"],
             next_transition_at=next_at,
             next_transition_label=label,
             source=source,

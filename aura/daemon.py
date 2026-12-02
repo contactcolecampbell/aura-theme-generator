@@ -55,7 +55,7 @@ from aura.recommender import (
     select_next_wallpaper,
 )
 from aura.secrets import SecretStore
-from aura.solar import SolarState, SolarTracker
+from aura.solar import SolarState, SolarTracker, luma_matches_solar
 from aura.vision import encode_single_thumbnail, vet_candidates_batch
 
 LOG = logging.getLogger("aurad")
@@ -764,12 +764,25 @@ class AuraDaemon:
         if theme["kind"] == "favorites" or self.session is None:
             return 0
 
+        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        effective_is_dark = solar_phase == "night" or (
+            solar_phase in ("dawn", "dusk") and solar_state.is_dark
+        )
+
         require_unseen = True
         existing = self.db.get_queued_candidates(
             theme["id"], solar_phase, require_unseen=require_unseen, limit=40
         )
         ready_existing = [
-            wp for wp in existing if self._resolve_wallpaper_file(wp) is not None
+            wp
+            for wp in existing
+            if self._resolve_wallpaper_file(wp) is not None
+            and luma_matches_solar(
+                wp.get("mean_luma"),
+                (wp.get("palette") or {}).get("p90_luma"),
+                solar_phase,
+                effective_is_dark,
+            )
         ]
         if len(ready_existing) >= target:
             return len(ready_existing)
@@ -779,16 +792,30 @@ class AuraDaemon:
                 theme["id"], solar_phase, require_unseen=require_unseen, limit=40
             )
             ready_existing = [
-                wp for wp in existing if self._resolve_wallpaper_file(wp) is not None
+                wp
+                for wp in existing
+                if self._resolve_wallpaper_file(wp) is not None
+                and luma_matches_solar(
+                    wp.get("mean_luma"),
+                    (wp.get("palette") or {}).get("p90_luma"),
+                    solar_phase,
+                    effective_is_dark,
+                )
             ]
             if len(ready_existing) >= target:
                 return len(ready_existing)
 
+            phase_suffix = (
+                "night"
+                if solar_phase == "night"
+                else ("sunset" if solar_phase == "dusk" else ("sunrise" if solar_phase == "dawn" else ""))
+            )
             queries = self._queries_for_theme_and_phase(theme, solar_phase)
             base_explore = sanitize_search_query(theme["prompt"], max_words=2)
-            if base_explore and all(base_explore.lower() != q.lower() for q in queries):
+            explore_q = f"{base_explore} {phase_suffix}".strip() if base_explore else phase_suffix
+            if explore_q and all(explore_q.lower() != q.lower() for q in queries):
                 if self.rng.random() < 0.25 or len(queries) <= 1:
-                    queries = list(queries[:4]) + [base_explore]
+                    queries = list(queries[:4]) + [explore_q]
 
             page = self.db.get_search_page(theme["id"], solar_phase)
             exclude_seen = theme["kind"] == "discover"
@@ -813,11 +840,14 @@ class AuraDaemon:
                     limit_per_provider=12,
                 )
             if not candidates and queries:
-                # Fallback broader search using sanitized theme prompt directly
+                # Fallback broader search preserving phase lighting cues
                 fallback_q = sanitize_search_query(theme["prompt"], max_words=3) or theme["prompt"]
+                fallback_list = [f"{fallback_q} {phase_suffix}".strip()]
+                if solar_phase == "night":
+                    fallback_list.append(f"{fallback_q} dark".strip())
                 candidates = await self.providers.search_all(
                     self.session,
-                    [fallback_q],
+                    fallback_list,
                     solar_phase=solar_phase,
                     db=self.db,
                     exclude_seen=exclude_seen,
@@ -837,14 +867,23 @@ class AuraDaemon:
                         existing_wp["show_count"] > 0 or existing_wp["status"] != "queued"
                     ):
                         continue
-                    if existing_wp["status"] == "queued" and self._resolve_wallpaper_file(existing_wp):
-                        self.db.link_wallpaper_theme(
-                            existing_wp["id"], theme["id"], solar_phase, 1.0
-                        )
+                    if (
+                        existing_wp["status"] == "queued"
+                        and self._resolve_wallpaper_file(existing_wp)
+                    ):
+                        if luma_matches_solar(
+                            existing_wp.get("mean_luma"),
+                            (existing_wp.get("palette") or {}).get("p90_luma"),
+                            solar_phase,
+                            effective_is_dark,
+                        ):
+                            self.db.link_wallpaper_theme(
+                                existing_wp["id"], theme["id"], solar_phase, 1.0
+                            )
                         continue
                 fresh_cands.append(cand)
 
-            # Pre-score via thumbnail analysis (fast & catches pHash bans/dupes before full download)
+            # Pre-score via thumbnail analysis (fast & catches pHash bans/dupes & day/night mismatch before full download)
             taste = (
                 self.db.get_global_taste()
                 if theme["kind"] == "discover"
@@ -856,7 +895,6 @@ class AuraDaemon:
                 )
             )
             recent_sources = [str(h.get("source") or "") for h in self.db.get_recent_history(5)]
-            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
             prompt_terms = extract_keywords(theme["prompt"], limit=8)
             boost_tags = list(taste.get("boost_tags") or [])
             avoid_tags = list(taste.get("avoid_tags") or [])
@@ -872,6 +910,8 @@ class AuraDaemon:
                     vis_pref=vis_pref,
                     recent_sources=recent_sources,
                     exclude_seen=exclude_seen,
+                    solar_phase=solar_phase,
+                    is_dark=effective_is_dark,
                 )
                 if score is not None:
                     scored_cands.append((score, cand))
@@ -901,6 +941,11 @@ class AuraDaemon:
                     continue
 
                 if feats.width < 1280 or feats.height < 720:
+                    downloaded.unlink(missing_ok=True)
+                    continue
+                if not luma_matches_solar(
+                    feats.mean_luma, feats.p90_luma, solar_phase, effective_is_dark
+                ):
                     downloaded.unlink(missing_ok=True)
                     continue
                 if self.db.is_phash_banned(feats.phash, max_hamming=6):
@@ -1009,6 +1054,8 @@ class AuraDaemon:
         vis_pref: Any,
         recent_sources: list[str],
         exclude_seen: bool,
+        solar_phase: str = "day",
+        is_dark: bool = False,
     ) -> float | None:
         if self.session is None:
             return None
@@ -1035,6 +1082,10 @@ class AuraDaemon:
             if self.db.is_phash_banned(feats.phash, max_hamming=6):
                 return None
             if exclude_seen and self.db.is_phash_seen(feats.phash, max_hamming=8):
+                return None
+            if cand.source != "local" and not luma_matches_solar(
+                feats.mean_luma, feats.p90_luma, solar_phase, is_dark
+            ):
                 return None
             # Preserve known full width/height from metadata during pre-scoring
             full_feats = ImageFeatures(
@@ -1366,21 +1417,25 @@ class AuraDaemon:
         now = time.time()
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
         applied_is_dark = self._infer_applied_is_dark(current_wp)
-        if applied_is_dark is not None and applied_is_dark == solar_state.is_dark:
+        theme_mismatch = applied_is_dark is None or applied_is_dark != solar_state.is_dark
+        wp_mismatch = not luma_matches_solar(
+            current_wp.get("mean_luma"),
+            (current_wp.get("palette") or {}).get("p90_luma"),
+            solar_state.phase,
+            solar_state.is_dark,
+        )
+        if not theme_mismatch and not wp_mismatch:
             return
 
         LOG.info(
-            "Syncing startup solar theme (%s -> %s)",
-            applied_is_dark,
-            "dark" if solar_state.is_dark else "light",
+            "Syncing startup solar state (theme_mismatch=%s, wp_mismatch=%s -> phase=%s dark=%s)",
+            theme_mismatch,
+            wp_mismatch,
+            solar_state.phase,
+            solar_state.is_dark,
         )
         self._last_solar_is_dark = solar_state.is_dark
-        mean_luma = current_wp.get("mean_luma")
-        lo, hi = solar_state.target_luma_range
-        luma_mismatch = mean_luma is not None and (
-            float(mean_luma) < (lo - 0.08) or float(mean_luma) > (hi + 0.08)
-        )
-        if not self.is_paused(now) and luma_mismatch:
+        if wp_mismatch and not self.is_paused(now):
             await self.rotate_now(skipped_early=False)
         else:
             await self._reapply_current_palette()
@@ -1731,7 +1786,17 @@ class AuraDaemon:
         if curated["action"] in ("refresh_picks", "broaden_search"):
             if theme["kind"] == "favorites":
                 pool = self.db.get_all_favorites()
-                picks = self._select_chat_picks(pool, limit=4)
+                luma_matched = [
+                    wp
+                    for wp in pool
+                    if luma_matches_solar(
+                        wp.get("mean_luma"),
+                        (wp.get("palette") or {}).get("p90_luma"),
+                        solar_state.phase,
+                        solar_state.is_dark,
+                    )
+                ]
+                picks = self._select_chat_picks(luma_matched or pool, limit=4)
             else:
                 self.db.clear_theme_queue(theme["id"])
                 if curated["action"] == "broaden_search" and not curated.get("reset_filters"):
@@ -1740,7 +1805,17 @@ class AuraDaemon:
                 pool = self.db.get_queued_candidates(
                     theme["id"], solar_state.phase, require_unseen=False, limit=16
                 )
-                picks = self._select_chat_picks(pool, limit=4)
+                luma_matched = [
+                    wp
+                    for wp in pool
+                    if luma_matches_solar(
+                        wp.get("mean_luma"),
+                        (wp.get("palette") or {}).get("p90_luma"),
+                        solar_state.phase,
+                        solar_state.is_dark,
+                    )
+                ]
+                picks = self._select_chat_picks(luma_matched, limit=4)
 
         assistant_row = self.db.add_chat_message(
             theme["id"],
@@ -1804,7 +1879,19 @@ class AuraDaemon:
         save_config(self.config, self.paths.config_file)
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
         self._last_solar_is_dark = solar_state.is_dark
-        await self._reapply_current_palette()
+        current_wp = self.db.get_current_wallpaper()
+        wp_mismatch = current_wp is not None and not luma_matches_solar(
+            current_wp.get("mean_luma"),
+            (current_wp.get("palette") or {}).get("p90_luma"),
+            solar_state.phase,
+            solar_state.is_dark,
+        )
+        rotated_ok = False
+        if wp_mismatch and self.db.get_active_theme()["kind"] != "favorites":
+            res = await self.rotate_now(skipped_early=False)
+            rotated_ok = bool(res.get("ok"))
+        if not rotated_ok:
+            await self._reapply_current_palette()
         self._wake_event.set()
         return {"ok": True, "state": self.build_state_payload()}
 
