@@ -66,12 +66,14 @@ class TestSolar(unittest.TestCase):
         )
         self.assertEqual(s_dawn_late.phase, "dawn")
         self.assertFalse(s_dawn_late.is_dark)
+        self.assertAlmostEqual(s_dawn_late.next_phase_at, p0.morning_end_ms / 1000.0)
 
         # Noon -> day + light
         s_day = evaluate_solar_state([p0, p1], now=p0.noon_ms / 1000.0)
         self.assertEqual(s_day.phase, "day")
         self.assertFalse(s_day.is_dark)
         self.assertAlmostEqual(s_day.next_transition_at, p0.sunset_switch_s)
+        self.assertAlmostEqual(s_day.next_phase_at, p0.evening_start_ms / 1000.0)
 
         # Late dusk -> dusk + dark
         s_dusk = evaluate_solar_state(
@@ -79,6 +81,7 @@ class TestSolar(unittest.TestCase):
         )
         self.assertEqual(s_dusk.phase, "dusk")
         self.assertTrue(s_dusk.is_dark)
+        self.assertAlmostEqual(s_dusk.next_phase_at, p0.evening_end_ms / 1000.0)
 
         # Night -> night + dark, next transition points to next sunrise
         s_night = evaluate_solar_state(
@@ -87,6 +90,7 @@ class TestSolar(unittest.TestCase):
         self.assertEqual(s_night.phase, "night")
         self.assertTrue(s_night.is_dark)
         self.assertAlmostEqual(s_night.next_transition_at, p1.sunrise_switch_s)
+        self.assertAlmostEqual(s_night.next_phase_at, p1.morning_start_ms / 1000.0)
 
         # Manual overrides
         self.assertFalse(evaluate_solar_state([p0, p1], solar_mode="light").is_dark)
@@ -128,10 +132,11 @@ class TestSolar(unittest.TestCase):
         self.assertTrue(is_dummy_nighttime_schedule(dummy_periods))
 
     def test_luma_matches_solar_day_and_night(self) -> None:
-        # Sunlit alpine snow (linear mean_luma=0.28, p90=0.52) passes day, fails night/dark-dusk
+        # Sunlit alpine / alpenglow snow (linear mean_luma=0.28, p90=0.52) passes day & twilight, fails night
         self.assertTrue(luma_matches_solar(0.28, 0.52, "day", False))
+        self.assertTrue(luma_matches_solar(0.28, 0.52, "dusk", True))
+        self.assertTrue(luma_matches_solar(0.28, 0.52, "dawn", False))
         self.assertFalse(luma_matches_solar(0.28, 0.52, "night", True))
-        self.assertFalse(luma_matches_solar(0.28, 0.52, "dusk", True))
 
         # True nighttime ski/mountain photo (mean_luma=0.06, p90=0.17) passes night/dusk, fails day
         self.assertTrue(luma_matches_solar(0.06, 0.17, "night", True))

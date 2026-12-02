@@ -232,8 +232,8 @@ def _phase_fallbacks(solar_phase: str) -> list[str]:
     if solar_phase == "night":
         return ["night", "dusk"]
     if solar_phase == "dawn":
-        return ["dawn", "day"]
-    return ["dusk", "night"]
+        return ["dawn", "day", "night"]
+    return ["dusk", "night", "day"]
 
 
 def _wp_matches_solar(wp: dict[str, Any], solar_state: SolarState) -> bool:
@@ -270,6 +270,7 @@ def select_next_wallpaper(
     *,
     now: float | None = None,
     rng: random.Random | None = None,
+    allow_luma_fallback: bool = False,
 ) -> SelectionDecision:
     """Select the next wallpaper according to theme kind, solar phase, bans, and replay math."""
     ts = now if now is not None else time.time()
@@ -373,6 +374,17 @@ def select_next_wallpaper(
             if len(seen_candidates) >= 12:
                 break
 
+        if not seen_candidates and allow_luma_fallback:
+            for ph in ("dawn", "day", "dusk", "night"):
+                for wp in db.get_queued_candidates(theme["id"], ph, require_unseen=True, limit=40):
+                    if wp.get("show_count", 0) > 0 or wp.get("status") != "queued":
+                        continue
+                    if not _is_valid_non_banned(db, wp) or db.is_phash_seen(wp.get("phash"), max_hamming=8):
+                        continue
+                    if all(existing["id"] != wp["id"] for existing in seen_candidates):
+                        seen_candidates.append(wp)
+            seen_candidates.sort(key=lambda w: _luma_distance(w, solar_state.target_luma_range))
+
         if not seen_candidates:
             return SelectionDecision(None, False, "discover_pool_empty")
 
@@ -423,6 +435,7 @@ def select_next_wallpaper(
 
     # ---- MODE 3: CUSTOM THEME (fresh discoveries + capped cooldown-gated favorite replays) ----
     fresh_candidates: list[dict[str, Any]] = []
+    used_luma_fallback = False
     for ph in _phase_fallbacks(solar_state.phase):
         batch = db.get_queued_candidates(
             theme["id"], ph, require_unseen=True, limit=60
@@ -436,6 +449,18 @@ def select_next_wallpaper(
                 fresh_candidates.append(wp)
         if fresh_candidates:
             break
+
+    if not fresh_candidates and allow_luma_fallback:
+        fallback_order = list(dict.fromkeys(_phase_fallbacks(solar_state.phase) + ["dawn", "day", "dusk", "night"]))
+        for ph in fallback_order:
+            for wp in db.get_queued_candidates(theme["id"], ph, require_unseen=True, limit=40):
+                if not _is_valid_non_banned(db, wp):
+                    continue
+                if all(existing["id"] != wp["id"] for existing in fresh_candidates):
+                    fresh_candidates.append(wp)
+        if fresh_candidates:
+            fresh_candidates.sort(key=lambda w: _luma_distance(w, solar_state.target_luma_range))
+            used_luma_fallback = True
 
     # Build eligible favorites for this theme & phase meeting BOTH cooldown floors
     theme_favs = [
@@ -486,6 +511,8 @@ def select_next_wallpaper(
         return SelectionDecision(chosen, True, "theme_favorite_replay")
 
     if fresh_candidates:
+        if used_luma_fallback:
+            return SelectionDecision(fresh_candidates[0], False, "theme_fallback")
         # Pick highest match_score among top candidates with slight randomness among near-ties
         top = fresh_candidates[:3]
         best = max(top, key=lambda wp: float(wp.get("match_score") or 0.0) + rand.uniform(0.0, 0.03))

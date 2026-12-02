@@ -145,7 +145,14 @@ async def vet_candidates_batch(
             }
         )
 
-    if solar_phase == "night" or is_dark:
+    if solar_phase in ("dawn", "dusk"):
+        lighting_rule = (
+            "TIME-OF-DAY PREFERENCE (SUNRISE/SUNSET): Strongly prefer sunrise, sunset, golden hour, "
+            "alpenglow, or twilight photos (fit 0.8-1.0). Do NOT reject clean, atmospheric photos "
+            "that fit adjacent lighting (soft morning/day or moody evening/night) if true sunrise/sunset "
+            "shots are scarce — simply score them moderately (fit 0.45-0.65) so the theme never runs out of variety. "
+        )
+    elif solar_phase == "night" or is_dark:
         lighting_rule = (
             "CRITICAL TIME-OF-DAY RULE: It is NIGHT / DARK MODE. You MUST set reject=true "
             "for bright sunny daytime photos, bright blue skies, or sunlit bright snowfields! "
@@ -158,10 +165,7 @@ async def vet_candidates_batch(
             "Only accept genuine well-lit daytime, morning, or bright sunlit scenes. "
         )
     else:
-        lighting_rule = (
-            "TIME-OF-DAY RULE: It is golden hour / twilight. Prefer warm sunset/sunrise/alpenglow/dusk lighting; "
-            "reject harsh noon glare or pitch-black midnight. "
-        )
+        lighting_rule = ""
 
     system_prompt = (
         "You are a desktop wallpaper quality curator inspecting a numbered 2x2 contact sheet "

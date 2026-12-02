@@ -18,8 +18,8 @@ SolarPhase = str  # "dawn" | "day" | "dusk" | "night"
 
 PHASE_LUMA_RANGES: dict[str, tuple[float, float]] = {
     "day": (0.20, 0.85),
-    "dawn": (0.04, 0.26),
-    "dusk": (0.03, 0.22),
+    "dawn": (0.04, 0.30),
+    "dusk": (0.03, 0.28),
     "night": (0.008, 0.14),
 }
 
@@ -43,12 +43,8 @@ def luma_matches_solar(
             return False
         return True
 
-    if solar_phase in ("dusk", "dawn") and is_dark:
-        if ml > 0.22:
-            return False
-        if p90 is not None and p90 > 0.56 and ml > 0.17:
-            return False
-        return True
+    if solar_phase in ("dusk", "dawn"):
+        return 0.015 <= ml <= 0.48
 
     if solar_phase == "day":
         if ml < 0.13:
@@ -91,6 +87,7 @@ class SolarState:
     next_transition_at: float | None
     next_transition_label: str
     source: str
+    next_phase_at: float | None = None
 
 
 def parse_nighttime_schedule(schedule_variant: Any) -> list[SolarPeriod]:
@@ -350,6 +347,7 @@ def evaluate_solar_state(
                 next_transition_at=next_switch,
                 next_transition_label=f"Sunrise {_format_local_hhmm(next_switch)}",
                 source=source,
+                next_phase_at=periods[0].morning_start_ms / 1000.0,
             )
         current_period = periods[-1]
 
@@ -372,6 +370,7 @@ def evaluate_solar_state(
             next_transition_at=next_at,
             next_transition_label=label,
             source=source,
+            next_phase_at=p.morning_end_ms / 1000.0,
         )
 
     if p.morning_end_ms <= now_ms < p.evening_start_ms:
@@ -383,6 +382,7 @@ def evaluate_solar_state(
             next_transition_at=next_at,
             next_transition_label=f"Sunset {_format_local_hhmm(next_at)}",
             source=source,
+            next_phase_at=p.evening_start_ms / 1000.0,
         )
 
     if p.evening_start_ms <= now_ms < p.evening_end_ms:
@@ -403,6 +403,7 @@ def evaluate_solar_state(
             next_transition_at=next_at,
             next_transition_label=label,
             source=source,
+            next_phase_at=p.evening_end_ms / 1000.0,
         )
 
     # Night after evening_end_ms
@@ -419,6 +420,7 @@ def evaluate_solar_state(
         next_transition_at=next_at,
         next_transition_label=label,
         source=source,
+        next_phase_at=(next_period.morning_start_ms / 1000.0) if next_period is not None else None,
     )
 
 

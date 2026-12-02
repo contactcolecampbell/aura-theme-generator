@@ -224,6 +224,58 @@ class TestDaemonHttpApi(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_phase_entry_dusk_rotates_before_is_dark_flips(self) -> None:
+        from aura.solar import SolarState
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                env_patch = {
+                    "AURA_CONFIG_DIR": str(Path(tmp) / "cfg"),
+                    "AURA_DATA_DIR": str(Path(tmp) / "data"),
+                    "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
+                    "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+                }
+                with patch.dict(os.environ, env_patch):
+                    daemon = AuraDaemon(get_paths())
+                    daemon.secrets._allow_keyring = False
+                    daemon._last_solar_phase = "day"
+                    daemon._last_solar_is_dark = False
+                    daemon._next_rotation_at = 9_999_999_999.0
+
+                    # Entering light half of dusk (sunset starting): phase changed even though is_dark is still False
+                    dusk_state = SolarState(
+                        phase="dusk",
+                        is_dark=False,
+                        target_luma_range=(0.03, 0.28),
+                        next_transition_at=None,
+                        next_transition_label="Dark 16:50",
+                        source="test",
+                    )
+
+                    async def _fake_rotate(*, skipped_early: bool = False):
+                        daemon._stop_event.set()
+                        daemon._wake_event.set()
+                        return {"ok": True}
+
+                    try:
+                        with patch.object(
+                            daemon.solar, "current_state", return_value=dusk_state
+                        ), patch.object(
+                            daemon, "rotate_now", side_effect=_fake_rotate
+                        ) as mock_rotate, patch.object(
+                            daemon, "_reapply_current_palette", new=AsyncMock()
+                        ):
+                            await asyncio.wait_for(daemon._scheduler_loop(), timeout=2.0)
+                            mock_rotate.assert_awaited_once_with(skipped_early=False)
+                    finally:
+                        for t in list(daemon._bg_tasks):
+                            t.cancel()
+                        if daemon._bg_tasks:
+                            await asyncio.gather(*daemon._bg_tasks, return_exceptions=True)
+                        daemon.db.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

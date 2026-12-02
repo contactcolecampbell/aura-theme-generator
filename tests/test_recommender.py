@@ -262,6 +262,63 @@ class TestRecommender(unittest.TestCase):
         self.assertIsNotNone(dec_day.wallpaper)
         self.assertEqual(dec_day.wallpaper["id"], bright_day["id"])
 
+    def test_twilight_prefers_dusk_and_falls_back_gracefully(self) -> None:
+        theme = self.db.get_active_theme()
+        now = 1_000_000.0
+        dusk_state = SolarState(
+            phase="dusk",
+            is_dark=False,
+            target_luma_range=(0.03, 0.28),
+            next_transition_at=None,
+            next_transition_label="Dark 17:00",
+            source="test",
+        )
+        night_state = SolarState(
+            phase="night",
+            is_dark=True,
+            target_luma_range=(0.008, 0.14),
+            next_transition_at=None,
+            next_transition_label="Sunrise 07:30",
+            source="test",
+        )
+        sunset_wp = self.db.upsert_wallpaper(
+            source="unsplash",
+            external_id="dusk_1",
+            url_full="https://x/dusk1.jpg",
+            mean_luma=0.14,
+            palette={"p90_luma": 0.28},
+        )
+        self.db.link_wallpaper_theme(sunset_wp["id"], theme["id"], "dusk", 1.5)
+
+        dec_dusk = select_next_wallpaper(
+            self.db, theme, dusk_state, self.cfg, now=now, rng=random.Random(0)
+        )
+        self.assertIsNotNone(dec_dusk.wallpaper)
+        self.assertEqual(dec_dusk.wallpaper["id"], sunset_wp["id"])
+
+        # Clear and leave only a brighter day photo; allow_luma_fallback=False returns None (prompts fetch),
+        # while allow_luma_fallback=True selects closest available rather than starving the theme
+        self.db.clear_theme_queue(theme["id"])
+        bright_only = self.db.upsert_wallpaper(
+            source="unsplash",
+            external_id="day_only",
+            url_full="https://x/day_only.jpg",
+            mean_luma=0.35,
+            palette={"p90_luma": 0.60},
+        )
+        self.db.link_wallpaper_theme(bright_only["id"], theme["id"], "day", 1.2)
+        strict_empty = select_next_wallpaper(
+            self.db, theme, night_state, self.cfg, now=now, allow_luma_fallback=False
+        )
+        self.assertIsNone(strict_empty.wallpaper)
+
+        graceful = select_next_wallpaper(
+            self.db, theme, night_state, self.cfg, now=now, allow_luma_fallback=True
+        )
+        self.assertIsNotNone(graceful.wallpaper)
+        self.assertEqual(graceful.wallpaper["id"], bright_only["id"])
+        self.assertEqual(graceful.reason, "theme_fallback")
+
 
 if __name__ == "__main__":
     unittest.main()

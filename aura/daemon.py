@@ -239,6 +239,7 @@ class AuraDaemon:
         self._fetch_lock = asyncio.Lock()
 
         self._next_rotation_at: float = time.time() + self.config.interval_minutes * 60.0
+        self._last_solar_phase: str | None = None
         self._last_solar_is_dark: bool | None = None
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -563,6 +564,7 @@ class AuraDaemon:
         await self.solar.start()
 
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
 
         self.bus = await MessageBus().connect()
@@ -650,22 +652,43 @@ class AuraDaemon:
             now = time.time()
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
 
-            # Detect sun transition (Dark <-> Light) immediately regardless of hourly rotation interval
-            if (
+            # Detect solar phase boundary (night -> dawn -> day -> dusk -> night) or dark/light flip immediately
+            phase_changed = (
+                self._last_solar_phase is not None
+                and solar_state.phase != self._last_solar_phase
+            )
+            dark_changed = (
                 self._last_solar_is_dark is not None
                 and solar_state.is_dark != self._last_solar_is_dark
-            ):
+            )
+            if phase_changed or dark_changed:
+                self._last_solar_phase = solar_state.phase
                 self._last_solar_is_dark = solar_state.is_dark
                 LOG.info(
                     "Solar transition detected -> %s (%s)",
                     solar_state.phase,
                     "dark" if solar_state.is_dark else "light",
                 )
-                if self.is_paused(now):
-                    await self._reapply_current_palette()
+                if phase_changed:
+                    if self.is_paused(now):
+                        await self._reapply_current_palette()
+                    else:
+                        res = await self.rotate_now(skipped_early=False)
+                        if not res.get("ok"):
+                            await self._reapply_current_palette()
                 else:
-                    res = await self.rotate_now(skipped_early=False)
-                    if not res.get("ok"):
+                    current_wp = self.db.get_current_wallpaper()
+                    wp_ok = current_wp is not None and luma_matches_solar(
+                        current_wp.get("mean_luma"),
+                        (current_wp.get("palette") or {}).get("p90_luma"),
+                        solar_state.phase,
+                        solar_state.is_dark,
+                    )
+                    if not wp_ok and not self.is_paused(now):
+                        res = await self.rotate_now(skipped_early=False)
+                        if not res.get("ok"):
+                            await self._reapply_current_palette()
+                    else:
                         await self._reapply_current_palette()
                 # Re-apply subtle color scheme after 5s in case Plasma's day/night switcher fired
                 self._spawn_bg(self._delayed_color_reapply())
@@ -691,8 +714,9 @@ class AuraDaemon:
             now = time.time()
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
             next_wake = self._next_rotation_at
-            if solar_state.next_transition_at is not None and solar_state.next_transition_at > now:
-                next_wake = min(next_wake, solar_state.next_transition_at + 1.0)
+            for boundary in (solar_state.next_transition_at, solar_state.next_phase_at):
+                if boundary is not None and boundary > now:
+                    next_wake = min(next_wake, boundary + 1.0)
             sleep_for = max(1.0, min(300.0, next_wake - now))
 
             self._wake_event.clear()
@@ -714,18 +738,28 @@ class AuraDaemon:
                 solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
                 if theme["kind"] != "favorites":
                     await self.ensure_pool(theme, solar_state.phase, target=self.config.prefetch_target)
-                    # Pre-warm upcoming phase within 45 min of sunset/sunrise so crossfade is instant
-                    if (
-                        solar_state.next_transition_at is not None
-                        and 0 < (solar_state.next_transition_at - now) <= 2700.0
-                    ):
-                        upcoming_phases = ("dawn", "day") if solar_state.is_dark else ("dusk", "night")
-                        for next_phase in upcoming_phases:
+                    # Pre-warm upcoming phase within 45 min of sunset/sunrise/phase shift
+                    boundaries = [
+                        t
+                        for t in (solar_state.next_phase_at, solar_state.next_transition_at)
+                        if t is not None and t > now
+                    ]
+                    soonest_boundary = min(boundaries) if boundaries else None
+                    if soonest_boundary is not None and (soonest_boundary - now) <= 2700.0:
+                        if solar_state.phase == "night":
+                            upcoming = [("dawn", False), ("day", False)]
+                        elif solar_state.phase == "dawn":
+                            upcoming = [("day", False)]
+                        elif solar_state.phase == "day":
+                            upcoming = [("dusk", True), ("night", True)]
+                        else:
+                            upcoming = [("night", True)]
+                        for next_phase, next_dark in upcoming:
                             await self.ensure_pool(
                                 theme,
                                 next_phase,
                                 target=2,
-                                target_is_dark=not solar_state.is_dark,
+                                target_is_dark=next_dark,
                             )
                 self.cleanup_cache()
             except asyncio.CancelledError:
@@ -935,6 +969,7 @@ class AuraDaemon:
                     exclude_seen=exclude_seen,
                     solar_phase=solar_phase,
                     is_dark=effective_is_dark,
+                    strict_luma=True,
                 )
                 if score is not None:
                     scored_cands.append((score, cand))
@@ -943,93 +978,20 @@ class AuraDaemon:
             needed = max(1, target - len(ready_existing))
             vision_on = bool(self.llm.status().get("vision_enabled"))
             stage_limit = max(needed, 4) if vision_on else needed
-            staged: list[dict[str, Any]] = []
-
-            for pre_score, cand in scored_cands:
-                if len(staged) >= stage_limit:
-                    break
-                ext = _guess_extension(cand.url_full)
-                filename = _safe_filename(cand.source, cand.external_id, ext)
-                dest_path = self.paths.wallpapers_cache_dir / filename
-                downloaded = await self.providers.download_image(
-                    self.session, cand.url_full, dest_path, candidate=cand
-                )
-                if downloaded is None:
-                    continue
-
-                try:
-                    feats = analyze_image(downloaded)
-                except Exception:
-                    downloaded.unlink(missing_ok=True)
-                    continue
-
-                if feats.width < 1280 or feats.height < 720:
-                    downloaded.unlink(missing_ok=True)
-                    continue
-                if not luma_matches_solar(
-                    feats.mean_luma, feats.p90_luma, solar_phase, effective_is_dark
-                ):
-                    downloaded.unlink(missing_ok=True)
-                    continue
-                if self.db.is_phash_banned(feats.phash, max_hamming=6):
-                    downloaded.unlink(missing_ok=True)
-                    continue
-                if exclude_seen and self.db.is_phash_seen(feats.phash, max_hamming=8):
-                    downloaded.unlink(missing_ok=True)
-                    continue
-
-                base_score = score_candidate(
-                    feats,
-                    tags=cand.tags,
-                    title=cand.title,
-                    source=cand.source,
-                    target_luma_range=solar_state.target_luma_range,
-                    display_w=self.display_w,
-                    display_h=self.display_h,
-                    prompt_terms=prompt_terms,
-                    boost_tags=boost_tags,
-                    avoid_tags=avoid_tags,
-                    visual_pref=vis_pref,
-                    recent_sources=recent_sources,
-                )
-                palette_meta = {
-                    "dominant_hue_deg": feats.dominant_hue_deg,
-                    "accent_hue_deg": feats.accent_hue_deg,
-                    "accent_chroma": feats.accent_chroma,
-                    "swatches_hex": feats.swatches_hex,
-                    "p90_luma": feats.p90_luma,
-                }
-                wp = self.db.upsert_wallpaper(
-                    source=cand.source,
-                    external_id=cand.external_id,
-                    url_full=cand.url_full,
-                    url_thumb=cand.url_thumb,
-                    title=cand.title,
-                    author=cand.author,
-                    author_url=cand.author_url,
-                    source_url=cand.source_url,
-                    license_name=cand.license_name,
-                    width=feats.width,
-                    height=feats.height,
-                    phash=feats.phash,
-                    local_path=str(downloaded),
-                    mean_luma=feats.mean_luma,
-                    saturation=feats.saturation,
-                    busyness=feats.busyness,
-                    dominant_hue=feats.dominant_hue_deg,
-                    palette=palette_meta,
-                    tags=cand.tags,
-                )
-                staged.append(
-                    {
-                        "id": int(wp["id"]),
-                        "wp": wp,
-                        "local_path": str(downloaded),
-                        "title": cand.title,
-                        "source": cand.source,
-                        "base_score": base_score,
-                    }
-                )
+            staged = await self._stage_pool_candidates(
+                scored_cands,
+                limit=stage_limit,
+                solar_phase=solar_phase,
+                effective_is_dark=effective_is_dark,
+                strict_luma=True,
+                exclude_seen=exclude_seen,
+                solar_state=solar_state,
+                prompt_terms=prompt_terms,
+                boost_tags=boost_tags,
+                avoid_tags=avoid_tags,
+                vis_pref=vis_pref,
+                recent_sources=recent_sources,
+            )
 
             vet_scores: dict[int, tuple[float, bool, str]] = {}
             if staged and vision_on and self.session is not None:
@@ -1045,7 +1007,7 @@ class AuraDaemon:
                         aesthetic_rubric=rubric,
                         avoid_subjects=avoid_subj,
                         solar_phase=solar_phase,
-                        is_dark=solar_state.is_dark,
+                        is_dark=effective_is_dark,
                     )
                     vet_scores.update(batch_scores)
 
@@ -1064,7 +1026,176 @@ class AuraDaemon:
                 self.db.link_wallpaper_theme(wp_id, theme["id"], solar_phase, final_score)
                 added += 1
 
+            # Tier 2 graceful fallback: never paint a theme or twilight window into an empty corner
+            if added == 0 and len(ready_existing) == 0:
+                relax_cands = list(fresh_cands)
+                if solar_phase in ("dawn", "dusk"):
+                    adj_phase = "day" if solar_phase == "dawn" else "night"
+                    adj_queries = self._queries_for_theme_and_phase(theme, adj_phase)
+                    adj_raw = await self.providers.search_all(
+                        self.session,
+                        adj_queries,
+                        solar_phase=adj_phase,
+                        db=self.db,
+                        exclude_seen=exclude_seen,
+                        page=1,
+                        limit_per_provider=8,
+                    )
+                    seen_ext = {(c.source, c.external_id) for c in relax_cands}
+                    for cand in adj_raw:
+                        if (cand.source, cand.external_id) in seen_ext:
+                            continue
+                        ex = self.db.get_wallpaper_by_external(cand.source, cand.external_id)
+                        if ex is not None and ex["status"] == "banned":
+                            continue
+                        relax_cands.append(cand)
+                        seen_ext.add((cand.source, cand.external_id))
+
+                relax_scored: list[tuple[float, Candidate]] = []
+                for cand in relax_cands[:14]:
+                    sc = await self._prescore_candidate(
+                        cand,
+                        solar_state.target_luma_range,
+                        prompt_terms=prompt_terms,
+                        boost_tags=boost_tags,
+                        avoid_tags=avoid_tags,
+                        vis_pref=vis_pref,
+                        recent_sources=recent_sources,
+                        exclude_seen=exclude_seen,
+                        solar_phase=solar_phase,
+                        is_dark=effective_is_dark,
+                        strict_luma=False,
+                    )
+                    if sc is not None:
+                        relax_scored.append((sc, cand))
+                relax_scored.sort(key=lambda pair: pair[0], reverse=True)
+                relaxed_staged = await self._stage_pool_candidates(
+                    relax_scored,
+                    limit=min(2, needed),
+                    solar_phase=solar_phase,
+                    effective_is_dark=effective_is_dark,
+                    strict_luma=False,
+                    exclude_seen=exclude_seen,
+                    solar_state=solar_state,
+                    prompt_terms=prompt_terms,
+                    boost_tags=boost_tags,
+                    avoid_tags=avoid_tags,
+                    vis_pref=vis_pref,
+                    recent_sources=recent_sources,
+                )
+                for item in relaxed_staged:
+                    self.db.link_wallpaper_theme(
+                        item["id"], theme["id"], solar_phase, item["base_score"]
+                    )
+                    added += 1
+
             return len(ready_existing) + added
+
+    async def _stage_pool_candidates(
+        self,
+        scored_cands: list[tuple[float, Candidate]],
+        *,
+        limit: int,
+        solar_phase: str,
+        effective_is_dark: bool,
+        strict_luma: bool,
+        exclude_seen: bool,
+        solar_state: SolarState,
+        prompt_terms: list[str],
+        boost_tags: list[str],
+        avoid_tags: list[str],
+        vis_pref: Any,
+        recent_sources: list[str],
+    ) -> list[dict[str, Any]]:
+        """Download, analyze, filter, and store candidate wallpapers before theme linking."""
+        assert self.session is not None
+        staged: list[dict[str, Any]] = []
+        for _pre_score, cand in scored_cands:
+            if len(staged) >= limit:
+                break
+            ext = _guess_extension(cand.url_full)
+            filename = _safe_filename(cand.source, cand.external_id, ext)
+            dest_path = self.paths.wallpapers_cache_dir / filename
+            downloaded = await self.providers.download_image(
+                self.session, cand.url_full, dest_path, candidate=cand
+            )
+            if downloaded is None:
+                continue
+
+            try:
+                feats = analyze_image(downloaded)
+            except Exception:
+                downloaded.unlink(missing_ok=True)
+                continue
+
+            if feats.width < 1280 or feats.height < 720:
+                downloaded.unlink(missing_ok=True)
+                continue
+            if strict_luma and not luma_matches_solar(
+                feats.mean_luma, feats.p90_luma, solar_phase, effective_is_dark
+            ):
+                downloaded.unlink(missing_ok=True)
+                continue
+            if self.db.is_phash_banned(feats.phash, max_hamming=6):
+                downloaded.unlink(missing_ok=True)
+                continue
+            if exclude_seen and self.db.is_phash_seen(feats.phash, max_hamming=8):
+                downloaded.unlink(missing_ok=True)
+                continue
+
+            base_score = score_candidate(
+                feats,
+                tags=cand.tags,
+                title=cand.title,
+                source=cand.source,
+                target_luma_range=solar_state.target_luma_range,
+                display_w=self.display_w,
+                display_h=self.display_h,
+                prompt_terms=prompt_terms,
+                boost_tags=boost_tags,
+                avoid_tags=avoid_tags,
+                visual_pref=vis_pref,
+                recent_sources=recent_sources,
+            )
+            palette_meta = {
+                "dominant_hue_deg": feats.dominant_hue_deg,
+                "accent_hue_deg": feats.accent_hue_deg,
+                "accent_chroma": feats.accent_chroma,
+                "swatches_hex": feats.swatches_hex,
+                "p90_luma": feats.p90_luma,
+            }
+            wp = self.db.upsert_wallpaper(
+                source=cand.source,
+                external_id=cand.external_id,
+                url_full=cand.url_full,
+                url_thumb=cand.url_thumb,
+                title=cand.title,
+                author=cand.author,
+                author_url=cand.author_url,
+                source_url=cand.source_url,
+                license_name=cand.license_name,
+                width=feats.width,
+                height=feats.height,
+                phash=feats.phash,
+                local_path=str(downloaded),
+                mean_luma=feats.mean_luma,
+                saturation=feats.saturation,
+                busyness=feats.busyness,
+                dominant_hue=feats.dominant_hue_deg,
+                palette=palette_meta,
+                tags=cand.tags,
+            )
+            staged.append(
+                {
+                    "id": int(wp["id"]),
+                    "wp": wp,
+                    "local_path": str(downloaded),
+                    "title": cand.title,
+                    "source": cand.source,
+                    "base_score": base_score,
+                }
+            )
+        return staged
 
     async def _prescore_candidate(
         self,
@@ -1079,6 +1210,7 @@ class AuraDaemon:
         exclude_seen: bool,
         solar_phase: str = "day",
         is_dark: bool = False,
+        strict_luma: bool = True,
     ) -> float | None:
         if self.session is None:
             return None
@@ -1106,7 +1238,7 @@ class AuraDaemon:
                 return None
             if exclude_seen and self.db.is_phash_seen(feats.phash, max_hamming=8):
                 return None
-            if cand.source != "local" and not luma_matches_solar(
+            if strict_luma and cand.source != "local" and not luma_matches_solar(
                 feats.mean_luma, feats.p90_luma, solar_phase, is_dark
             ):
                 return None
@@ -1183,14 +1315,14 @@ class AuraDaemon:
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
 
             decision = select_next_wallpaper(
-                self.db, theme, solar_state, self.config, now=now, rng=self.rng
+                self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=False
             )
             if decision.wallpaper is None and theme["kind"] != "favorites":
                 await self.ensure_pool(
                     theme, solar_state.phase, target=max(2, self.config.prefetch_target)
                 )
                 decision = select_next_wallpaper(
-                    self.db, theme, solar_state, self.config, now=now, rng=self.rng
+                    self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=True
                 )
 
             if decision.wallpaper is None:
@@ -1457,6 +1589,7 @@ class AuraDaemon:
             solar_state.phase,
             solar_state.is_dark,
         )
+        self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
         if wp_mismatch and not self.is_paused(now):
             await self.rotate_now(skipped_early=False)
@@ -1901,6 +2034,7 @@ class AuraDaemon:
         self.config.solar_mode = mode
         save_config(self.config, self.paths.config_file)
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
         current_wp = self.db.get_current_wallpaper()
         wp_mismatch = current_wp is not None and not luma_matches_solar(
