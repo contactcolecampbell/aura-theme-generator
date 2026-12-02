@@ -650,7 +650,7 @@ class AuraDaemon:
             now = time.time()
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
 
-            # Detect sun transition (Dark <-> Light)
+            # Detect sun transition (Dark <-> Light) immediately regardless of hourly rotation interval
             if (
                 self._last_solar_is_dark is not None
                 and solar_state.is_dark != self._last_solar_is_dark
@@ -664,7 +664,9 @@ class AuraDaemon:
                 if self.is_paused(now):
                     await self._reapply_current_palette()
                 else:
-                    await self.rotate_now(skipped_early=False)
+                    res = await self.rotate_now(skipped_early=False)
+                    if not res.get("ok"):
+                        await self._reapply_current_palette()
                 # Re-apply subtle color scheme after 5s in case Plasma's day/night switcher fired
                 self._spawn_bg(self._delayed_color_reapply())
 
@@ -682,6 +684,9 @@ class AuraDaemon:
                     self._next_rotation_at = now + 120.0
                 else:
                     await self.rotate_now(skipped_early=False)
+
+            if self._stop_event.is_set():
+                break
 
             now = time.time()
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
@@ -704,10 +709,24 @@ class AuraDaemon:
     async def _prefetch_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                now = time.time()
                 theme = self.db.get_active_theme()
-                solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+                solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
                 if theme["kind"] != "favorites":
                     await self.ensure_pool(theme, solar_state.phase, target=self.config.prefetch_target)
+                    # Pre-warm upcoming phase within 45 min of sunset/sunrise so crossfade is instant
+                    if (
+                        solar_state.next_transition_at is not None
+                        and 0 < (solar_state.next_transition_at - now) <= 2700.0
+                    ):
+                        upcoming_phases = ("dawn", "day") if solar_state.is_dark else ("dusk", "night")
+                        for next_phase in upcoming_phases:
+                            await self.ensure_pool(
+                                theme,
+                                next_phase,
+                                target=2,
+                                target_is_dark=not solar_state.is_dark,
+                            )
                 self.cleanup_cache()
             except asyncio.CancelledError:
                 raise
@@ -759,15 +778,19 @@ class AuraDaemon:
         solar_phase: str,
         *,
         target: int = 4,
+        target_is_dark: bool | None = None,
     ) -> int:
         """Ensure at least `target` vetted local queued wallpapers exist for `(theme, solar_phase)`."""
         if theme["kind"] == "favorites" or self.session is None:
             return 0
 
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
-        effective_is_dark = solar_phase == "night" or (
-            solar_phase in ("dawn", "dusk") and solar_state.is_dark
-        )
+        if target_is_dark is not None:
+            effective_is_dark = bool(target_is_dark)
+        else:
+            effective_is_dark = solar_phase == "night" or (
+                solar_phase in ("dawn", "dusk") and solar_state.is_dark
+            )
 
         require_unseen = True
         existing = self.db.get_queued_candidates(
@@ -1906,6 +1929,12 @@ class AuraDaemon:
     def handle_set_paused(self, minutes: int) -> dict[str, Any]:
         if minutes == 0:
             self.db.set_meta("paused_until", "0")
+            if not self._stop_event.is_set():
+                try:
+                    asyncio.get_running_loop()
+                    self._spawn_bg(self._sync_solar_state_if_mismatched())
+                except RuntimeError:
+                    pass
         elif minutes < 0:
             self.db.set_meta("paused_until", "-1")
         else:
