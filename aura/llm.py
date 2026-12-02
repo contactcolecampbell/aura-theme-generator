@@ -1,0 +1,477 @@
+"""Unified async JSON LLM client for Gemini, Anthropic, OpenAI-compatible, and local Ollama."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import re
+from typing import Any
+
+import aiohttp
+
+from aura.config import AuraConfig
+from aura.secrets import LLM_KEY_PROVIDERS, SecretStore
+
+LOG = logging.getLogger(__name__)
+
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+
+def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
+    """Parse a JSON object from model text, tolerating Markdown code fences or wrapper prose."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    cleaned = _FENCE_RE.sub("", text).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    idx = cleaned.find("{")
+    if idx < 0:
+        return None
+    decoder = json.JSONDecoder()
+    while idx >= 0:
+        try:
+            obj, _ = decoder.raw_decode(cleaned[idx:])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        idx = cleaned.find("{", idx + 1)
+    return None
+
+
+class LLMClient:
+    """Routes structured JSON and multimodal vision prompts across web APIs and local Ollama."""
+
+    def __init__(self, config: AuraConfig, secrets: SecretStore) -> None:
+        self.config = config
+        self.secrets = secrets
+
+    def _get_key(self, provider: str) -> str | None:
+        if provider not in LLM_KEY_PROVIDERS:
+            return None
+        try:
+            stored = self.secrets.get_key(provider)
+            if stored and stored.strip():
+                return stored.strip()
+        except Exception as exc:
+            LOG.debug("Secret lookup skipped for %s: %s", provider, exc)
+        env_key = os.environ.get(f"AURA_{provider.upper()}_API_KEY")
+        if env_key and env_key.strip():
+            return env_key.strip()
+        return None
+
+    def llm_keys_configured(self) -> dict[str, bool]:
+        """Return whether each supported web LLM provider has a configured API key."""
+        return {provider: bool(self._get_key(provider)) for provider in LLM_KEY_PROVIDERS}
+
+    def _model_for(self, provider: str) -> str:
+        if provider == "gemini":
+            return self.config.llm_gemini_model or "gemini-2.5-flash"
+        if provider == "anthropic":
+            return self.config.llm_anthropic_model or "claude-haiku-4-5"
+        if provider == "openai":
+            return self.config.llm_openai_model or "gpt-4.1-mini"
+        if provider == "ollama":
+            return self.config.ollama_model or "qwen3.5:9b"
+        return ""
+
+    def resolve_candidates(self) -> list[tuple[str, str, str | None]]:
+        """Return ordered runnable `(provider, model, api_key)` candidates with fallback."""
+        pref = self.config.llm_provider
+        ordered_names: list[str] = []
+        if pref == "ollama":
+            ordered_names = ["ollama"]
+        elif pref == "auto":
+            ordered_names = ["gemini", "anthropic", "openai", "ollama"]
+        elif pref in LLM_KEY_PROVIDERS:
+            ordered_names = [pref, "ollama"]
+        else:
+            ordered_names = ["gemini", "anthropic", "openai", "ollama"]
+
+        candidates: list[tuple[str, str, str | None]] = []
+        seen: set[str] = set()
+        for name in ordered_names:
+            if name in seen:
+                continue
+            seen.add(name)
+            if name == "ollama":
+                if self.config.ollama_enabled:
+                    candidates.append(("ollama", self._model_for("ollama"), None))
+                continue
+            api_key = self._get_key(name)
+            if api_key:
+                candidates.append((name, self._model_for(name), api_key))
+        return candidates
+
+    def resolve_backend(self) -> tuple[str, str, str | None]:
+        """Return the highest-priority currently runnable `(provider, model, api_key)`."""
+        candidates = self.resolve_candidates()
+        if candidates:
+            return candidates[0]
+        return ("none", "", None)
+
+    def status(self) -> dict[str, Any]:
+        """Summarize active backend, key availability, and vision support for UI/CLI."""
+        active_provider, model, _ = self.resolve_backend()
+        keys = self.llm_keys_configured()
+        return {
+            "configured_provider": self.config.llm_provider,
+            "active_provider": active_provider,
+            "model": model,
+            "has_web_key": any(keys.values()),
+            "vision_enabled": bool(
+                self.config.vision_vetting_enabled and active_provider != "none"
+            ),
+            "llm_keys": keys,
+        }
+
+    async def chat_json(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        image_jpeg_bytes: bytes | None = None,
+        temperature: float = 0.3,
+        timeout_s: float = 20.0,
+        keep_alive: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Execute a structured JSON LLM call, falling back to local Ollama on web failure."""
+        candidates = self.resolve_candidates()
+        if not candidates:
+            return None, "none"
+
+        norm_messages = _normalize_messages(messages)
+        for provider, model, api_key in candidates:
+            try:
+                if provider == "gemini" and api_key:
+                    raw = await self._call_gemini(
+                        session,
+                        model=model,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        messages=norm_messages,
+                        image_jpeg_bytes=image_jpeg_bytes,
+                        temperature=temperature,
+                        timeout_s=timeout_s,
+                    )
+                elif provider == "anthropic" and api_key:
+                    raw = await self._call_anthropic(
+                        session,
+                        model=model,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        messages=norm_messages,
+                        image_jpeg_bytes=image_jpeg_bytes,
+                        temperature=temperature,
+                        timeout_s=timeout_s,
+                    )
+                elif provider == "openai" and api_key:
+                    raw = await self._call_openai(
+                        session,
+                        model=model,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        messages=norm_messages,
+                        image_jpeg_bytes=image_jpeg_bytes,
+                        temperature=temperature,
+                        timeout_s=timeout_s,
+                    )
+                elif provider == "ollama":
+                    raw = await self._call_ollama(
+                        session,
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=norm_messages,
+                        image_jpeg_bytes=image_jpeg_bytes,
+                        temperature=temperature,
+                        timeout_s=timeout_s,
+                        keep_alive=keep_alive,
+                    )
+                else:
+                    continue
+
+                parsed = _extract_json_dict(raw)
+                if parsed is not None:
+                    return parsed, provider
+                LOG.warning("LLM %s returned non-JSON payload; trying fallback", provider)
+            except Exception as exc:
+                LOG.warning("LLM %s request failed (%s); trying fallback", provider, exc)
+
+        return None, "none"
+
+    async def _call_gemini(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        image_jpeg_bytes: bytes | None,
+        temperature: float,
+        timeout_s: float,
+    ) -> str:
+        last_user_idx = _last_user_index(messages)
+        contents: list[dict[str, Any]] = []
+        for idx, msg in enumerate(messages):
+            role = "model" if msg["role"] == "assistant" else "user"
+            parts: list[dict[str, Any]] = [{"text": msg["content"]}]
+            if image_jpeg_bytes and idx == last_user_idx:
+                parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(image_jpeg_bytes).decode("ascii"),
+                        }
+                    }
+                )
+            contents.append({"role": role, "parts": parts})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": temperature,
+            "responseMimeType": "application/json",
+        }
+        if "flash" in model.lower():
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
+        async with session.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status != 200:
+                detail = (await resp.text())[:240]
+                raise RuntimeError(f"HTTP {resp.status}: {detail}")
+            body = await resp.json(content_type=None)
+
+        candidates = body.get("candidates") or []
+        if not candidates:
+            return ""
+        parts = ((candidates[0].get("content") or {}).get("parts")) or []
+        texts = [
+            str(part.get("text") or "")
+            for part in parts
+            if part.get("text") and not part.get("thought")
+        ]
+        return "\n".join(texts).strip()
+
+    async def _call_anthropic(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        image_jpeg_bytes: bytes | None,
+        temperature: float,
+        timeout_s: float,
+    ) -> str:
+        last_user_idx = _last_user_index(messages)
+        formatted: list[dict[str, Any]] = []
+        for idx, msg in enumerate(messages):
+            role = "assistant" if msg["role"] == "assistant" else "user"
+            if image_jpeg_bytes and idx == last_user_idx:
+                content: Any = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": base64.b64encode(image_jpeg_bytes).decode("ascii"),
+                        },
+                    },
+                    {"type": "text", "text": msg["content"]},
+                ]
+            else:
+                content = msg["content"]
+            formatted.append({"role": role, "content": content})
+
+        if formatted and formatted[0]["role"] != "user":
+            formatted.insert(0, {"role": "user", "content": "Continue."})
+
+        payload = {
+            "model": model,
+            "max_tokens": 1200,
+            "temperature": temperature,
+            "system": system_prompt,
+            "messages": formatted,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        async with session.post(
+            "https://api.anthropic.com/v1/messages",
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status != 200:
+                detail = (await resp.text())[:240]
+                raise RuntimeError(f"HTTP {resp.status}: {detail}")
+            body = await resp.json(content_type=None)
+
+        blocks = body.get("content") or []
+        texts = [
+            str(block.get("text") or "")
+            for block in blocks
+            if block.get("type") == "text" and block.get("text")
+        ]
+        return "\n".join(texts).strip()
+
+    async def _call_openai(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        model: str,
+        api_key: str,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        image_jpeg_bytes: bytes | None,
+        temperature: float,
+        timeout_s: float,
+    ) -> str:
+        last_user_idx = _last_user_index(messages)
+        formatted: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for idx, msg in enumerate(messages):
+            role = "assistant" if msg["role"] == "assistant" else "user"
+            if image_jpeg_bytes and idx == last_user_idx:
+                b64 = base64.b64encode(image_jpeg_bytes).decode("ascii")
+                content: Any = [
+                    {"type": "text", "text": msg["content"]},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ]
+            else:
+                content = msg["content"]
+            formatted.append({"role": role, "content": content})
+
+        base_url = (self.config.llm_openai_base_url or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        payload: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": formatted,
+        }
+        async with session.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status == 400:
+                detail = await resp.text()
+                if "response_format" in detail:
+                    payload.pop("response_format", None)
+                    async with session.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout_s),
+                    ) as retry_resp:
+                        if retry_resp.status != 200:
+                            retry_detail = (await retry_resp.text())[:240]
+                            raise RuntimeError(f"HTTP {retry_resp.status}: {retry_detail}")
+                        body = await retry_resp.json(content_type=None)
+                else:
+                    raise RuntimeError(f"HTTP 400: {detail[:240]}")
+            elif resp.status != 200:
+                detail = (await resp.text())[:240]
+                raise RuntimeError(f"HTTP {resp.status}: {detail}")
+            else:
+                body = await resp.json(content_type=None)
+
+        choices = body.get("choices") or []
+        if not choices:
+            return ""
+        msg_obj = choices[0].get("message") or {}
+        content = msg_obj.get("content")
+        if isinstance(content, list):
+            return "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        return str(content or "").strip()
+
+    async def _call_ollama(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        model: str,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        image_jpeg_bytes: bytes | None,
+        temperature: float,
+        timeout_s: float,
+        keep_alive: str | None,
+    ) -> str:
+        last_user_idx = _last_user_index(messages)
+        formatted: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for idx, msg in enumerate(messages):
+            role = "assistant" if msg["role"] == "assistant" else "user"
+            entry: dict[str, Any] = {"role": role, "content": msg["content"]}
+            if image_jpeg_bytes and idx == last_user_idx:
+                entry["images"] = [base64.b64encode(image_jpeg_bytes).decode("ascii")]
+            formatted.append(entry)
+
+        payload = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "keep_alive": keep_alive or self.config.ollama_keep_alive,
+            "options": {"temperature": temperature},
+            "messages": formatted,
+        }
+        url = f"{self.config.ollama_url.rstrip('/')}/api/chat"
+        async with session.post(
+            url,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status != 200:
+                detail = (await resp.text())[:240]
+                raise RuntimeError(f"HTTP {resp.status}: {detail}")
+            body = await resp.json(content_type=None)
+        return str(((body.get("message") or {}).get("content")) or "").strip()
+
+
+def _normalize_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for msg in messages:
+        role = "assistant" if str(msg.get("role") or "").lower() == "assistant" else "user"
+        content = str(msg.get("content") or "")
+        out.append({"role": role, "content": content})
+    if not out or not any(m["role"] == "user" for m in out):
+        out.append({"role": "user", "content": ""})
+    return out
+
+
+def _last_user_index(messages: list[dict[str, str]]) -> int:
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx]["role"] == "user":
+            return idx
+    return len(messages) - 1

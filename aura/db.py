@@ -149,6 +149,20 @@ class AuraDB:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                theme_id INTEGER REFERENCES themes(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                text TEXT NOT NULL,
+                picks_json TEXT NOT NULL DEFAULT '[]',
+                action TEXT NOT NULL DEFAULT 'none',
+                provider TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_theme_id
+                ON chat_messages(theme_id, id DESC);
             """
         )
         self.conn.commit()
@@ -1087,3 +1101,113 @@ class AuraDB:
             "SELECT COUNT(*) AS c FROM wallpapers WHERE status = 'favorite'"
         ).fetchone()
         return int(row["c"]) if row else 0
+
+    def add_chat_message(
+        self,
+        theme_id: int | None,
+        role: str,
+        text: str,
+        *,
+        picks: list[dict[str, Any]] | None = None,
+        action: str = "none",
+        provider: str = "",
+    ) -> dict[str, Any]:
+        """Persist one chat transcript message and optional 2x2 pick cards."""
+        now = time.time()
+        picks_payload = picks if isinstance(picks, list) else []
+        picks_json = json.dumps(picks_payload)
+        cur = self.conn.execute(
+            """
+            INSERT INTO chat_messages(theme_id, role, text, picks_json, action, provider, created_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (theme_id, role, text, picks_json, action, provider, now),
+        )
+        self.conn.commit()
+        return {
+            "id": int(cur.lastrowid),
+            "theme_id": theme_id,
+            "role": role,
+            "text": text,
+            "picks": picks_payload,
+            "action": action,
+            "provider": provider,
+            "created_at": now,
+        }
+
+    def get_chat_messages(
+        self, theme_id: int | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Return chat messages ordered oldest-to-newest for UI rendering."""
+        lim = max(1, min(100, int(limit)))
+        if theme_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT id, theme_id, role, text, picks_json, action, provider, created_at
+                FROM chat_messages
+                WHERE theme_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (theme_id, lim),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT id, theme_id, role, text, picks_json, action, provider, created_at
+                FROM chat_messages
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            d = dict(row)
+            try:
+                d["picks"] = json.loads(d.pop("picks_json") or "[]")
+            except json.JSONDecodeError:
+                d["picks"] = []
+            out.append(d)
+        return out
+
+    def clear_chat_messages(self, theme_id: int | None = None) -> int:
+        """Delete chat messages for a theme (or all chat history when theme_id is None)."""
+        if theme_id is not None:
+            cur = self.conn.execute("DELETE FROM chat_messages WHERE theme_id = ?", (theme_id,))
+        else:
+            cur = self.conn.execute("DELETE FROM chat_messages")
+        self.conn.commit()
+        return int(cur.rowcount)
+
+    def get_search_page(self, theme_id: int, phase: str) -> int:
+        """Read persisted provider pagination cursor for `(theme_id, phase)`."""
+        key = f"search_page:{int(theme_id)}:{phase}"
+        val = self.get_meta(key, "1")
+        try:
+            return max(1, int(val or "1"))
+        except ValueError:
+            return 1
+
+    def bump_search_page(self, theme_id: int, phase: str, max_page: int = 8) -> int:
+        """Advance and persist the search page cursor `(1..max_page)`."""
+        curr = self.get_search_page(theme_id, phase)
+        nxt = (curr % max(1, max_page)) + 1
+        self.set_meta(f"search_page:{int(theme_id)}:{phase}", str(nxt))
+        return nxt
+
+    def reset_search_page(self, theme_id: int) -> None:
+        """Reset all phase page cursors for a theme back to page 1."""
+        self.conn.execute(
+            "DELETE FROM meta WHERE key LIKE ?",
+            (f"search_page:{int(theme_id)}:%",),
+        )
+        self.conn.commit()
+
+    def set_wallpaper_rejected(self, wp_id: int) -> None:
+        """Mark an external candidate as rejected/banned without banning similar hashes."""
+        self.conn.execute(
+            "UPDATE wallpapers SET status = 'banned' WHERE id = ?",
+            (int(wp_id),),
+        )
+        self.conn.commit()

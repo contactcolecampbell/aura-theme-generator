@@ -27,23 +27,59 @@ _STOPWORDS = frozenset(
     }
 )
 
+_META_QUERY_WORDS = frozenset(
+    {
+        "nice", "good", "great", "cool", "bad", "worse", "worst",
+        "scene", "scenes", "emotion", "emotions", "emotional",
+        "feeling", "feelings", "vibe", "vibes", "aesthetic", "aesthetics",
+        "theme", "themes", "subject", "subjects",
+        "background", "backgrounds", "photograph", "photographs", "photography",
+        "photos", "images", "pictures", "shot", "shots", "pic", "pics",
+        "style", "styles", "styled", "looking", "technical", "crisp",
+        "clean", "modern", "fresh", "variety", "diverse", "different",
+        "better", "best", "show", "reset", "narrow", "filter", "filters",
+        "want", "give", "make", "find", "pick", "picks", "suggest",
+        "suggestion", "suggestions", "option", "options", "quality",
+        "resolution", "high", "uhd", "hdr", "4k", "please", "thanks",
+        "mood", "scenic", "view",
+    }
+)
+
 _PHASE_QUERY_MODIFIERS = {
     "day": [
-        "{base} bright daylight landscape",
-        "{base} crisp morning photography",
-        "{base} wide scenic view",
+        "{base} daylight landscape",
+        "{base} bright morning",
+        "{base} sunlight wide",
     ],
     "twilight": [
         "{base} golden hour sunset",
-        "{base} twilight atmospheric",
-        "{base} alpenglow moody light",
+        "{base} twilight horizon",
+        "{base} alpenglow dusk",
     ],
     "night": [
-        "{base} night dark moody",
-        "{base} starry night atmospheric",
-        "{base} twilight midnight dark",
+        "{base} night dark",
+        "{base} starry night",
+        "{base} moonlight night",
     ],
 }
+
+
+def sanitize_search_query(query: str, max_words: int = 4) -> str:
+    """Keep only concrete visual/subject terms so meta words never poison image search APIs."""
+    raw_tokens = re.findall(r"[a-zA-Z0-9][a-zA-Z0-9'-]*", str(query or ""))
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        low = tok.lower().strip("'-")
+        if not low or len(low) < 2:
+            continue
+        if low in _STOPWORDS or low in _META_QUERY_WORDS or low in seen:
+            continue
+        seen.add(low)
+        out.append(tok)
+        if len(out) >= max_words:
+            break
+    return " ".join(out)
 
 
 def extract_keywords(text: str, limit: int = 8) -> list[str]:
@@ -66,17 +102,31 @@ def build_deterministic_queries(
 ) -> dict[str, list[str]]:
     """Build concise phase-aware search queries suitable for strict-AND image APIs."""
     raw = re.sub(r"\s+", " ", prompt.strip()) or "alpine mountains"
-    core_terms = extract_keywords(raw, limit=2)
-    core = " ".join(core_terms) if core_terms else raw
-    primary = core_terms[0] if core_terms else core
+    clean_base = sanitize_search_query(raw, max_words=3)
+    core_terms = extract_keywords(clean_base or raw, limit=2)
+    core_terms = [t for t in core_terms if t.lower() not in _META_QUERY_WORDS]
+    core = " ".join(core_terms) if core_terms else (clean_base or "alpine mountains")
+    primary = core_terms[0] if core_terms else core.split()[0]
 
     taste = taste_profile or {}
-    boost_tags = [str(t).strip() for t in (taste.get("boost_tags") or []) if str(t).strip()][:3]
-    avoid_tags = [str(t).strip() for t in (taste.get("avoid_tags") or []) if str(t).strip()][:6]
+    raw_subject_boosts = [
+        str(t).strip()
+        for t in (taste.get("subject_boosts") or [])
+        if str(t).strip() and str(t).strip().lower() not in _META_QUERY_WORDS
+    ]
+    raw_boost_tags = [
+        str(t).strip()
+        for t in (taste.get("boost_tags") or [])
+        if str(t).strip() and str(t).strip().lower() not in _META_QUERY_WORDS
+    ]
+    boost_tags = list(dict.fromkeys(raw_subject_boosts + raw_boost_tags))[:4]
+    avoid_subjects = [str(t).strip() for t in (taste.get("avoid_subjects") or []) if str(t).strip()]
+    avoid_tags = [str(t).strip() for t in (taste.get("avoid_tags") or []) if str(t).strip()]
+    merged_negative = list(dict.fromkeys(avoid_subjects + avoid_tags))[:8]
     steering_notes = [str(n).strip() for n in (taste.get("steering_notes") or []) if str(n).strip()]
 
     steer_terms: list[str] = []
-    if steering_notes:
+    if steering_notes or raw_subject_boosts:
         for tag in boost_tags:
             if tag not in core_terms and tag not in steer_terms:
                 steer_terms.append(tag)
@@ -91,8 +141,8 @@ def build_deterministic_queries(
     if steer_terms:
         steered_pair = " ".join(steer_terms[:2])
         raw_phases["day"] = [f"{primary} {steered_pair}", f"{core} {steer_terms[0]}"] + raw_phases["day"]
-        raw_phases["twilight"] = [f"{primary} {steer_terms[0]} sunset", f"{core} {steer_terms[0]}"] + raw_phases["twilight"]
-        raw_phases["night"] = [f"{primary} {steer_terms[0]} night", f"{core} {steer_terms[0]}"] + raw_phases["night"]
+        raw_phases["twilight"] = [f"{primary} {steered_pair} sunset", f"{core} {steer_terms[0]}"] + raw_phases["twilight"]
+        raw_phases["night"] = [f"{primary} {steered_pair} night", f"{core} {steer_terms[0]}"] + raw_phases["night"]
     elif boost_tags:
         raw_phases["day"].append(f"{primary} {boost_tags[0]}")
         raw_phases["twilight"].append(f"{primary} {boost_tags[0]}")
@@ -102,17 +152,17 @@ def build_deterministic_queries(
         "day": [],
         "twilight": [],
         "night": [],
-        "negative": avoid_tags,
+        "negative": merged_negative,
     }
     for phase_key, phase_list in raw_phases.items():
         deduped: list[str] = []
         seen: set[str] = set()
         for q in phase_list:
-            qn = re.sub(r"\s+", " ", q).strip()
+            qn = sanitize_search_query(q, max_words=4)
             if qn and qn.lower() not in seen:
                 seen.add(qn.lower())
                 deduped.append(qn)
-        queries[phase_key] = deduped[:6]
+        queries[phase_key] = deduped[:6] or [core]
     return queries
 
 
@@ -186,7 +236,7 @@ _NEG_CLAUSE_RE = re.compile(
 def apply_steer_deterministic(
     existing_profile: dict[str, Any] | None, instruction: str
 ) -> dict[str, Any]:
-    """Apply a user steering note onto a taste profile while preserving existing preferences."""
+    """Apply a user steering note onto a taste profile while separating subjects from aesthetics."""
     cleaned = re.sub(r"\s+", " ", instruction.strip())[:140]
     profile = dict(existing_profile or {})
     notes = [str(n).strip() for n in (profile.get("steering_notes") or []) if str(n).strip()]
@@ -194,6 +244,9 @@ def apply_steer_deterministic(
     dislikes = [str(x).strip() for x in (profile.get("dislikes") or []) if str(x).strip()]
     boost_tags = [str(x).strip().lower() for x in (profile.get("boost_tags") or []) if str(x).strip()]
     avoid_tags = [str(x).strip().lower() for x in (profile.get("avoid_tags") or []) if str(x).strip()]
+    rubric = [str(x).strip() for x in (profile.get("aesthetic_rubric") or []) if str(x).strip()]
+    subject_boosts = [str(x).strip().lower() for x in (profile.get("subject_boosts") or []) if str(x).strip()]
+    avoid_subjects = [str(x).strip().lower() for x in (profile.get("avoid_subjects") or []) if str(x).strip()]
 
     if not cleaned:
         return {
@@ -201,6 +254,9 @@ def apply_steer_deterministic(
             "dislikes": dislikes[:10],
             "boost_tags": boost_tags[:10],
             "avoid_tags": avoid_tags[:10],
+            "aesthetic_rubric": rubric[:10],
+            "subject_boosts": subject_boosts[:10],
+            "avoid_subjects": avoid_subjects[:10],
             "steering_notes": notes[-6:],
         }
 
@@ -209,7 +265,9 @@ def apply_steer_deterministic(
     notes = notes[-6:]
 
     pos_new: list[str] = []
+    pos_subjects: list[str] = []
     neg_new: list[str] = []
+    rubric_new: list[str] = []
     clauses = [c.strip() for c in re.split(r"[,;.]+", cleaned) if c.strip()]
     for clause in clauses:
         neg_m = _NEG_CLAUSE_RE.match(clause)
@@ -225,11 +283,17 @@ def apply_steer_deterministic(
             split_m = re.split(r"\b(?:no|not|without|avoid|instead of)\b", clause, maxsplit=1, flags=re.IGNORECASE)
             pos_part = split_m[0].strip()
             neg_part = split_m[1].strip() if len(split_m) > 1 else ""
-            if pos_part and pos_part not in likes:
-                likes.insert(0, pos_part[:80])
+            if pos_part:
+                if pos_part not in likes:
+                    likes.insert(0, pos_part[:80])
+                if any(w in _META_QUERY_WORDS for w in re.findall(r"[a-z]+", pos_part.lower())):
+                    if pos_part[:80] not in rubric_new:
+                        rubric_new.append(pos_part[:80])
             for kw in extract_keywords(pos_part, limit=6):
                 if kw not in pos_new:
                     pos_new.append(kw)
+                if kw not in _META_QUERY_WORDS and kw not in pos_subjects:
+                    pos_subjects.append(kw)
             if neg_part:
                 if neg_part not in dislikes:
                     dislikes.insert(0, neg_part[:80])
@@ -242,12 +306,22 @@ def apply_steer_deterministic(
     merged_boost = list(
         dict.fromkeys(pos_new + [t for t in boost_tags if t not in merged_avoid])
     )[:10]
+    merged_avoid_subjects = list(
+        dict.fromkeys(neg_new + [t for t in avoid_subjects if t not in pos_subjects])
+    )[:10]
+    merged_subject_boosts = list(
+        dict.fromkeys(pos_subjects + [t for t in subject_boosts if t not in merged_avoid_subjects])
+    )[:10]
+    merged_rubric = list(dict.fromkeys(rubric_new + rubric))[:10]
 
     return {
         "likes": likes[:10],
         "dislikes": dislikes[:10],
         "boost_tags": merged_boost,
         "avoid_tags": merged_avoid,
+        "aesthetic_rubric": merged_rubric,
+        "subject_boosts": merged_subject_boosts,
+        "avoid_subjects": merged_avoid_subjects,
         "steering_notes": notes,
     }
 
@@ -268,6 +342,9 @@ def remove_steer_deterministic(
         "dislikes": list(profile.get("dislikes") or [])[:10],
         "boost_tags": list(profile.get("boost_tags") or [])[:10],
         "avoid_tags": list(profile.get("avoid_tags") or [])[:10],
+        "aesthetic_rubric": list(profile.get("aesthetic_rubric") or [])[:10],
+        "subject_boosts": list(profile.get("subject_boosts") or [])[:10],
+        "avoid_subjects": list(profile.get("avoid_subjects") or [])[:10],
         "steering_notes": notes,
     }
 
@@ -276,7 +353,7 @@ def distill_taste_profile_deterministic(
     existing_profile: dict[str, Any] | None,
     feedback_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Update structured likes/dislikes/boost_tags/avoid_tags deterministically from feedback."""
+    """Update structured taste fields deterministically from feedback events."""
     profile = dict(existing_profile or {})
     likes_counter: Counter[str] = Counter(profile.get("likes") or [])
     dislikes_counter: Counter[str] = Counter(profile.get("dislikes") or [])
@@ -313,12 +390,23 @@ def distill_taste_profile_deterministic(
     avoid_tags = [
         k for k, _ in avoid_counter.most_common(12) if avoid_counter[k] > boost_counter.get(k, 0)
     ][:10]
+    subject_boosts = [
+        t for t in list(profile.get("subject_boosts") or boost_tags)
+        if t.lower() not in _META_QUERY_WORDS and t not in avoid_tags
+    ][:10]
+    avoid_subjects = [
+        t for t in list(profile.get("avoid_subjects") or avoid_tags)
+        if t not in subject_boosts
+    ][:10]
 
     return {
         "likes": [k for k, _ in likes_counter.most_common(8)],
         "dislikes": [k for k, _ in dislikes_counter.most_common(8)],
         "boost_tags": boost_tags,
         "avoid_tags": avoid_tags,
+        "aesthetic_rubric": list(profile.get("aesthetic_rubric") or [])[:10],
+        "subject_boosts": subject_boosts,
+        "avoid_subjects": avoid_subjects,
         "steering_notes": list(profile.get("steering_notes") or [])[-6:],
     }
 
@@ -329,11 +417,21 @@ def _validate_queries_json(raw: Any, fallback: dict[str, list[str]]) -> dict[str
     out: dict[str, list[str]] = {}
     for key in ("day", "twilight", "night", "negative"):
         vals = raw.get(key)
-        cleaned = (
+        raw_strs = (
             [str(v).strip() for v in vals if isinstance(v, str) and v.strip()][:8]
             if isinstance(vals, list)
             else []
         )
+        if key == "negative":
+            cleaned = [s for s in raw_strs if s]
+        else:
+            cleaned = []
+            seen_q: set[str] = set()
+            for q in raw_strs:
+                sq = sanitize_search_query(q, max_words=4)
+                if sq and sq.lower() not in seen_q:
+                    seen_q.add(sq.lower())
+                    cleaned.append(sq)
         out[key] = cleaned or list(fallback.get(key) or [])
     return out
 
@@ -345,27 +443,60 @@ async def expand_theme_queries_ollama(
     config: AuraConfig,
     *,
     favorite_context: list[str] | None = None,
+    llm: Any | None = None,
 ) -> dict[str, list[str]]:
-    """Expand a theme prompt into solar-phase photographic queries via local Ollama with safe fallback."""
+    """Expand a theme prompt into solar-phase photographic queries via configured LLM or local Ollama."""
     fallback = build_deterministic_queries(prompt, taste_profile)
-    if not config.ollama_enabled:
-        return fallback
 
     fav_hint = f"\nFavorite wallpaper themes/tags: {', '.join(favorite_context[:10])}" if favorite_context else ""
     taste = taste_profile or {}
     steer_notes = [str(n).strip() for n in (taste.get("steering_notes") or []) if str(n).strip()]
+    rubric = [str(r).strip() for r in (taste.get("aesthetic_rubric") or []) if str(r).strip()]
+    subject_boosts = [str(s).strip() for s in (taste.get("subject_boosts") or []) if str(s).strip()]
+    avoid_subjects = [str(a).strip() for a in (taste.get("avoid_subjects") or []) if str(a).strip()]
     steer_hint = (
         f"\nActive user steering instructions (follow closely): {'; '.join(steer_notes)}"
         if steer_notes
         else ""
     )
+    rubric_hint = (
+        f"\nAesthetic rubric (visual mood/style guidance ONLY — never put adjectives like nice/emotions/modern into search queries): {'; '.join(rubric)}"
+        if rubric
+        else ""
+    )
+    boost_hint = f"\nPreferred concrete subjects: {', '.join(subject_boosts)}" if subject_boosts else ""
+    avoid_hint = f"\nAvoid concrete subjects: {', '.join(avoid_subjects)}" if avoid_subjects else ""
     taste_json = json.dumps(taste, ensure_ascii=True)
+    system_prompt = (
+        "You produce concise photographic image search queries as valid JSON only. "
+        "Every query in day/twilight/night MUST contain 2 to 4 concrete visual subject and lighting words "
+        "(e.g. 'backcountry skiing powder', 'snowy alpine chalet dusk'). "
+        "NEVER include meta/feedback words such as nice, scene, emotions, modern, clean, crisp, mood, shot, photo, or wallpaper."
+    )
     user_msg = (
         f"Generate wallpaper image search queries for desktop wallpapers matching: {prompt!r}."
-        f"{fav_hint}{steer_hint}\nUser taste profile: {taste_json}\n"
+        f"{fav_hint}{steer_hint}{rubric_hint}{boost_hint}{avoid_hint}\nUser taste profile: {taste_json}\n"
         'Return strict JSON object with keys "day", "twilight", "night", "negative", '
-        "each mapping to a list of 4 to 6 short photographic search query strings (2-4 words each)."
+        "each mapping to a list of 4 to 6 short photographic search query strings (2-4 concrete words each)."
     )
+
+    if llm is not None and llm.resolve_backend()[0] != "none":
+        try:
+            parsed, _provider = await llm.chat_json(
+                session,
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": user_msg}],
+                temperature=0.35,
+                timeout_s=20.0,
+            )
+            if parsed is not None:
+                return _validate_queries_json(parsed, fallback)
+        except Exception as exc:
+            LOG.debug("LLM query expansion fallback used (%s)", exc)
+        return fallback
+
+    if not config.ollama_enabled:
+        return fallback
 
     payload = {
         "model": config.ollama_model,
@@ -375,10 +506,7 @@ async def expand_theme_queries_ollama(
         "keep_alive": config.ollama_keep_alive,
         "options": {"temperature": 0.35},
         "messages": [
-            {
-                "role": "system",
-                "content": "You produce concise photographic search queries as valid JSON only.",
-            },
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_msg},
         ],
     }
@@ -407,11 +535,13 @@ async def distill_taste_profile_ollama(
     existing_profile: dict[str, Any] | None,
     feedback_events: list[dict[str, Any]],
     config: AuraConfig,
+    *,
+    llm: Any | None = None,
 ) -> dict[str, Any]:
-    """Refine taste profile via local Ollama when written feedback exists; falls back deterministically."""
+    """Refine taste profile via configured LLM when written feedback exists; falls back deterministically."""
     det = distill_taste_profile_deterministic(existing_profile, feedback_events)
     written = [ev for ev in feedback_events if str(ev.get("reason_text") or "").strip()]
-    if not config.ollama_enabled or not written:
+    if not written:
         return det
 
     snippets = [
@@ -422,46 +552,71 @@ async def distill_taste_profile_ollama(
         }
         for ev in written[:15]
     ]
-    payload = {
-        "model": config.ollama_model,
-        "stream": False,
-        "think": False,
-        "format": "json",
-        "keep_alive": config.ollama_keep_alive,
-        "options": {"temperature": 0.2},
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Distill wallpaper feedback into compact JSON with keys "
-                    '"likes", "dislikes", "boost_tags", "avoid_tags" (arrays of short strings, max 8 each).'
-                ),
-            },
-            {
-                "role": "user",
-                "content": json.dumps({"existing": det, "feedback": snippets}),
-            },
-        ],
-    }
-    try:
-        async with session.post(
-            f"{config.ollama_url.rstrip('/')}/api/chat",
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            if resp.status != 200:
-                return det
-            body = await resp.json(content_type=None)
-        content = ((body.get("message") or {}).get("content") or "").strip()
-        parsed = json.loads(content)
-        if not isinstance(parsed, dict):
+    system_prompt = (
+        "Distill wallpaper feedback into compact JSON separating concrete visual subjects from aesthetic criteria. "
+        'Return JSON with keys "likes", "dislikes", "boost_tags", "avoid_tags", '
+        '"aesthetic_rubric", "subject_boosts", "avoid_subjects" (arrays of short strings, max 8 each).'
+    )
+    user_content = json.dumps({"existing": det, "feedback": snippets})
+
+    parsed: dict[str, Any] | None = None
+    if llm is not None and llm.resolve_backend()[0] != "none":
+        try:
+            parsed, _provider = await llm.chat_json(
+                session,
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": user_content}],
+                temperature=0.2,
+                timeout_s=20.0,
+            )
+        except Exception as exc:
+            LOG.debug("LLM taste distillation fallback used (%s)", exc)
+            parsed = None
+    elif config.ollama_enabled:
+        payload = {
+            "model": config.ollama_model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "keep_alive": config.ollama_keep_alive,
+            "options": {"temperature": 0.2},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        try:
+            async with session.post(
+                f"{config.ollama_url.rstrip('/')}/api/chat",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status != 200:
+                    return det
+                body = await resp.json(content_type=None)
+            content = ((body.get("message") or {}).get("content") or "").strip()
+            raw_parsed = json.loads(content)
+            if isinstance(raw_parsed, dict):
+                parsed = raw_parsed
+        except Exception as exc:
+            LOG.debug("Ollama taste distillation fallback used (%s)", exc)
             return det
-        out = dict(det)
-        for key in ("likes", "dislikes", "boost_tags", "avoid_tags"):
-            vals = parsed.get(key)
-            if isinstance(vals, list) and vals:
-                out[key] = [str(v).strip() for v in vals if str(v).strip()][:10]
-        return out
-    except Exception as exc:
-        LOG.debug("Ollama taste distillation fallback used (%s)", exc)
+    else:
         return det
+
+    if not isinstance(parsed, dict):
+        return det
+    out = dict(det)
+    for key in (
+        "likes",
+        "dislikes",
+        "boost_tags",
+        "avoid_tags",
+        "aesthetic_rubric",
+        "subject_boosts",
+        "avoid_subjects",
+    ):
+        vals = parsed.get(key)
+        if isinstance(vals, list) and vals:
+            out[key] = [str(v).strip() for v in vals if str(v).strip()][:10]
+    return out

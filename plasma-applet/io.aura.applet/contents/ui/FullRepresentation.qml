@@ -30,7 +30,12 @@ PlasmaExtras.Representation {
 
     readonly property real desiredHeight: {
         const hdrH = rep.header ? rep.header.implicitHeight : 56;
-        const bodyH = rep.plasmoidRoot.showSettings ? settingsCol.implicitHeight : mainCol.implicitHeight;
+        let bodyH = mainCol.implicitHeight;
+        if (rep.plasmoidRoot.activeTab === "settings") {
+            bodyH = settingsCol.implicitHeight;
+        } else if (rep.plasmoidRoot.activeTab === "chat") {
+            bodyH = chatCol.implicitHeight;
+        }
         return Math.ceil(hdrH + bodyH + Kirigami.Units.largeSpacing * 2);
     }
 
@@ -40,8 +45,8 @@ PlasmaExtras.Representation {
     collapseMarginsHint: true
     Layout.minimumWidth: Kirigami.Units.gridUnit * 27
     Layout.preferredWidth: Kirigami.Units.gridUnit * 29
-    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 50, desiredHeight)
-    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 50, desiredHeight)
+    Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 54, desiredHeight)
+    Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 54, desiredHeight)
 
     Timer {
         interval: 15000
@@ -108,6 +113,12 @@ PlasmaExtras.Representation {
                 localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
             }
             ollamaCheck.checked = cfg.ollama_enabled !== false;
+            const llmModels = ["gemini", "anthropic", "openai", "ollama", "auto"];
+            const llmIdx = llmModels.indexOf(String(cfg.llm_provider || "gemini").toLowerCase());
+            if (llmIdx >= 0 && llmProviderCombo.currentIndex !== llmIdx) {
+                llmProviderCombo.currentIndex = llmIdx;
+            }
+            visionCheck.checked = cfg.vision_vetting_enabled !== false;
             gtk4Check.checked = cfg.sync_gtk4_accent !== false;
             alacrittyCheck.checked = !!cfg.sync_alacritty;
             konsoleCheck.checked = !!cfg.sync_konsole;
@@ -116,14 +127,14 @@ PlasmaExtras.Representation {
 
     header: PlasmaExtras.PlasmoidHeading {
         contentItem: RowLayout {
-            spacing: Kirigami.Units.mediumSpacing
+            spacing: Kirigami.Units.smallSpacing
 
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 2
 
                 PlasmaComponents3.Label {
-                    text: rep.plasmoidRoot.showSettings ? "Aura Settings" : "Aura"
+                    text: "Aura"
                     font.pointSize: rep.titlePt
                     font.weight: Font.DemiBold
                 }
@@ -137,15 +148,34 @@ PlasmaExtras.Representation {
                 }
             }
 
-            PlasmaComponents3.ToolButton {
-                icon.name: rep.plasmoidRoot.showSettings ? "go-previous" : "configure"
-                text: rep.plasmoidRoot.showSettings ? "Back" : "Settings"
-                font.pointSize: rep.bodyPt
-                onClicked: {
-                    rep.plasmoidRoot.showSettings = !rep.plasmoidRoot.showSettings;
-                    if (rep.plasmoidRoot.showSettings) {
-                        rep.plasmoidRoot.fetchSettings();
-                    }
+            RowLayout {
+                spacing: 2
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "view-preview"
+                    text: "Controls"
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: rep.plasmoidRoot.activeTab === "controls"
+                    onClicked: rep.plasmoidRoot.activeTab = "controls"
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "dialog-messages"
+                    text: "Chat"
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: rep.plasmoidRoot.activeTab === "chat"
+                    onClicked: rep.plasmoidRoot.activeTab = "chat"
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "configure"
+                    text: "Settings"
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: rep.plasmoidRoot.activeTab === "settings"
+                    onClicked: rep.plasmoidRoot.activeTab = "settings"
                 }
             }
         }
@@ -161,7 +191,7 @@ PlasmaExtras.Representation {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.margins: Kirigami.Units.mediumSpacing
-            visible: !rep.plasmoidRoot.showSettings
+            visible: rep.plasmoidRoot.activeTab === "controls"
             spacing: Kirigami.Units.largeSpacing
 
             // Wallpaper Preview Card
@@ -525,6 +555,277 @@ PlasmaExtras.Representation {
             }
         }
 
+        // ---- Live AI Curator Chat View ----
+        ColumnLayout {
+            id: chatCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Kirigami.Units.mediumSpacing
+            visible: rep.plasmoidRoot.activeTab === "chat"
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    radius: Kirigami.Units.cornerRadius
+                    color: Qt.rgba(0.5, 0.5, 0.5, 0.12)
+                    border.width: 1
+                    border.color: aiPillMouse.containsMouse ? Kirigami.Theme.highlightColor : Qt.rgba(0.5, 0.5, 0.5, 0.25)
+
+                    PlasmaComponents3.Label {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        font.pointSize: rep.metaPt
+                        text: {
+                            const ls = rep.plasmoidRoot.llmStatus || ({});
+                            const activeProv = ls.active_provider ? String(ls.active_provider) : "ollama";
+                            const cfgProv = ls.configured_provider ? String(ls.configured_provider) : "gemini";
+                            const modelName = ls.model ? String(ls.model) : "qwen3.5:9b";
+                            if (cfgProv !== activeProv && cfgProv !== "auto") {
+                                return "AI: " + activeProv + " (" + modelName + ") · add " + cfgProv + " key";
+                            }
+                            return "AI: " + activeProv + " (" + modelName + ")";
+                        }
+                    }
+
+                    MouseArea {
+                        id: aiPillMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rep.plasmoidRoot.activeTab = "settings"
+                    }
+
+                    PlasmaComponents3.ToolTip.visible: aiPillMouse.containsMouse
+                    PlasmaComponents3.ToolTip.text: "Configure AI provider or add API key in Settings"
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 32
+                    font.pointSize: rep.metaPt
+                    text: "Broaden"
+                    enabled: !rep.plasmoidRoot.chatBusy
+                    onClicked: rep.plasmoidRoot.sendChat("Reset narrow filters and broaden variety for this theme")
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 32
+                    font.pointSize: rep.metaPt
+                    text: "Clear"
+                    enabled: !rep.plasmoidRoot.chatBusy && (rep.plasmoidRoot.chatMessages || []).length > 0
+                    onClicked: rep.plasmoidRoot.clearChat()
+                }
+            }
+
+            ListView {
+                id: chatList
+                Layout.fillWidth: true
+                Layout.preferredHeight: 420
+                clip: true
+                spacing: Kirigami.Units.mediumSpacing
+                model: rep.plasmoidRoot.chatMessages || []
+                PlasmaComponents3.ScrollBar.vertical: PlasmaComponents3.ScrollBar {}
+
+                onCountChanged: Qt.callLater(function() {
+                    chatList.positionViewAtEnd();
+                })
+
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    visible: chatList.count === 0
+                    spacing: Kirigami.Units.mediumSpacing
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        font.pointSize: rep.bodyPt
+                        opacity: 0.78
+                        text: "Chat to steer mood, critique the current wallpaper, reset narrow filters, or browse 4 visual picks."
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: ["Reset filters & broaden", "Show 4 fresh picks", "Darker & moodier", "Less cluttered"]
+                            delegate: PlasmaComponents3.Button {
+                                required property string modelData
+                                font.pointSize: rep.metaPt
+                                text: modelData
+                                enabled: !rep.plasmoidRoot.chatBusy
+                                onClicked: rep.plasmoidRoot.sendChat(modelData)
+                            }
+                        }
+                    }
+                }
+
+                delegate: ColumnLayout {
+                    id: msgDelegate
+                    required property var modelData
+                    readonly property bool isUser: String(modelData.role || "") === "user"
+                    width: chatList.width - 14
+                    spacing: 6
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: bubbleCol.implicitHeight + 16
+                        radius: Kirigami.Units.cornerRadius
+                        color: msgDelegate.isUser
+                               ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.18)
+                               : Qt.rgba(0.5, 0.5, 0.5, 0.10)
+                        border.width: 1
+                        border.color: msgDelegate.isUser
+                                      ? Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.42)
+                                      : Qt.rgba(0.5, 0.5, 0.5, 0.25)
+
+                        ColumnLayout {
+                            id: bubbleCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 3
+
+                            PlasmaComponents3.Label {
+                                Layout.fillWidth: true
+                                font.pointSize: Math.max(9, rep.metaPt - 1)
+                                font.weight: Font.DemiBold
+                                opacity: 0.72
+                                text: msgDelegate.isUser
+                                      ? "You"
+                                      : ("Aura" + (msgDelegate.modelData.provider ? (" · " + msgDelegate.modelData.provider) : ""))
+                            }
+
+                            PlasmaComponents3.Label {
+                                Layout.fillWidth: true
+                                font.pointSize: rep.bodyPt
+                                wrapMode: Text.WordWrap
+                                text: String(msgDelegate.modelData.text || "")
+                            }
+                        }
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        visible: !!(msgDelegate.modelData.picks && msgDelegate.modelData.picks.length > 0)
+                        columns: 2
+                        columnSpacing: 6
+                        rowSpacing: 6
+
+                        Repeater {
+                            model: msgDelegate.modelData.picks || []
+                            delegate: Rectangle {
+                                id: pickCard
+                                required property var modelData
+                                readonly property bool isActive: !!(rep.currentWp && Number(rep.currentWp.id) === Number(modelData.id))
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 96
+                                radius: Kirigami.Units.cornerRadius
+                                clip: true
+                                color: Qt.rgba(0.5, 0.5, 0.5, 0.12)
+                                border.width: (isActive || pickMouse.containsMouse) ? 2 : 1
+                                border.color: (isActive || pickMouse.containsMouse)
+                                              ? Kirigami.Theme.highlightColor
+                                              : Qt.rgba(0.5, 0.5, 0.5, 0.30)
+
+                                Image {
+                                    anchors.fill: parent
+                                    anchors.margins: 1
+                                    source: pickCard.modelData.local_path
+                                            ? ("file://" + pickCard.modelData.local_path)
+                                            : (pickCard.modelData.thumb_url || "")
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    cache: false
+                                    smooth: true
+                                }
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    height: pickLbl.implicitHeight + 6
+                                    color: Qt.rgba(0, 0, 0, 0.68)
+
+                                    PlasmaComponents3.Label {
+                                        id: pickLbl
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.margins: 4
+                                        text: String(pickCard.modelData.title || ("#" + pickCard.modelData.id))
+                                              + (pickCard.modelData.source ? (" · " + pickCard.modelData.source) : "")
+                                        font.pointSize: Math.max(9, rep.metaPt - 1)
+                                        color: "#ffffff"
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: pickMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: rep.plasmoidRoot.applyWallpaperId(pickCard.modelData.id)
+                                }
+
+                                PlasmaComponents3.ToolTip.visible: pickMouse.containsMouse
+                                PlasmaComponents3.ToolTip.text: "Click to apply wallpaper: " + String(pickCard.modelData.title || pickCard.modelData.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.TextField {
+                    id: chatInput
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    placeholderText: "Ask Aura to broaden, adjust mood, or show 4 picks…"
+                    enabled: !rep.plasmoidRoot.chatBusy
+                    Keys.onReturnPressed: sendBtn.clicked()
+                    Keys.onEnterPressed: sendBtn.clicked()
+                }
+
+                PlasmaComponents3.BusyIndicator {
+                    visible: rep.plasmoidRoot.chatBusy
+                    running: rep.plasmoidRoot.chatBusy
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                }
+
+                PlasmaComponents3.Button {
+                    id: sendBtn
+                    Layout.preferredHeight: 38
+                    font.pointSize: rep.bodyPt
+                    icon.name: "document-send"
+                    text: "Send"
+                    enabled: !rep.plasmoidRoot.chatBusy && chatInput.text.trim().length > 0
+                    onClicked: {
+                        const t = chatInput.text.trim();
+                        if (t.length > 0) {
+                            chatInput.text = "";
+                            rep.plasmoidRoot.sendChat(t);
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- Inline Settings View (full height, no scroll) ----
         ColumnLayout {
             id: settingsCol
@@ -532,8 +833,8 @@ PlasmaExtras.Representation {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.margins: Kirigami.Units.mediumSpacing
-            visible: rep.plasmoidRoot.showSettings
-            spacing: Kirigami.Units.mediumSpacing
+            visible: rep.plasmoidRoot.activeTab === "settings"
+            spacing: Kirigami.Units.smallSpacing
 
             Kirigami.FormLayout {
                 Layout.fillWidth: true
@@ -567,7 +868,20 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents3.CheckBox {
                     id: ollamaCheck
-                    text: "Use local Ollama for smart queries"
+                    text: "Use local Ollama fallback"
+                    font.pointSize: rep.bodyPt
+                    checked: true
+                }
+
+                PlasmaComponents3.ComboBox {
+                    id: llmProviderCombo
+                    Kirigami.FormData.label: "AI Curator:"
+                    model: ["Gemini (default)", "Anthropic", "OpenAI / OpenRouter", "Ollama (local)", "Auto"]
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: visionCheck
+                    text: "Vision-vet candidates (2x2 contact sheet)"
                     font.pointSize: rep.bodyPt
                     checked: true
                 }
@@ -598,27 +912,31 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents3.Button {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 38
+                    Layout.preferredHeight: 36
                     font.pointSize: rep.bodyPt
                     text: "Save Settings"
                     onClicked: {
                         const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+                        const llmModels = ["gemini", "anthropic", "openai", "ollama", "auto"];
+                        const chosenLlm = llmModels[llmProviderCombo.currentIndex] || "gemini";
                         rep.plasmoidRoot.postApi("/api/config", {
                             interval_minutes: intervalSpin.value,
                             fade_duration_ms: fadeSpin.value,
                             local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
                             ollama_enabled: ollamaCheck.checked,
+                            llm_provider: chosenLlm,
+                            vision_vetting_enabled: visionCheck.checked,
                             sync_gtk4_accent: gtk4Check.checked,
                             sync_alacritty: alacrittyCheck.checked,
                             sync_konsole: konsoleCheck.checked
                         }, false, function() {
-                            rep.plasmoidRoot.showSettings = false;
+                            rep.plasmoidRoot.activeTab = "controls";
                         });
                     }
                 }
 
                 PlasmaComponents3.Button {
-                    Layout.preferredHeight: 38
+                    Layout.preferredHeight: 36
                     font.pointSize: rep.bodyPt
                     text: "Restore Desktop"
                     onClicked: rep.plasmoidRoot.postApi("/api/restore", {}, false)
@@ -630,7 +948,77 @@ PlasmaExtras.Representation {
             }
 
             PlasmaComponents3.Label {
-                text: "Optional Provider API Keys (KWallet)"
+                text: "AI Curator API Keys (KWallet)"
+                font.pointSize: rep.bodyPt
+                font.weight: Font.DemiBold
+            }
+
+            Repeater {
+                model: ["gemini", "anthropic", "openai"]
+                delegate: RowLayout {
+                    required property string modelData
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    readonly property bool hasKey: {
+                        const ls = rep.plasmoidRoot.llmStatus || ({});
+                        const keys = ls.llm_keys || ({});
+                        return !!keys[modelData];
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.preferredWidth: 96
+                        font.pointSize: rep.bodyPt
+                        text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
+                    }
+
+                    PlasmaComponents3.TextField {
+                        id: llmKeyInput
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 32
+                        font.pointSize: rep.metaPt
+                        echoMode: TextInput.Password
+                        placeholderText: parent.hasKey ? "Stored in KWallet (enter to replace)" : "Optional AI API key"
+                    }
+
+                    PlasmaComponents3.Button {
+                        Layout.preferredHeight: 32
+                        font.pointSize: rep.metaPt
+                        text: "Save"
+                        onClicked: {
+                            if (llmKeyInput.text.trim().length > 0) {
+                                rep.plasmoidRoot.postApi("/api/key", {provider: modelData, key: llmKeyInput.text.trim()}, false, function(res) {
+                                    if (res && res.llm) {
+                                        rep.plasmoidRoot.llmStatus = res.llm;
+                                    }
+                                    llmKeyInput.text = "";
+                                });
+                            }
+                        }
+                    }
+
+                    PlasmaComponents3.Button {
+                        Layout.preferredHeight: 32
+                        font.pointSize: rep.metaPt
+                        text: "Clear"
+                        onClicked: {
+                            rep.plasmoidRoot.postApi("/api/key", {provider: modelData, key: ""}, false, function(res) {
+                                if (res && res.llm) {
+                                    rep.plasmoidRoot.llmStatus = res.llm;
+                                }
+                                llmKeyInput.text = "";
+                            });
+                        }
+                    }
+                }
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+
+            PlasmaComponents3.Label {
+                text: "Wallpaper Provider API Keys (KWallet)"
                 font.pointSize: rep.bodyPt
                 font.weight: Font.DemiBold
             }
@@ -661,14 +1049,14 @@ PlasmaExtras.Representation {
                     PlasmaComponents3.TextField {
                         id: keyInput
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 36
+                        Layout.preferredHeight: 32
                         font.pointSize: rep.metaPt
                         echoMode: TextInput.Password
                         placeholderText: parent.hasKey ? "Stored in KWallet (enter to replace)" : "Optional API key"
                     }
 
                     PlasmaComponents3.Button {
-                        Layout.preferredHeight: 36
+                        Layout.preferredHeight: 32
                         font.pointSize: rep.metaPt
                         text: "Save"
                         onClicked: {
@@ -684,7 +1072,7 @@ PlasmaExtras.Representation {
                     }
 
                     PlasmaComponents3.Button {
-                        Layout.preferredHeight: 36
+                        Layout.preferredHeight: 32
                         font.pointSize: rep.metaPt
                         text: "Clear"
                         onClicked: {

@@ -136,6 +136,43 @@ class TestAuraDB(unittest.TestCase):
         self.assertEqual(self.db.count_favorites(), 1)
         self.assertTrue(self.db.is_external_banned("wallhaven", "b1"))
 
+    def test_chat_messages_pagination_and_rejected(self) -> None:
+        theme = self.db.get_active_theme()
+        u = self.db.add_chat_message(theme["id"], "user", "more snow peaks")
+        a = self.db.add_chat_message(
+            theme["id"],
+            "assistant",
+            "Updated picks",
+            picks=[{"id": 1, "title": "Alps", "source": "wallhaven"}],
+            action="refresh_picks",
+            provider="gemini",
+        )
+        self.assertEqual(u["role"], "user")
+        self.assertEqual(a["provider"], "gemini")
+
+        msgs = self.db.get_chat_messages(theme["id"], limit=10)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[1]["picks"][0]["title"], "Alps")
+
+        self.assertEqual(self.db.get_search_page(theme["id"], "day"), 1)
+        self.assertEqual(self.db.bump_search_page(theme["id"], "day", max_page=3), 2)
+        self.assertEqual(self.db.bump_search_page(theme["id"], "day", max_page=3), 3)
+        self.assertEqual(self.db.bump_search_page(theme["id"], "day", max_page=3), 1)
+        self.db.bump_search_page(theme["id"], "day", max_page=3)
+        self.db.reset_search_page(theme["id"])
+        self.assertEqual(self.db.get_search_page(theme["id"], "day"), 1)
+
+        wp = self.db.upsert_wallpaper(
+            source="wikimedia", external_id="rej1", url_full="https://x/rej.jpg", phash=0x12345678
+        )
+        self.db.set_wallpaper_rejected(wp["id"])
+        self.assertTrue(self.db.is_external_banned("wikimedia", "rej1"))
+        self.assertFalse(self.db.is_phash_banned(0x12345678, max_hamming=6))
+
+        deleted = self.db.clear_chat_messages(theme["id"])
+        self.assertEqual(deleted, 2)
+        self.assertEqual(self.db.get_chat_messages(theme["id"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,70 @@ class TestDaemonHttpApi(unittest.TestCase):
                                 async with sess.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
                                     msg = await ws.receive_json(timeout=2.0)
                                     self.assertEqual(msg["tint_strength"], "balanced")
+
+                                # LLM status endpoint
+                                async with sess.get(f"http://127.0.0.1:{port}/api/llm_status") as r:
+                                    self.assertEqual(r.status, 200)
+                                    llm_st = await r.json()
+                                    self.assertIn("configured_provider", llm_st)
+                                    self.assertIn("llm_keys", llm_st)
+
+                                # Local wallpaper fixture for chat picks, thumb serving, and apply_wallpaper
+                                from PIL import Image
+
+                                pic_dir = Path(tmp) / "pics"
+                                pic_dir.mkdir(parents=True, exist_ok=True)
+                                local_img = pic_dir / "mountains_alpine.jpg"
+                                Image.new("RGB", (2560, 1600), (45, 95, 145)).save(local_img)
+                                daemon.config.local_wallpaper_dirs = [str(pic_dir)]
+                                daemon.config.enabled_providers = ["local"]
+                                daemon.config.ollama_enabled = False
+                                daemon.providers.refresh_config(daemon.config)
+                                daemon.session = sess
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/chat",
+                                    json={"message": "Show me 4 fresh mountain picks"},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    chat_res = await r.json()
+                                    self.assertTrue(chat_res["ok"])
+                                    self.assertGreaterEqual(len(chat_res["picks"]), 1)
+                                    pick_id = chat_res["picks"][0]["id"]
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/chat?limit=10") as r:
+                                    self.assertEqual(r.status, 200)
+                                    chat_hist = await r.json()
+                                    self.assertEqual(len(chat_hist["messages"]), 2)
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/thumb/{pick_id}") as r:
+                                    self.assertEqual(r.status, 200)
+                                    data = await r.read()
+                                    self.assertGreater(len(data), 100)
+
+                                with patch(
+                                    "aura.daemon.apply_wallpaper",
+                                    new=AsyncMock(return_value="io.aura.fade"),
+                                ), patch(
+                                    "aura.daemon.snapshot_original_desktop_if_needed",
+                                    new=AsyncMock(),
+                                ), patch.object(
+                                    daemon, "_apply_palette_object", new=AsyncMock()
+                                ):
+                                    async with sess.post(
+                                        f"http://127.0.0.1:{port}/api/apply_wallpaper",
+                                        json={"id": pick_id},
+                                    ) as r:
+                                        self.assertEqual(r.status, 200)
+                                        app_res = await r.json()
+                                        self.assertTrue(app_res["ok"])
+                                        self.assertEqual(app_res["state"]["current_wallpaper"]["id"], pick_id)
+
+                                async with sess.post(f"http://127.0.0.1:{port}/api/chat/clear") as r:
+                                    self.assertEqual(r.status, 200)
+                                    clr_chat = await r.json()
+                                    self.assertTrue(clr_chat["ok"])
+                                    self.assertEqual(clr_chat["messages"], [])
                         finally:
                             for ws in list(daemon._ws_clients):
                                 await ws.close()

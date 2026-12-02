@@ -58,6 +58,12 @@ class AuraConfig:
             "local",
         ]
     )
+    llm_provider: str = "gemini"
+    llm_gemini_model: str = "gemini-2.5-flash"
+    llm_anthropic_model: str = "claude-haiku-4-5"
+    llm_openai_model: str = "gpt-4.1-mini"
+    llm_openai_base_url: str = "https://api.openai.com/v1"
+    vision_vetting_enabled: bool = True
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
@@ -65,6 +71,26 @@ class AuraConfig:
             self.tint_strength = "subtle"
         if self.solar_mode not in VALID_SOLAR_MODES:
             self.solar_mode = "auto"
+        valid_llm_providers = ("auto", "gemini", "anthropic", "openai", "ollama")
+        if self.llm_provider not in valid_llm_providers:
+            self.llm_provider = "gemini"
+        if not isinstance(self.llm_gemini_model, str) or not self.llm_gemini_model.strip():
+            self.llm_gemini_model = "gemini-2.5-flash"
+        else:
+            self.llm_gemini_model = self.llm_gemini_model.strip()
+        if not isinstance(self.llm_anthropic_model, str) or not self.llm_anthropic_model.strip():
+            self.llm_anthropic_model = "claude-haiku-4-5"
+        else:
+            self.llm_anthropic_model = self.llm_anthropic_model.strip()
+        if not isinstance(self.llm_openai_model, str) or not self.llm_openai_model.strip():
+            self.llm_openai_model = "gpt-4.1-mini"
+        else:
+            self.llm_openai_model = self.llm_openai_model.strip()
+        if not isinstance(self.llm_openai_base_url, str) or not self.llm_openai_base_url.strip():
+            self.llm_openai_base_url = "https://api.openai.com/v1"
+        else:
+            self.llm_openai_base_url = self.llm_openai_base_url.strip().rstrip("/")
+        self.vision_vetting_enabled = bool(self.vision_vetting_enabled)
         self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
         self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
         self.prefetch_target = max(1, min(25, int(self.prefetch_target)))

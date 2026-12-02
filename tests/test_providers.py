@@ -289,6 +289,78 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(loaded.tint_strength, "balanced")
             self.assertEqual(loaded.solar_mode, "dark")
 
+    def test_wikimedia_quality_filtering_and_thumburl(self) -> None:
+        captured_params: list[dict] = []
+
+        class _CapturingSession:
+            def get(self, url: str, params=None, **kwargs):
+                if params:
+                    captured_params.append(dict(params))
+                return _FakeHttpResp(
+                    200,
+                    {
+                        "query": {
+                            "pages": {
+                                "1": {
+                                    "pageid": 1,
+                                    "title": "File:Indicazioni_Ski_Area_Alpe_Lusia.jpg",
+                                    "imageinfo": [
+                                        {
+                                            "mime": "image/jpeg",
+                                            "width": 3000,
+                                            "height": 2000,
+                                            "size": 2000000,
+                                            "url": "https://upload.wikimedia.org/sign.jpg",
+                                        }
+                                    ],
+                                },
+                                "2": {
+                                    "pageid": 2,
+                                    "title": "File:Infrared_HDR_St_Andrew_church.jpg",
+                                    "imageinfo": [
+                                        {
+                                            "mime": "image/jpeg",
+                                            "width": 3000,
+                                            "height": 2000,
+                                            "size": 2000000,
+                                            "url": "https://upload.wikimedia.org/hdr.jpg",
+                                        }
+                                    ],
+                                },
+                                "3": {
+                                    "pageid": 3,
+                                    "title": "File:Alps_snow_panorama.jpg",
+                                    "imageinfo": [
+                                        {
+                                            "mime": "image/jpeg",
+                                            "width": 7533,
+                                            "height": 5022,
+                                            "size": 27730719,
+                                            "url": "https://upload.wikimedia.org/orig.jpg",
+                                            "thumburl": "https://upload.wikimedia.org/3200px-Alps_snow_panorama.jpg",
+                                        }
+                                    ],
+                                },
+                            }
+                        }
+                    },
+                )
+
+        res = asyncio.run(
+            WikimediaProvider().search(
+                _CapturingSession(),
+                "alps snow nice scene extra words",
+                min_width=1920,
+                min_height=1080,
+                solar_phase="day",
+            )
+        )
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].external_id, "3")
+        self.assertEqual(res[0].url_full, "https://upload.wikimedia.org/3200px-Alps_snow_panorama.jpg")
+        self.assertEqual(res[0].width, 3200)
+        self.assertIn("incategory:Quality_images", captured_params[0]["gsrsearch"])
+
 
 if __name__ == "__main__":
     unittest.main()

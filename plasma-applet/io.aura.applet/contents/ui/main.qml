@@ -17,10 +17,14 @@ PlasmoidItem {
     property var auraState: null
     property var auraConfig: ({})
     property var providerList: []
+    property var chatMessages: []
+    property var llmStatus: ({})
     property bool daemonOnline: false
     property bool busy: false
-    property bool showSettings: false
+    property bool chatBusy: false
+    property string activeTab: "controls"  // "controls" | "chat" | "settings"
     property string statusNotice: ""
+    property string _lastChatThemeSlug: ""
 
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
     Plasmoid.icon: "aura-symbolic"
@@ -50,13 +54,32 @@ PlasmoidItem {
         if (obj.active_theme) {
             auraState = obj;
             daemonOnline = true;
+            if (obj.llm) {
+                llmStatus = obj.llm;
+            }
             statusNotice = obj.last_error ? String(obj.last_error) : "";
+            const newSlug = String(obj.active_theme.slug || "");
+            if (newSlug && newSlug !== _lastChatThemeSlug) {
+                _lastChatThemeSlug = newSlug;
+                fetchChat();
+            }
         } else if (obj.state && obj.state.active_theme) {
             auraState = obj.state;
             daemonOnline = true;
+            if (obj.state.llm) {
+                llmStatus = obj.state.llm;
+            }
             statusNotice = obj.error ? String(obj.error) : (obj.state.last_error ? String(obj.state.last_error) : "");
+            const newSlug2 = String(obj.state.active_theme.slug || "");
+            if (newSlug2 && newSlug2 !== _lastChatThemeSlug) {
+                _lastChatThemeSlug = newSlug2;
+                fetchChat();
+            }
         } else if (obj.error) {
             statusNotice = String(obj.error);
+        }
+        if (obj.messages) {
+            chatMessages = obj.messages;
         }
     }
 
@@ -78,7 +101,7 @@ PlasmoidItem {
         xhr.send();
     }
 
-    function postApi(path, payload, markBusy, onDone) {
+    function postApi(path, payload, markBusy, onDone, onError) {
         if (markBusy) {
             busy = true;
         }
@@ -100,9 +123,15 @@ PlasmoidItem {
                         }
                     } catch (e) {
                         console.warn("Aura POST parse error:", e);
+                        if (onError) {
+                            onError(e);
+                        }
                     }
                 } else {
                     statusNotice = "Aura daemon unavailable (HTTP " + xhr.status + ")";
+                    if (onError) {
+                        onError(xhr.status);
+                    }
                 }
             }
         };
@@ -121,7 +150,55 @@ PlasmoidItem {
         });
         getApi("/api/providers", function(parsed) {
             providerList = (parsed && parsed.providers) ? parsed.providers : [];
+            if (parsed && parsed.llm) {
+                llmStatus = parsed.llm;
+            }
         });
+    }
+
+    function fetchChat() {
+        getApi("/api/chat?limit=30", function(parsed) {
+            if (parsed && parsed.messages) {
+                chatMessages = parsed.messages;
+            }
+            if (parsed && parsed.llm) {
+                llmStatus = parsed.llm;
+            }
+        });
+    }
+
+    function sendChat(msg) {
+        const cleaned = String(msg || "").trim();
+        if (!cleaned || chatBusy) {
+            return;
+        }
+        chatBusy = true;
+        postApi("/api/chat", {message: cleaned}, false, function(parsed) {
+            chatBusy = false;
+            if (parsed && parsed.messages) {
+                chatMessages = parsed.messages;
+            }
+        }, function() {
+            chatBusy = false;
+        });
+    }
+
+    function clearChat() {
+        postApi("/api/chat/clear", {}, false, function(parsed) {
+            chatMessages = (parsed && parsed.messages) ? parsed.messages : [];
+        });
+    }
+
+    function applyWallpaperId(wpId) {
+        postApi("/api/apply_wallpaper", {id: Number(wpId)}, true);
+    }
+
+    onActiveTabChanged: {
+        if (activeTab === "chat") {
+            fetchChat();
+        } else if (activeTab === "settings") {
+            fetchSettings();
+        }
     }
 
     WebSocket {
@@ -161,8 +238,10 @@ PlasmoidItem {
     onExpandedChanged: {
         if (root.expanded) {
             root.fetchState();
-            if (root.showSettings) {
+            if (root.activeTab === "settings") {
                 root.fetchSettings();
+            } else if (root.activeTab === "chat") {
+                root.fetchChat();
             }
         }
     }

@@ -122,9 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("favorites", help="List favorited wallpapers")
     sub.add_parser("history", help="Show recent wallpaper history")
 
-    keys_p = sub.add_parser("keys", help="Manage optional provider API keys in KWallet")
+    keys_p = sub.add_parser("keys", help="Manage optional provider/LLM API keys in KWallet")
     keys_p.add_argument("action", choices=["list", "set", "delete"])
-    keys_p.add_argument("provider", nargs="?", default="")
+    keys_p.add_argument("provider", nargs="?", default="", help="Provider name (unsplash, pexels, pixabay, wallhaven, gemini, anthropic, openai)")
+
+    chat_p = sub.add_parser("chat", help="Talk with Aura's AI wallpaper curator")
+    chat_p.add_argument("--clear", action="store_true", help="Clear current theme chat history")
+    chat_p.add_argument("message", nargs="*", help="Message for the curator (omit to view history)")
 
     sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
     return p
@@ -199,6 +203,11 @@ def main(argv: list[str] | None = None) -> int:
                         has = "key stored" if p["has_key"] else "no key"
                         active = "ACTIVE" if p["active"] else "inactive"
                         print(f" {p['name']:12s} | {active:8s} | {req:12s} | {has}")
+                    llm = res.get("llm") or {}
+                    if llm:
+                        print(f"\nAI Curator: active={llm.get('active_provider')} ({llm.get('model')}) configured={llm.get('configured_provider')}")
+                        for lp, ok in (llm.get("llm_keys") or {}).items():
+                            print(f" {lp:12s} | {'LLM' :8s} | {'optional' :12s} | {'key stored' if ok else 'no key'}")
                     return 0
             elif args.action == "set":
                 if not args.provider:
@@ -211,6 +220,29 @@ def main(argv: list[str] | None = None) -> int:
                     print("Specify provider name to delete", file=sys.stderr)
                     return 2
                 res = await _call_daemon("set_api_key", args.provider, "")
+        elif args.cmd == "chat":
+            if args.clear:
+                res = await _call_daemon("clear_chat")
+                if not args.json:
+                    print("Cleared chat history for active theme.")
+                    return 0
+            else:
+                text = " ".join(args.message).strip()
+                if text:
+                    res = await _call_daemon("chat", text)
+                else:
+                    res = await _call_daemon("get_chat", 20)
+                if not args.json:
+                    msgs = res.get("messages") or ([] if "message" not in res else [res["message"]])
+                    for m in msgs:
+                        role = "You" if m.get("role") == "user" else f"Aura ({m.get('provider') or 'ai'})"
+                        print(f"[{role}] {m.get('text', '')}")
+                        for idx, p in enumerate(m.get("picks") or [], start=1):
+                            print(f"   #{idx} id={p.get('id')} {p.get('title')} ({p.get('source')})")
+                    if res.get("picks") and "message" in res and not msgs:
+                        for idx, p in enumerate(res["picks"], start=1):
+                            print(f"   #{idx} id={p.get('id')} {p.get('title')} ({p.get('source')})")
+                    return 0
         elif args.cmd == "restore":
             res = await _call_daemon("restore_desktop")
         else:

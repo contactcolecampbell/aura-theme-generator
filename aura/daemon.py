@@ -21,6 +21,7 @@ from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
 from aura.config import AuraConfig, load_config, save_config
+from aura.curator import run_curator_turn
 from aura.db import AuraDB
 from aura.imaging import ImageFeatures, analyze_image, features_from_dict
 from aura.intelligence import (
@@ -32,7 +33,9 @@ from aura.intelligence import (
     expand_theme_queries_ollama,
     extract_keywords,
     remove_steer_deterministic,
+    sanitize_search_query,
 )
+from aura.llm import LLMClient
 from aura.palette import AdaptivePalette, generate_palette, run_user_hooks
 from aura.paths import AuraPaths, ensure_dirs, get_paths
 from aura.plasma import (
@@ -53,6 +56,7 @@ from aura.recommender import (
 )
 from aura.secrets import SecretStore
 from aura.solar import SolarState, SolarTracker
+from aura.vision import encode_single_thumbnail, vet_candidates_batch
 
 LOG = logging.getLogger("aurad")
 
@@ -167,7 +171,28 @@ class AuraDBusInterface(ServiceInterface):
 
     @method()
     async def GetProviderStatus(self) -> "s":
-        return json.dumps({"providers": self._daemon.providers.provider_status()})
+        return json.dumps(
+            {
+                "providers": self._daemon.providers.provider_status(),
+                "llm": self._daemon.llm.status(),
+            }
+        )
+
+    @method()
+    async def Chat(self, message: "s") -> "s":
+        return json.dumps(await self._daemon.handle_chat(message))
+
+    @method()
+    async def GetChat(self, limit: "i") -> "s":
+        return json.dumps(self._daemon.handle_get_chat(int(limit)))
+
+    @method()
+    async def ClearChat(self) -> "s":
+        return json.dumps(self._daemon.handle_clear_chat())
+
+    @method()
+    async def ApplyWallpaperById(self, wallpaper_id: "i") -> "s":
+        return json.dumps(await self._daemon.apply_wallpaper_by_id(int(wallpaper_id)))
 
     @method()
     async def RestoreDesktop(self) -> "s":
@@ -194,6 +219,7 @@ class AuraDaemon:
             display_w=self.display_w,
             display_h=self.display_h,
         )
+        self.llm = LLMClient(self.config, self.secrets)
         self.solar = SolarTracker(
             fallback_lat=self.config.fallback_lat,
             fallback_lon=self.config.fallback_lon,
@@ -321,6 +347,7 @@ class AuraDaemon:
             "favorites_count": self.db.count_favorites(),
             "display": {"width": self.display_w, "height": self.display_h},
             "last_error": self._last_error,
+            "llm": self.llm.status(),
         }
 
     def emit_state_changed(self) -> None:
@@ -429,16 +456,66 @@ class AuraDaemon:
             return web.json_response(await self.handle_update_config(raw_text))
 
         async def handle_providers(_: web.Request) -> web.Response:
-            return web.json_response({"providers": self.providers.provider_status()})
+            return web.json_response(
+                {
+                    "providers": self.providers.provider_status(),
+                    "llm": self.llm.status(),
+                }
+            )
+
+        async def handle_llm_status(_: web.Request) -> web.Response:
+            return web.json_response(self.llm.status())
 
         async def handle_key(request: web.Request) -> web.Response:
             data = await request.json()
             ok = self.secrets.set_key(
                 str(data.get("provider", "")), str(data.get("key", ""))
             )
+            self.emit_state_changed()
             return web.json_response(
-                {"ok": ok, "providers": self.providers.provider_status()}
+                {
+                    "ok": ok,
+                    "providers": self.providers.provider_status(),
+                    "llm": self.llm.status(),
+                }
             )
+
+        async def handle_chat_get(request: web.Request) -> web.Response:
+            try:
+                limit = int(request.query.get("limit", "30"))
+            except ValueError:
+                limit = 30
+            return web.json_response(self.handle_get_chat(limit))
+
+        async def handle_chat_post(request: web.Request) -> web.Response:
+            data = await request.json()
+            return web.json_response(
+                await self.handle_chat(str(data.get("message", "")))
+            )
+
+        async def handle_chat_clear(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_clear_chat())
+
+        async def handle_apply_wallpaper(request: web.Request) -> web.Response:
+            data = await request.json()
+            try:
+                wp_id = int(data.get("id") or 0)
+            except (TypeError, ValueError):
+                wp_id = 0
+            return web.json_response(await self.apply_wallpaper_by_id(wp_id))
+
+        async def handle_thumb(request: web.Request) -> web.StreamResponse:
+            try:
+                wp_id = int(request.match_info.get("id", "0"))
+            except ValueError:
+                return web.Response(status=404, text="Not found")
+            wp = self.db.get_wallpaper(wp_id)
+            if wp is None:
+                return web.Response(status=404, text="Not found")
+            file_path = self._resolve_wallpaper_file(wp)
+            if file_path is None or not file_path.exists():
+                return web.Response(status=404, text="Not found")
+            return web.FileResponse(path=file_path)
 
         async def handle_restore(_: web.Request) -> web.Response:
             return web.json_response(await restore_original_desktop(self.paths))
@@ -457,7 +534,13 @@ class AuraDaemon:
         app.router.add_get("/api/config", handle_get_config)
         app.router.add_post("/api/config", handle_post_config)
         app.router.add_get("/api/providers", handle_providers)
+        app.router.add_get("/api/llm_status", handle_llm_status)
         app.router.add_post("/api/key", handle_key)
+        app.router.add_get("/api/chat", handle_chat_get)
+        app.router.add_post("/api/chat", handle_chat_post)
+        app.router.add_post("/api/chat/clear", handle_chat_clear)
+        app.router.add_post("/api/apply_wallpaper", handle_apply_wallpaper)
+        app.router.add_get("/api/thumb/{id}", handle_thumb)
         app.router.add_post("/api/restore", handle_restore)
         return app
 
@@ -698,6 +781,12 @@ class AuraDaemon:
                 return len(ready_existing)
 
             queries = self._queries_for_theme_and_phase(theme, solar_phase)
+            base_explore = sanitize_search_query(theme["prompt"], max_words=2)
+            if base_explore and all(base_explore.lower() != q.lower() for q in queries):
+                if self.rng.random() < 0.25 or len(queries) <= 1:
+                    queries = list(queries[:4]) + [base_explore]
+
+            page = self.db.get_search_page(theme["id"], solar_phase)
             exclude_seen = theme["kind"] == "discover"
             candidates = await self.providers.search_all(
                 self.session,
@@ -705,20 +794,33 @@ class AuraDaemon:
                 solar_phase=solar_phase,
                 db=self.db,
                 exclude_seen=exclude_seen,
-                page=1,
+                page=page,
                 limit_per_provider=12,
             )
-            if not candidates and queries:
-                # Fallback broader search using theme prompt directly
+            if not candidates and page > 1:
+                self.db.reset_search_page(theme["id"])
                 candidates = await self.providers.search_all(
                     self.session,
-                    [theme["prompt"]],
+                    queries,
                     solar_phase=solar_phase,
                     db=self.db,
                     exclude_seen=exclude_seen,
                     page=1,
                     limit_per_provider=12,
                 )
+            if not candidates and queries:
+                # Fallback broader search using sanitized theme prompt directly
+                fallback_q = sanitize_search_query(theme["prompt"], max_words=3) or theme["prompt"]
+                candidates = await self.providers.search_all(
+                    self.session,
+                    [fallback_q],
+                    solar_phase=solar_phase,
+                    db=self.db,
+                    exclude_seen=exclude_seen,
+                    page=1,
+                    limit_per_provider=12,
+                )
+            self.db.bump_search_page(theme["id"], solar_phase, max_page=8)
 
             # Skip candidates already downloaded/queued/shown for same source+id
             fresh_cands: list[Candidate] = []
@@ -772,10 +874,12 @@ class AuraDaemon:
 
             scored_cands.sort(key=lambda pair: pair[0], reverse=True)
             needed = max(1, target - len(ready_existing))
-            added = 0
+            vision_on = bool(self.llm.status().get("vision_enabled"))
+            stage_limit = max(needed, 4) if vision_on else needed
+            staged: list[dict[str, Any]] = []
 
             for pre_score, cand in scored_cands:
-                if added >= needed:
+                if len(staged) >= stage_limit:
                     break
                 ext = _guess_extension(cand.url_full)
                 filename = _safe_filename(cand.source, cand.external_id, ext)
@@ -802,7 +906,7 @@ class AuraDaemon:
                     downloaded.unlink(missing_ok=True)
                     continue
 
-                final_score = score_candidate(
+                base_score = score_candidate(
                     feats,
                     tags=cand.tags,
                     title=cand.title,
@@ -844,9 +948,48 @@ class AuraDaemon:
                     palette=palette_meta,
                     tags=cand.tags,
                 )
-                self.db.link_wallpaper_theme(
-                    wp["id"], theme["id"], solar_phase, final_score
+                staged.append(
+                    {
+                        "id": int(wp["id"]),
+                        "wp": wp,
+                        "local_path": str(downloaded),
+                        "title": cand.title,
+                        "source": cand.source,
+                        "base_score": base_score,
+                    }
                 )
+
+            vet_scores: dict[int, tuple[float, bool, str]] = {}
+            if staged and vision_on and self.session is not None:
+                rubric = list(taste.get("aesthetic_rubric") or [])
+                avoid_subj = list(taste.get("avoid_subjects") or avoid_tags)
+                for start in range(0, len(staged), 4):
+                    batch = staged[start : start + 4]
+                    batch_scores = await vet_candidates_batch(
+                        self.llm,
+                        self.session,
+                        batch,
+                        theme_prompt=theme["prompt"],
+                        aesthetic_rubric=rubric,
+                        avoid_subjects=avoid_subj,
+                        solar_phase=solar_phase,
+                        is_dark=solar_state.is_dark,
+                    )
+                    vet_scores.update(batch_scores)
+
+            added = 0
+            for item in staged:
+                wp_id = item["id"]
+                final_score = item["base_score"]
+                if wp_id in vet_scores:
+                    fit, reject, reason = vet_scores[wp_id]
+                    if reject:
+                        LOG.info("Vision rejected candidate #%d (%s): %s", wp_id, item["source"], reason)
+                        self.db.set_wallpaper_rejected(wp_id)
+                        Path(item["local_path"]).unlink(missing_ok=True)
+                        continue
+                    final_score = float(final_score) + (fit - 0.5) * 4.0
+                self.db.link_wallpaper_theme(wp_id, theme["id"], solar_phase, final_score)
                 added += 1
 
             return len(ready_existing) + added
@@ -982,99 +1125,142 @@ class AuraDaemon:
                 self.emit_state_changed()
                 return {"ok": False, "error": msg, "state": self.build_state_payload()}
 
-            wp = decision.wallpaper
-            file_path = await self._ensure_wallpaper_file(wp)
-            if file_path is None:
-                self._last_error = f"Could not load file for wallpaper {wp['id']}"
-                self.emit_state_changed()
-                return {"ok": False, "error": self._last_error, "state": self.build_state_payload()}
-
-            if wp.get("mean_luma") is None or not wp.get("palette"):
-                feats = analyze_image(file_path)
-                palette_meta = {
-                    "dominant_hue_deg": feats.dominant_hue_deg,
-                    "accent_hue_deg": feats.accent_hue_deg,
-                    "accent_chroma": feats.accent_chroma,
-                    "swatches_hex": feats.swatches_hex,
-                    "p90_luma": feats.p90_luma,
-                }
-                self.db.update_wallpaper_analysis(
-                    wp["id"],
-                    phash=feats.phash,
-                    mean_luma=feats.mean_luma,
-                    saturation=feats.saturation,
-                    busyness=feats.busyness,
-                    dominant_hue=feats.dominant_hue_deg,
-                    palette=palette_meta,
-                    width=feats.width,
-                    height=feats.height,
-                )
-            else:
-                feats = features_from_dict(
-                    {
-                        **(wp.get("palette") or {}),
-                        "mean_luma": wp.get("mean_luma"),
-                        "saturation": wp.get("saturation"),
-                        "busyness": wp.get("busyness"),
-                        "dominant_hue_deg": wp.get("dominant_hue"),
-                    },
-                    width=int(wp.get("width") or 0),
-                    height=int(wp.get("height") or 0),
-                    phash=int(wp.get("phash") or 0),
-                )
-
-            # Pre-compute palette tokens so UI/status shows accent immediately during fade
-            palette = generate_palette(
-                feats,
-                is_dark=solar_state.is_dark,
-                tint_strength=self.config.tint_strength,
-            )
-            merged_palette = dict(wp.get("palette") or {})
-            merged_palette["accent_hex"] = palette.accent_hex
-            merged_palette["window_bg_hex"] = palette.window_bg_hex
-            merged_palette["swatches_hex"] = palette.swatches_hex
-            self.db.update_wallpaper_analysis(wp["id"], palette=merged_palette)
-
-            await snapshot_original_desktop_if_needed(self.paths)
-            plugin_used = await apply_wallpaper(
-                file_path,
-                fade_duration_ms=self.config.fade_duration_ms,
-                use_custom_plugin=self.config.use_custom_fade_plugin,
-                paths=self.paths,
-            )
-
-            self.db.record_show(
-                wp["id"],
-                theme["id"],
-                solar_state.phase,
+            return await self._apply_selected_wallpaper(
+                decision.wallpaper,
+                theme,
+                solar_state,
+                reason=decision.reason,
                 was_replay=decision.was_replay,
                 skipped_early=skipped_early,
                 now=now,
             )
-            self._last_error = ""
-            self._last_solar_is_dark = solar_state.is_dark
-            self._next_rotation_at = now + self.config.interval_minutes * 60.0
-            self.emit_state_changed()
 
-            # Wait for wallpaper crossfade to finish before applying Plasma color scheme
-            delay = (
-                min(self.config.fade_duration_ms, 2500) / 1000.0 + 0.15
-                if plugin_used == "io.aura.fade"
-                else 1.35
+    async def apply_wallpaper_by_id(self, wallpaper_id: int) -> dict[str, Any]:
+        """Smoothly apply a specific wallpaper picked from the chat curator."""
+        async with self._apply_lock:
+            wp = self.db.get_wallpaper(int(wallpaper_id))
+            if wp is None or wp.get("status") == "banned":
+                return {
+                    "ok": False,
+                    "error": f"Wallpaper #{wallpaper_id} is unavailable.",
+                    "state": self.build_state_payload(),
+                }
+            now = time.time()
+            theme = self.db.get_active_theme()
+            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+            return await self._apply_selected_wallpaper(
+                wp,
+                theme,
+                solar_state,
+                reason="curator_pick",
+                was_replay=False,
+                skipped_early=False,
+                now=now,
             )
-            await asyncio.sleep(delay)
 
-            await self._apply_palette_object(palette, solar_state, wp, file_path)
-            self._prefetch_event.set()
+    async def _apply_selected_wallpaper(
+        self,
+        wp: dict[str, Any],
+        theme: dict[str, Any],
+        solar_state: SolarState,
+        *,
+        reason: str,
+        was_replay: bool,
+        skipped_early: bool,
+        now: float,
+    ) -> dict[str, Any]:
+        file_path = await self._ensure_wallpaper_file(wp)
+        if file_path is None:
+            self._last_error = f"Could not load file for wallpaper {wp['id']}"
             self.emit_state_changed()
-            return {
-                "ok": True,
-                "reason": decision.reason,
-                "was_replay": decision.was_replay,
-                "plugin": plugin_used,
-                "accent": palette.accent_hex,
-                "state": self.build_state_payload(),
+            return {"ok": False, "error": self._last_error, "state": self.build_state_payload()}
+
+        if wp.get("mean_luma") is None or not wp.get("palette"):
+            feats = analyze_image(file_path)
+            palette_meta = {
+                "dominant_hue_deg": feats.dominant_hue_deg,
+                "accent_hue_deg": feats.accent_hue_deg,
+                "accent_chroma": feats.accent_chroma,
+                "swatches_hex": feats.swatches_hex,
+                "p90_luma": feats.p90_luma,
             }
+            self.db.update_wallpaper_analysis(
+                wp["id"],
+                phash=feats.phash,
+                mean_luma=feats.mean_luma,
+                saturation=feats.saturation,
+                busyness=feats.busyness,
+                dominant_hue=feats.dominant_hue_deg,
+                palette=palette_meta,
+                width=feats.width,
+                height=feats.height,
+            )
+        else:
+            feats = features_from_dict(
+                {
+                    **(wp.get("palette") or {}),
+                    "mean_luma": wp.get("mean_luma"),
+                    "saturation": wp.get("saturation"),
+                    "busyness": wp.get("busyness"),
+                    "dominant_hue_deg": wp.get("dominant_hue"),
+                },
+                width=int(wp.get("width") or 0),
+                height=int(wp.get("height") or 0),
+                phash=int(wp.get("phash") or 0),
+            )
+
+        # Pre-compute palette tokens so UI/status shows accent immediately during fade
+        palette = generate_palette(
+            feats,
+            is_dark=solar_state.is_dark,
+            tint_strength=self.config.tint_strength,
+        )
+        merged_palette = dict(wp.get("palette") or {})
+        merged_palette["accent_hex"] = palette.accent_hex
+        merged_palette["window_bg_hex"] = palette.window_bg_hex
+        merged_palette["swatches_hex"] = palette.swatches_hex
+        self.db.update_wallpaper_analysis(wp["id"], palette=merged_palette)
+
+        await snapshot_original_desktop_if_needed(self.paths)
+        plugin_used = await apply_wallpaper(
+            file_path,
+            fade_duration_ms=self.config.fade_duration_ms,
+            use_custom_plugin=self.config.use_custom_fade_plugin,
+            paths=self.paths,
+        )
+
+        self.db.record_show(
+            wp["id"],
+            theme["id"],
+            solar_state.phase,
+            was_replay=was_replay,
+            skipped_early=skipped_early,
+            now=now,
+        )
+        self._last_error = ""
+        self._last_solar_is_dark = solar_state.is_dark
+        self._next_rotation_at = now + self.config.interval_minutes * 60.0
+        self.emit_state_changed()
+
+        # Wait for wallpaper crossfade to finish before applying Plasma color scheme
+        delay = (
+            min(self.config.fade_duration_ms, 2500) / 1000.0 + 0.15
+            if plugin_used == "io.aura.fade"
+            else 1.35
+        )
+        await asyncio.sleep(delay)
+
+        await self._apply_palette_object(palette, solar_state, wp, file_path)
+        self._prefetch_event.set()
+        self.emit_state_changed()
+        return {
+            "ok": True,
+            "reason": reason,
+            "was_replay": was_replay,
+            "plugin": plugin_used,
+            "accent": palette.accent_hex,
+            "state": self.build_state_payload(),
+        }
 
     async def _apply_palette_object(
         self,
@@ -1221,27 +1407,28 @@ class AuraDaemon:
             if theme is not None:
                 events = self.db.get_recent_feedback(theme_id, limit=40)
                 refined = await distill_taste_profile_ollama(
-                    self.session, theme.get("taste_profile"), events, self.config
+                    self.session, theme.get("taste_profile"), events, self.config, llm=self.llm
                 )
                 self.db.update_theme_taste(theme_id, refined)
                 expanded = await expand_theme_queries_ollama(
-                    self.session, theme["prompt"], refined, self.config
+                    self.session, theme["prompt"], refined, self.config, llm=self.llm
                 )
                 self.db.update_theme_queries(theme_id, expanded)
         global_events = self.db.get_recent_feedback(None, limit=50)
         global_refined = await distill_taste_profile_ollama(
-            self.session, self.db.get_global_taste(), global_events, self.config
+            self.session, self.db.get_global_taste(), global_events, self.config, llm=self.llm
         )
         self.db.set_global_taste(global_refined)
 
     async def handle_set_theme(self, prompt_or_slug: str) -> dict[str, Any]:
         theme, created_new = self.db.create_or_activate_theme(prompt_or_slug)
+        llm_ready = self.llm.resolve_backend()[0] != "none"
         if theme["kind"] == "custom" and (created_new or not theme.get("queries", {}).get("day")):
             det_q = build_deterministic_queries(theme["prompt"], theme.get("taste_profile"))
             self.db.update_theme_queries(theme["id"], det_q)
-            if self.config.ollama_enabled and self.session is not None:
+            if llm_ready and self.session is not None:
                 self._spawn_bg(self._async_expand_theme(theme["id"]))
-        elif theme["kind"] == "discover" and self.config.ollama_enabled and self.session is not None:
+        elif theme["kind"] == "discover" and llm_ready and self.session is not None:
             self._spawn_bg(self._async_expand_discover(theme["id"]))
 
         self.emit_state_changed()
@@ -1281,7 +1468,7 @@ class AuraDaemon:
 
         self.db.clear_theme_queue(theme["id"])
         queries = fallback_queries
-        if self.config.ollama_enabled and self.session is not None:
+        if self.llm.resolve_backend()[0] != "none" and self.session is not None:
             try:
                 queries = await asyncio.wait_for(
                     expand_theme_queries_ollama(
@@ -1290,11 +1477,12 @@ class AuraDaemon:
                         updated_taste,
                         self.config,
                         favorite_context=fav_ctx,
+                        llm=self.llm,
                     ),
-                    timeout=12.0,
+                    timeout=14.0,
                 )
             except Exception as exc:
-                LOG.debug("Steer Ollama query expansion fallback used (%s)", exc)
+                LOG.debug("Steer LLM query expansion fallback used (%s)", exc)
                 queries = fallback_queries
 
         self.db.update_theme_queries(theme["id"], queries)
@@ -1309,6 +1497,7 @@ class AuraDaemon:
         if theme["kind"] == "favorites":
             return {"ok": False, "error": "Favorites has no steering notes.", "state": self.build_state_payload()}
 
+        llm_ready = self.llm.resolve_backend()[0] != "none"
         if theme["kind"] == "discover":
             updated_taste = remove_steer_deterministic(self.db.get_global_taste(), note)
             self.db.set_global_taste(updated_taste)
@@ -1316,20 +1505,212 @@ class AuraDaemon:
                 self.db.get_all_favorites(), self.db.get_recent_feedback(None, 40), updated_taste
             )
             self.db.update_theme_queries(theme["id"], queries)
-            if self.config.ollama_enabled and self.session is not None:
+            if llm_ready and self.session is not None:
                 self._spawn_bg(self._async_expand_discover(theme["id"]))
         else:
             updated_taste = remove_steer_deterministic(theme.get("taste_profile"), note)
             self.db.update_theme_taste(theme["id"], updated_taste)
             queries = build_deterministic_queries(theme["prompt"], updated_taste)
             self.db.update_theme_queries(theme["id"], queries)
-            if self.config.ollama_enabled and self.session is not None:
+            if llm_ready and self.session is not None:
                 self._spawn_bg(self._async_expand_theme(theme["id"]))
 
         self.db.clear_theme_queue(theme["id"])
+        self.db.reset_search_page(theme["id"])
         self.emit_state_changed()
         self._prefetch_event.set()
         return {"ok": True, "state": self.build_state_payload()}
+
+    def _select_chat_picks(
+        self, pool: list[dict[str, Any]], *, limit: int = 4
+    ) -> list[dict[str, Any]]:
+        """Choose up to `limit` locally available candidates, maximizing source diversity."""
+        ready: list[tuple[dict[str, Any], Path]] = []
+        seen_ids: set[int] = set()
+        for wp in pool:
+            wp_id = int(wp["id"])
+            if wp_id in seen_ids or wp.get("status") == "banned":
+                continue
+            p = self._resolve_wallpaper_file(wp)
+            if p is None or not p.exists():
+                continue
+            seen_ids.add(wp_id)
+            ready.append((wp, p))
+
+        chosen: list[tuple[dict[str, Any], Path]] = []
+        used_sources: set[str] = set()
+        for wp, p in ready:
+            src = str(wp.get("source") or "")
+            if src not in used_sources:
+                used_sources.add(src)
+                chosen.append((wp, p))
+                if len(chosen) >= limit:
+                    break
+        for wp, p in ready:
+            if len(chosen) >= limit:
+                break
+            if all(int(c["id"]) != int(wp["id"]) for c, _ in chosen):
+                chosen.append((wp, p))
+
+        return [
+            {
+                "id": int(wp["id"]),
+                "title": str(wp.get("title") or f"Wallpaper #{wp['id']}")[:64],
+                "source": str(wp.get("source") or ""),
+                "local_path": str(p),
+                "thumb_url": f"http://127.0.0.1:{self.config.api_port}/api/thumb/{int(wp['id'])}",
+                "width": int(wp.get("width") or 0),
+                "height": int(wp.get("height") or 0),
+            }
+            for wp, p in chosen
+        ]
+
+    def handle_get_chat(self, limit: int = 30) -> dict[str, Any]:
+        """Return persistent chat history for the active theme."""
+        theme = self.db.get_active_theme()
+        return {
+            "ok": True,
+            "theme_id": theme["id"],
+            "messages": self.db.get_chat_messages(theme["id"], limit=limit),
+            "llm": self.llm.status(),
+        }
+
+    def handle_clear_chat(self) -> dict[str, Any]:
+        """Clear chat history for the active theme."""
+        theme = self.db.get_active_theme()
+        deleted = self.db.clear_chat_messages(theme["id"])
+        self.emit_state_changed()
+        return {"ok": True, "deleted": deleted, "theme_id": theme["id"], "messages": []}
+
+    async def handle_chat(self, message: str) -> dict[str, Any]:
+        """Handle a live conversational curator turn and return assistant reply + 2x2 pick grid."""
+        cleaned = " ".join(message.split())
+        if not cleaned:
+            return {"ok": False, "error": "Enter a message first."}
+
+        theme = self.db.get_active_theme()
+        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        history_before = self.db.get_chat_messages(theme["id"], limit=16)
+        user_msg_row = self.db.add_chat_message(theme["id"], "user", cleaned)
+
+        current_wp = self.db.get_current_wallpaper()
+        current_jpeg: bytes | None = None
+        if current_wp is not None:
+            curr_path = self._resolve_wallpaper_file(current_wp)
+            if curr_path is not None and curr_path.exists():
+                current_jpeg = await asyncio.to_thread(
+                    encode_single_thumbnail, curr_path, max_dim=512
+                )
+
+        taste = (
+            self.db.get_global_taste()
+            if theme["kind"] == "discover"
+            else dict(theme.get("taste_profile") or {})
+        )
+        queries = dict(theme.get("queries") or {})
+
+        if self.session is None:
+            # Offline/test safety if session isn't started yet
+            async with aiohttp.ClientSession() as temp_sess:
+                curated = await run_curator_turn(
+                    self.llm,
+                    temp_sess,
+                    user_message=cleaned,
+                    theme=theme,
+                    taste=taste,
+                    queries=queries,
+                    current_wp=current_wp,
+                    current_image_jpeg=current_jpeg,
+                    solar_phase=solar_state.phase,
+                    is_dark=solar_state.is_dark,
+                    chat_history=history_before,
+                )
+        else:
+            curated = await run_curator_turn(
+                self.llm,
+                self.session,
+                user_message=cleaned,
+                theme=theme,
+                taste=taste,
+                queries=queries,
+                current_wp=current_wp,
+                current_image_jpeg=current_jpeg,
+                solar_phase=solar_state.phase,
+                is_dark=solar_state.is_dark,
+                chat_history=history_before,
+            )
+
+        if curated.get("ban_current") and current_wp is not None:
+            await self.handle_vote(-1, cleaned)
+        elif curated.get("favorite_current") and current_wp is not None:
+            self.db.record_upvote(current_wp["id"], theme["id"], solar_state.phase, cleaned)
+
+        if theme["kind"] != "favorites":
+            base_taste = {} if curated.get("reset_filters") else dict(taste)
+            if curated.get("reset_filters"):
+                base_taste["steering_notes"] = []
+                base_taste["likes"] = []
+                base_taste["dislikes"] = []
+                self.db.reset_search_page(theme["id"])
+            else:
+                notes = list(base_taste.get("steering_notes") or [])
+                if curated["action"] != "none" and cleaned not in notes:
+                    notes = (notes + [cleaned[:120]])[-6:]
+                base_taste["steering_notes"] = notes
+
+            base_taste["aesthetic_rubric"] = curated["aesthetic_rubric"]
+            base_taste["subject_boosts"] = curated["subject_boosts"]
+            base_taste["avoid_subjects"] = curated["avoid_subjects"]
+            base_taste["boost_tags"] = curated["subject_boosts"]
+            base_taste["avoid_tags"] = curated["avoid_subjects"]
+
+            if theme["kind"] == "discover":
+                self.db.set_global_taste(base_taste)
+            else:
+                self.db.update_theme_taste(theme["id"], base_taste)
+
+            new_queries = {
+                "day": curated["search_queries"]["day"],
+                "twilight": curated["search_queries"]["twilight"],
+                "night": curated["search_queries"]["night"],
+                "negative": curated["avoid_subjects"],
+            }
+            self.db.update_theme_queries(theme["id"], new_queries)
+            theme = self.db.get_theme(theme["id"]) or theme
+
+        picks: list[dict[str, Any]] = []
+        if curated["action"] in ("refresh_picks", "broaden_search"):
+            if theme["kind"] == "favorites":
+                pool = self.db.get_all_favorites()
+                picks = self._select_chat_picks(pool, limit=4)
+            else:
+                self.db.clear_theme_queue(theme["id"])
+                if curated["action"] == "broaden_search" and not curated.get("reset_filters"):
+                    self.db.bump_search_page(theme["id"], solar_state.phase)
+                await self.ensure_pool(theme, solar_state.phase, target=4)
+                pool = self.db.get_queued_candidates(
+                    theme["id"], solar_state.phase, require_unseen=False, limit=16
+                )
+                picks = self._select_chat_picks(pool, limit=4)
+
+        assistant_row = self.db.add_chat_message(
+            theme["id"],
+            "assistant",
+            curated["reply"],
+            picks=picks,
+            action=curated["action"],
+            provider=curated["provider"],
+        )
+        self.emit_state_changed()
+        self._prefetch_event.set()
+        return {
+            "ok": True,
+            "user_message": user_msg_row,
+            "message": assistant_row,
+            "picks": picks,
+            "messages": self.db.get_chat_messages(theme["id"], limit=30),
+            "state": self.build_state_payload(),
+        }
 
     async def _async_expand_theme(self, theme_id: int) -> None:
         if self.session is None:
@@ -1338,7 +1719,11 @@ class AuraDaemon:
         if theme is None:
             return
         expanded = await expand_theme_queries_ollama(
-            self.session, theme["prompt"], theme.get("taste_profile"), self.config
+            self.session,
+            theme["prompt"],
+            theme.get("taste_profile"),
+            self.config,
+            llm=self.llm,
         )
         self.db.update_theme_queries(theme_id, expanded)
         self._prefetch_event.set()
@@ -1358,6 +1743,7 @@ class AuraDaemon:
             self.db.get_global_taste(),
             self.config,
             favorite_context=[c for c in ctx if c],
+            llm=self.llm,
         )
         self.db.update_theme_queries(theme_id, expanded)
         self._prefetch_event.set()
