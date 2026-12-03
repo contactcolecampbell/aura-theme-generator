@@ -43,14 +43,6 @@ CLOUDFLARE_IMAGE_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
 )
 
-# Local fallback: Z-Image Turbo (Apache-2.0) run by stable-diffusion.cpp's sd-cli.
-LOCAL_MODEL_NAME = "z-image-turbo"
-LOCAL_MODEL_FILES = {
-    "diffusion": "z_image_turbo-Q6_K.gguf",
-    "llm": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-    "vae": "z_image_turbo_vae.safetensors",
-}
-POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
 
 # After a quota error a provider is skipped for a while (the caller owns the cooldown dict).
 _QUOTA_COOLDOWN_S = 1800.0
@@ -86,6 +78,66 @@ class GenerationResult:
     quota_exceeded: bool = False
 
 
+@dataclass(frozen=True)
+class LocalModel:
+    """A local text-to-image model run by stable-diffusion.cpp's sd-cli (files in models/)."""
+
+    key: str
+    label: str
+    weight: str  # "light" or "heavy"
+    files: dict[str, str]  # role ("diffusion", "llm", "vae") -> file name
+    steps: int = 8
+    cfg_scale: float = 1.0
+    timeout_s: float = 900.0
+
+
+# Local fallback models (scripts/setup-local-model.sh downloads them). Z-Image Turbo is the light
+# default; the heavy models need more RAM and time and are picked in Configure → Local model.
+LOCAL_MODELS: dict[str, LocalModel] = {
+    "z-image-turbo": LocalModel(
+        key="z-image-turbo",
+        label="Z-Image Turbo",
+        weight="light",
+        files={
+            "diffusion": "z_image_turbo-Q6_K.gguf",
+            "llm": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            "vae": "z_image_turbo_vae.safetensors",
+        },
+    ),
+    "krea2-turbo": LocalModel(
+        key="krea2-turbo",
+        label="Krea 2 Turbo",
+        weight="heavy",
+        files={
+            "diffusion": "Krea-2-Turbo-Q6_K.gguf",
+            "llm": "Qwen3VL-4B-Instruct-Q8_0.gguf",
+            "vae": "wan_2.1_vae.safetensors",
+        },
+        timeout_s=1800.0,
+    ),
+    "ernie-image-turbo": LocalModel(
+        key="ernie-image-turbo",
+        label="ERNIE-Image Turbo",
+        weight="heavy",
+        files={
+            "diffusion": "ernie-image-turbo-Q8_0.gguf",
+            "llm": "Ministral-3-3B-Instruct-2512-Q8_0.gguf",
+            "vae": "flux2-vae.safetensors",
+        },
+        timeout_s=1800.0,
+    ),
+}
+DEFAULT_LOCAL_MODEL = "z-image-turbo"
+LOCAL_MODEL_NAME = DEFAULT_LOCAL_MODEL
+LOCAL_MODEL_FILES = LOCAL_MODELS[DEFAULT_LOCAL_MODEL].files
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+
+# "Mostly idle" for a local generation: CPU and GPU quiet, and the model fits in free RAM.
+IDLE_MAX_CPU = 0.30  # busy share of all cores over a 1 s sample
+IDLE_MAX_LOAD_PER_CPU = 0.35  # 1-minute load average per core
+IDLE_MAX_GPU_PERCENT = 25
+
+
 def is_on_ac_power(power_dir: Path = POWER_SUPPLY_DIR) -> bool:
     """True when plugged in. Machines without a mains sensor (desktops) count as plugged in."""
     try:
@@ -113,13 +165,87 @@ def generation_size(display_w: int, display_h: int, *, megapixels: float = 2.0) 
     return max(1024, int(round(width / 16)) * 16), max(640, int(round(height / 16)) * 16)
 
 
-def local_model_status(model_dir: Path, sd_binary: Path) -> dict[str, Any]:
-    """Whether the local generator (sd-cli + Z-Image Turbo files) is installed."""
-    missing = [name for name in LOCAL_MODEL_FILES.values() if not (model_dir / name).is_file()]
+def local_model(key: str | None) -> LocalModel:
+    return LOCAL_MODELS.get(str(key or ""), LOCAL_MODELS[DEFAULT_LOCAL_MODEL])
+
+
+def local_model_status(
+    model_dir: Path, sd_binary: Path, model_key: str = DEFAULT_LOCAL_MODEL
+) -> dict[str, Any]:
+    """Whether sd-cli and one local model's files are installed."""
+    model = local_model(model_key)
+    missing = [name for name in model.files.values() if not (model_dir / name).is_file()]
     has_binary = sd_binary.is_file() and os.access(sd_binary, os.X_OK)
     if not has_binary:
         missing.insert(0, sd_binary.name)
-    return {"installed": not missing, "missing": missing, "model": LOCAL_MODEL_NAME}
+    return {
+        "installed": not missing,
+        "missing": missing,
+        "model": model.key,
+        "label": model.label,
+        "weight": model.weight,
+    }
+
+
+def local_model_ram_gb(model_dir: Path, model_key: str = DEFAULT_LOCAL_MODEL) -> float:
+    """Free RAM a generation needs: the model files (weights are offloaded to RAM) plus headroom."""
+    total = 0
+    for name in local_model(model_key).files.values():
+        try:
+            total += (model_dir / name).stat().st_size
+        except OSError:
+            continue
+    return round(total / 1e9 * 1.1 + 2.0, 1)
+
+
+def _mem_available_gb(meminfo: Path = Path("/proc/meminfo")) -> float | None:
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1e6  # kB -> GB
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _cpu_times(stat: Path = Path("/proc/stat")) -> tuple[int, int] | None:
+    """(idle, total) jiffies across all cores."""
+    try:
+        fields = [int(v) for v in stat.read_text().splitlines()[0].split()[1:]]
+    except (OSError, ValueError, IndexError):
+        return None
+    return fields[3] + (fields[4] if len(fields) > 4 else 0), sum(fields[:8])
+
+
+async def _cpu_busy_fraction(sample_s: float = 1.0) -> float:
+    """Busy share of all CPU cores over a short sample (0.0 when it cannot be read)."""
+    first = _cpu_times()
+    await asyncio.sleep(sample_s)
+    second = _cpu_times()
+    if first is None or second is None or second[1] <= first[1]:
+        return 0.0
+    idle = second[0] - first[0]
+    total = second[1] - first[1]
+    return max(0.0, min(1.0, 1.0 - idle / total))
+
+
+async def local_idle_reason(min_free_ram_gb: float) -> str | None:
+    """None when the computer is mostly idle (CPU, GPU and RAM); otherwise why it isn't."""
+    try:
+        load_per_cpu = os.getloadavg()[0] / max(1, os.cpu_count() or 1)
+    except OSError:
+        load_per_cpu = 0.0
+    if load_per_cpu > IDLE_MAX_LOAD_PER_CPU:
+        return f"waiting: the computer is busy (load {load_per_cpu:.0%} of its cores)"
+    cpu = await _cpu_busy_fraction()
+    if cpu > IDLE_MAX_CPU:
+        return f"waiting: the CPU is busy ({cpu:.0%})"
+    if await _gpu_busy(IDLE_MAX_GPU_PERCENT):
+        return "waiting: the GPU is busy"
+    free = _mem_available_gb()
+    if free is not None and free < min_free_ram_gb:
+        return f"waiting: {free:.0f} GB of RAM free, {min_free_ram_gb:.0f} GB needed"
+    return None
 
 
 def _cooling_down(cooldowns: dict[str, float] | None, provider: str) -> bool:
@@ -662,17 +788,25 @@ def _local_lock() -> asyncio.Lock:
 
 
 def local_generation_command(
-    sd_binary: Path, model_dir: Path, prompt: str, out_png: Path, width: int, height: int, seed: int
+    sd_binary: Path,
+    model_dir: Path,
+    prompt: str,
+    out_png: Path,
+    width: int,
+    height: int,
+    seed: int,
+    model_key: str = DEFAULT_LOCAL_MODEL,
 ) -> list[str]:
-    """sd-cli arguments for Z-Image Turbo sized for an 8 GB GPU (weights offloaded, flash attention)."""
+    """sd-cli arguments sized for an 8 GB GPU (weights offloaded to RAM, flash attention)."""
+    model = local_model(model_key)
     return [
         str(sd_binary),
-        "--diffusion-model", str(model_dir / LOCAL_MODEL_FILES["diffusion"]),
-        "--llm", str(model_dir / LOCAL_MODEL_FILES["llm"]),
-        "--vae", str(model_dir / LOCAL_MODEL_FILES["vae"]),
+        "--diffusion-model", str(model_dir / model.files["diffusion"]),
+        "--llm", str(model_dir / model.files["llm"]),
+        "--vae", str(model_dir / model.files["vae"]),
         "-p", prompt,
-        "--cfg-scale", "1.0",
-        "--steps", "8",
+        "--cfg-scale", f"{model.cfg_scale:g}",
+        "--steps", str(model.steps),
         "-W", str(width),
         "-H", str(height),
         "--seed", str(seed),
@@ -690,22 +824,31 @@ async def _generate_via_local(
     cache_dir: Path,
     display_w: int,
     display_h: int,
-    timeout_s: float,
+    timeout_s: float | None = None,
     power_dir: Path = POWER_SUPPLY_DIR,
+    model_key: str = DEFAULT_LOCAL_MODEL,
 ) -> GenerationResult:
     if not is_on_ac_power(power_dir):
         return GenerationResult(image=None, error="skipped on battery power")
-    status = local_model_status(model_dir, sd_binary)
+    status = local_model_status(model_dir, sd_binary, model_key)
+    if not status["installed"] and model_key != DEFAULT_LOCAL_MODEL:
+        light = local_model_status(model_dir, sd_binary, DEFAULT_LOCAL_MODEL)
+        if light["installed"]:  # the chosen heavy model is not downloaded: use the light one
+            LOG.info("%s is not installed; using %s", status["label"], light["label"])
+            model_key, status = DEFAULT_LOCAL_MODEL, light
     if not status["installed"]:
         return GenerationResult(image=None, error="not installed (" + ", ".join(status["missing"]) + ")")
-    if await _gpu_busy():
-        return GenerationResult(image=None, error="skipped while the GPU is busy")
+    model = local_model(model_key)
+    busy = await local_idle_reason(local_model_ram_gb(model_dir, model.key))
+    if busy:
+        return GenerationResult(image=None, error=busy)
+    timeout_s = timeout_s or model.timeout_s
 
     width, height = generation_size(display_w, display_h)
     uid = uuid.uuid4().hex[:12]
     out_png = cache_dir / f"ai_local_{uid}.png"
     cmd = local_generation_command(
-        sd_binary, model_dir, prompt, out_png, width, height, random.randint(1, 2**31 - 1)
+        sd_binary, model_dir, prompt, out_png, width, height, random.randint(1, 2**31 - 1), model.key
     )
     started = time.monotonic()
     async with _local_lock():
@@ -733,11 +876,11 @@ async def _generate_via_local(
         return GenerationResult(image=None, error="image failed size/image validation")
     LOG.info(
         "Generated AI wallpaper locally with %s (%dx%d in %.0f s -> %s)",
-        LOCAL_MODEL_NAME, dims[0], dims[1], time.monotonic() - started, dest_path.name,
+        model.label, dims[0], dims[1], time.monotonic() - started, dest_path.name,
     )
     return GenerationResult(
         image=GeneratedImage(
-            path=dest_path, provider="local", model=LOCAL_MODEL_NAME,
+            path=dest_path, provider="local", model=model.key,
             external_id=uid, width=dims[0], height=dims[1],
         )
     )
@@ -760,7 +903,8 @@ async def generate_ai_wallpaper_detailed(
     cloudflare_api_base: str = CLOUDFLARE_API_BASE,
     local_sd_binary: Path | None = None,
     local_model_dir: Path | None = None,
-    local_timeout_s: float = 900.0,
+    local_timeout_s: float | None = None,
+    local_model_key: str = DEFAULT_LOCAL_MODEL,
     power_dir: Path = POWER_SUPPLY_DIR,
     cooldowns: dict[str, float] | None = None,
 ) -> GenerationResult:
@@ -817,7 +961,7 @@ async def generate_ai_wallpaper_detailed(
         got = await attempt("local", "Local model", _generate_via_local(
             sd_binary=local_sd_binary, model_dir=local_model_dir, prompt=prompt,
             cache_dir=cache_dir, display_w=display_w, display_h=display_h,
-            timeout_s=local_timeout_s, power_dir=power_dir,
+            timeout_s=local_timeout_s, power_dir=power_dir, model_key=local_model_key,
         ))
         if got:
             return got

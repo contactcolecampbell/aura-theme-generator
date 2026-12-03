@@ -11,6 +11,10 @@ from aura.paths import ensure_dirs, get_paths
 
 VALID_TINT_STRENGTHS = ("off", "subtle", "balanced")
 VALID_SOLAR_MODES = ("auto", "light", "dark")
+# How often an AI wallpaper gets one grounded imaginative touch (see aura/art_director.py).
+VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
+# Keys of aura.ai_image.LOCAL_MODELS (kept here so the config does not import the generators).
+VALID_LOCAL_AI_MODELS = ("z-image-turbo", "krea2-turbo", "ernie-image-turbo")
 
 
 @dataclass
@@ -74,11 +78,19 @@ class AuraConfig:
     # Local Z-Image Turbo fallback via stable-diffusion.cpp; only runs on AC power.
     local_ai_enabled: bool = True
     local_ai_dir: str = "~/.local/share/aura/local-model"
+    local_ai_model: str = "z-image-turbo"
+    ai_imagination: str = "sometimes"
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
         if self.tint_strength not in VALID_TINT_STRENGTHS:
             self.tint_strength = "subtle"
+        self.local_ai_model = str(self.local_ai_model or "").strip().lower()
+        if self.local_ai_model not in VALID_LOCAL_AI_MODELS:
+            self.local_ai_model = "z-image-turbo"
+        self.ai_imagination = str(self.ai_imagination or "").strip().lower()
+        if self.ai_imagination not in VALID_IMAGINATION_LEVELS:
+            self.ai_imagination = "sometimes"
         if self.solar_mode not in VALID_SOLAR_MODES:
             self.solar_mode = "auto"
         valid_llm_providers = ("auto", "gemini", "anthropic", "openai", "ollama")

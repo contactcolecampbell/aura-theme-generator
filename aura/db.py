@@ -163,6 +163,19 @@ class AuraDB:
 
             CREATE INDEX IF NOT EXISTS idx_chat_theme_id
                 ON chat_messages(theme_id, id DESC);
+
+            -- Verdicts on AI wallpapers' scenes, shown to the art director as examples.
+            CREATE TABLE IF NOT EXISTS ai_examples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wallpaper_id INTEGER UNIQUE REFERENCES wallpapers(id) ON DELETE CASCADE,
+                theme_id INTEGER REFERENCES themes(id) ON DELETE SET NULL,
+                theme_name TEXT NOT NULL DEFAULT '',
+                scene TEXT NOT NULL,
+                vote INTEGER NOT NULL CHECK(vote IN (1, -1)),
+                note TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'vote',
+                created_at REAL NOT NULL
+            );
             """
         )
         # Where a "Why?" note applies: 'theme', 'global' or 'both' (added after release 1).
@@ -170,6 +183,12 @@ class AuraDB:
         if "scope" not in columns:
             self.conn.execute(
                 "ALTER TABLE feedback_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'"
+            )
+        # The scene an AI wallpaper was generated from (added with the art director).
+        wp_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(wallpapers)")}
+        if "gen_prompt" not in wp_columns:
+            self.conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN gen_prompt TEXT NOT NULL DEFAULT ''"
             )
         self.conn.commit()
 
@@ -563,6 +582,7 @@ class AuraDB:
         dominant_hue: float | None = None,
         palette: dict[str, Any] | None = None,
         tags: list[str] | None = None,
+        gen_prompt: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         """Insert or update a wallpaper without overwriting existing status/upvotes/bans."""
@@ -583,8 +603,8 @@ class AuraDB:
                         source, external_id, phash, title, author, author_url, source_url,
                         license, url_full, url_thumb, width, height, local_path,
                         mean_luma, saturation, busyness, dominant_hue,
-                        palette_json, tags_json, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+                        palette_json, tags_json, gen_prompt, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
                     """,
                     (
                         source,
@@ -606,6 +626,7 @@ class AuraDB:
                         dominant_hue,
                         palette_json,
                         tags_json,
+                        gen_prompt,
                         ts,
                     ),
                 )
@@ -631,7 +652,8 @@ class AuraDB:
                         busyness = COALESCE(?, busyness),
                         dominant_hue = COALESCE(?, dominant_hue),
                         palette_json = CASE WHEN ? != '{}' THEN ? ELSE palette_json END,
-                        tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END
+                        tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END,
+                        gen_prompt = CASE WHEN ? != '' THEN ? ELSE gen_prompt END
                     WHERE id = ?
                     """,
                     (
@@ -652,6 +674,7 @@ class AuraDB:
                         dominant_hue,
                         palette_json, palette_json,
                         tags_json, tags_json,
+                        gen_prompt, gen_prompt,
                         wp_id,
                     ),
                 )
@@ -945,6 +968,9 @@ class AuraDB:
                 """,
                 (wallpaper_id,),
             )
+            self.conn.execute(
+                "DELETE FROM ai_examples WHERE wallpaper_id = ? AND vote = -1", (wallpaper_id,)
+            )
         return True
 
     def set_feedback_scope(self, wallpaper_id: int, vote: int, scope: str) -> bool:
@@ -995,7 +1021,87 @@ class AuraDB:
             self.conn.execute(
                 "DELETE FROM feedback_events WHERE wallpaper_id = ? AND vote = -1", (wallpaper_id,)
             )
+            self.conn.execute(
+                "DELETE FROM ai_examples WHERE wallpaper_id = ? AND vote = -1", (wallpaper_id,)
+            )
         return True
+
+    # ---- AI art direction examples ----
+
+    def record_ai_example(
+        self,
+        *,
+        scene: str,
+        vote: int,
+        note: str = "",
+        theme_id: int | None = None,
+        theme_name: str = "",
+        wallpaper_id: int | None = None,
+        source: str = "vote",
+        now: float | None = None,
+    ) -> None:
+        """Remember a verdict on an AI wallpaper's scene. One row per wallpaper: a later vote or
+        note on the same wallpaper replaces it."""
+        clean_scene = " ".join(str(scene or "").split())
+        if not clean_scene or vote not in (1, -1):
+            return
+        clean_note = " ".join(str(note or "").split())
+        ts = now if now is not None else time.time()
+        with self.conn:
+            row = None
+            if wallpaper_id is not None:
+                row = self.conn.execute(
+                    "SELECT id, vote, note FROM ai_examples WHERE wallpaper_id = ?", (wallpaper_id,)
+                ).fetchone()
+            if row is not None:
+                kept_note = clean_note if (clean_note or int(row["vote"]) != vote) else row["note"]
+                self.conn.execute(
+                    """
+                    UPDATE ai_examples SET vote = ?, note = ?, scene = ?,
+                        theme_id = COALESCE(?, theme_id),
+                        theme_name = CASE WHEN ? != '' THEN ? ELSE theme_name END,
+                        created_at = ?
+                    WHERE id = ?
+                    """,
+                    (vote, kept_note, clean_scene, theme_id, theme_name, theme_name, ts, row["id"]),
+                )
+                return
+            self.conn.execute(
+                """
+                INSERT INTO ai_examples
+                    (wallpaper_id, theme_id, theme_name, scene, vote, note, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (wallpaper_id, theme_id, theme_name, clean_scene, vote, clean_note, source, ts),
+            )
+
+    def get_ai_examples(self, limit: int = 60) -> list[dict[str, Any]]:
+        """Newest verdicts first; theme_name is the theme's current name when it still exists."""
+        rows = self.conn.execute(
+            """
+            SELECT e.id, e.wallpaper_id, e.theme_id, COALESCE(t.name, e.theme_name) AS theme_name,
+                   e.scene, e.vote, e.note, e.source, e.created_at
+            FROM ai_examples e LEFT JOIN themes t ON t.id = e.theme_id
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_recent_ai_scenes(self, theme_id: int, limit: int = 4) -> list[str]:
+        """Scenes of this theme's latest AI wallpapers, so the next one can be different."""
+        rows = self.conn.execute(
+            """
+            SELECT w.gen_prompt FROM wallpapers w
+            WHERE w.source = 'ai_gen' AND w.gen_prompt != ''
+              AND w.id IN (SELECT wallpaper_id FROM wallpaper_themes WHERE theme_id = ?)
+            ORDER BY w.created_at DESC, w.id DESC
+            LIMIT ?
+            """,
+            (theme_id, int(limit)),
+        ).fetchall()
+        return [str(r["gen_prompt"]) for r in rows]
 
     # ---- Query helpers for recommender & UI ----
 

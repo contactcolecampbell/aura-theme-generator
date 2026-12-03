@@ -1,0 +1,229 @@
+"""Tests for AI wallpaper art direction, its examples, and reading wishes in "Why?" notes."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+from aura.art_director import (
+    TOUCH_OFF,
+    TOUCH_ON,
+    build_request,
+    direct_scene,
+    select_examples,
+    wants_imaginative_touch,
+)
+from aura.daemon import AuraDaemon
+from aura.db import AuraDB
+from aura.intelligence import distill_taste_profile_deterministic, note_wishes
+from aura.paths import get_paths
+
+SCENE = (
+    "A narrow Tokyo side street at night in steady rain, red paper lanterns glowing over wet "
+    "stone, a figure with a clear umbrella far down the lane, 35mm on Cinestill 800T."
+)
+
+
+class FakeLLM:
+    """Answers chat_json with queued replies and records what it was asked."""
+
+    def __init__(self, *replies: Any) -> None:
+        self.replies = list(replies)
+        self.calls: list[dict[str, Any]] = []
+
+    def resolve_backend(self) -> tuple[str, str, str | None]:
+        return ("gemini", "fake", "key")
+
+    async def chat_json(self, session: Any, **kwargs: Any) -> tuple[Any, str]:
+        self.calls.append(kwargs)
+        return (self.replies.pop(0) if self.replies else None), "gemini"
+
+
+def _ex(theme: str, vote: int, scene: str, theme_id: int | None = None, note: str = "") -> dict[str, Any]:
+    return {"theme_name": theme, "theme_id": theme_id, "vote": vote, "scene": scene, "note": note}
+
+
+class TestImagination(unittest.TestCase):
+    def test_odds_follow_the_setting(self) -> None:
+        rng = random.Random(7)
+        self.assertFalse(any(wants_imaginative_touch("never", rng) for _ in range(200)))
+        sometimes = sum(wants_imaginative_touch("sometimes", rng) for _ in range(2000)) / 2000
+        often = sum(wants_imaginative_touch("often", rng) for _ in range(2000)) / 2000
+        self.assertAlmostEqual(sometimes, 0.33, delta=0.05)
+        self.assertAlmostEqual(often, 0.66, delta=0.05)
+
+
+class TestRequest(unittest.TestCase):
+    def test_examples_put_this_theme_first_then_mix_loved_and_rejected(self) -> None:
+        examples = [
+            _ex("Ocean", -1, "whale in clouds"),
+            _ex("Tokyo Streets", 1, "lantern street", theme_id=33),
+            _ex("Desert", 1, "derelict hull"),
+            _ex("Coast", -1, "galaxy beam"),
+            _ex("tokyo streets", -1, "koi in the air"),
+        ]
+        picked = select_examples(examples, theme_id=33, theme_name="Tokyo Streets", limit=4)
+        self.assertEqual([p["scene"] for p in picked[:2]], ["lantern street", "koi in the air"])
+        self.assertEqual({p["vote"] for p in picked[2:]}, {1, -1})
+
+    def test_request_carries_rules_phase_taste_examples_and_variety(self) -> None:
+        system, user = build_request(
+            theme_name="Tokyo Streets",
+            theme_prompt="tokyo streets",
+            theme_kind="custom",
+            solar_phase="night",
+            is_dark=True,
+            theme_taste={"likes": ["narrow alleyways"], "avoid_subjects": ["distant skylines"]},
+            global_taste={"aesthetic_rubric": ["high technical quality"]},
+            examples=[_ex("Ocean", -1, "A humpback whale breaches out of a sea of clouds", note="whale is out of place")],
+            recent_scenes=["A rainy alley with red neon"],
+            favorite_titles=[],
+            imaginative=True,
+        )
+        self.assertIn("Never: animals or creatures outside their real habitat", system)
+        self.assertIn(TOUCH_ON, system)
+        self.assertIn("Night: a low-key dark exposure", user)
+        self.assertIn("narrow alleyways", user)
+        self.assertIn("distant skylines", user)
+        self.assertIn("high technical quality", user)
+        self.assertIn('REJECTED [Ocean] A humpback whale breaches out of a sea of clouds (their note: "whale is out of place")', user)
+        self.assertIn("make this one clearly different", user)
+        plain, _ = build_request(
+            theme_name="Tokyo Streets", theme_prompt="tokyo streets", theme_kind="custom",
+            solar_phase="day", is_dark=False, theme_taste={}, global_taste={}, examples=[],
+            recent_scenes=[], favorite_titles=[], imaginative=False,
+        )
+        self.assertIn(TOUCH_OFF, plain)
+
+
+class TestDirectScene(unittest.TestCase):
+    def _direct(self, llm: FakeLLM, **kwargs: Any):  # noqa: ANN202
+        args = dict(theme_name="Tokyo Streets", theme_prompt="tokyo streets", solar_phase="night", is_dark=True)
+        args.update(kwargs)
+        return asyncio.run(direct_scene(None, llm, **args))  # type: ignore[arg-type]
+
+    def test_scene_becomes_a_full_prompt_with_title(self) -> None:
+        llm = FakeLLM({"scene": SCENE, "title": "Lantern lane in the rain"})
+        scene = self._direct(llm, imaginative=True)
+        assert scene is not None
+        self.assertEqual(scene.scene, SCENE)
+        self.assertEqual(scene.title, "AI: Lantern lane in the rain")
+        self.assertTrue(scene.prompt.startswith(SCENE))
+        self.assertIn("low-key dark exposure", scene.prompt)
+        self.assertIn("no text overlays", scene.prompt)
+        self.assertTrue(scene.imaginative)
+        self.assertEqual(llm.calls[0]["keep_alive"], "0s")
+
+    def test_forbidden_subject_is_rewritten_once_then_given_up(self) -> None:
+        planet = {"scene": SCENE + " A ringed planet hangs over the rooftops.", "title": "x"}
+        llm = FakeLLM(planet, {"scene": SCENE, "title": "Second try"})
+        scene = self._direct(llm)
+        assert scene is not None
+        self.assertEqual(scene.title, "AI: Second try")
+        self.assertIn("breaks rule 8", llm.calls[1]["messages"][-1]["content"])
+        self.assertIsNone(self._direct(FakeLLM(planet, planet)))
+
+    def test_theme_can_ask_for_a_forbidden_word_and_bad_replies_fall_back(self) -> None:
+        planet = {"scene": SCENE + " A huge planet hangs over the rooftops.", "title": "x"}
+        self.assertIsNotNone(self._direct(FakeLLM(planet), theme_name="Planets", theme_prompt="planet rise"))
+        self.assertIsNone(self._direct(FakeLLM(None)))
+        self.assertIsNone(self._direct(FakeLLM({"scene": "too short"})))
+
+
+class TestExamplesDB(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = AuraDB(Path(self.tmp.name) / "state.db")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_one_row_per_wallpaper_newest_first_and_undo_removes_it(self) -> None:
+        theme = self.db.get_active_theme()
+        wp = self.db.upsert_wallpaper(
+            source="ai_gen", external_id="a1", url_full="", phash=0x55, gen_prompt=SCENE
+        )
+        self.assertEqual(self.db.get_wallpaper(wp["id"])["gen_prompt"], SCENE)
+        self.db.record_ai_example(scene="whale in clouds", vote=-1, note="out of place", source="review", now=1.0)
+        self.db.record_ai_example(scene=SCENE, vote=1, wallpaper_id=wp["id"], theme_id=theme["id"], now=2.0)
+        self.db.record_ai_example(scene=SCENE, vote=1, note="perfect", wallpaper_id=wp["id"], now=3.0)
+        examples = self.db.get_ai_examples()
+        self.assertEqual([e["vote"] for e in examples], [1, -1])
+        self.assertEqual(examples[0]["note"], "perfect")
+        self.assertEqual(examples[0]["theme_name"], theme["name"])
+
+        self.db.record_downvote(wp["id"], theme["id"], "night", reason="too ai")
+        self.db.record_ai_example(scene=SCENE, vote=-1, note="too ai", wallpaper_id=wp["id"], now=4.0)
+        self.assertEqual(self.db.get_ai_examples()[0]["vote"], -1)
+        self.assertTrue(self.db.undo_downvote(wp["id"], status="favorite", local_path=None, favorite_path=None))
+        self.assertEqual([e["scene"] for e in self.db.get_ai_examples()], ["whale in clouds"])
+
+    def test_recent_scenes_for_a_theme(self) -> None:
+        theme = self.db.get_active_theme()
+        for i in range(3):
+            wp = self.db.upsert_wallpaper(
+                source="ai_gen", external_id=f"r{i}", url_full="", gen_prompt=f"scene {i}", now=float(i)
+            )
+            self.db.link_wallpaper_theme(wp["id"], theme["id"], "night", 1.0)
+        self.assertEqual(self.db.get_recent_ai_scenes(theme["id"], 2), ["scene 2", "scene 1"])
+
+
+class TestVotesBecomeExamples(unittest.TestCase):
+    def test_save_on_an_ai_wallpaper_records_its_scene(self) -> None:
+        async def go() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {
+                    "AURA_CONFIG_DIR": str(Path(tmp) / "cfg"),
+                    "AURA_DATA_DIR": str(Path(tmp) / "data"),
+                    "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
+                    "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+                }
+                with patch.dict(os.environ, env):
+                    daemon = AuraDaemon(get_paths())
+                    image = daemon.paths.wallpapers_cache_dir / "ai_gen_x.jpg"
+                    image.parent.mkdir(parents=True, exist_ok=True)
+                    image.write_bytes(b"jpeg")
+                    theme = daemon.db.get_active_theme()
+                    wp = daemon.db.upsert_wallpaper(
+                        source="ai_gen", external_id="x", url_full="", local_path=str(image), gen_prompt=SCENE
+                    )
+                    daemon.db.record_show(wp["id"], theme["id"], "night")
+                    with patch.object(daemon, "_spawn_bg"):
+                        await daemon.handle_vote(1, "")
+                    examples = daemon.db.get_ai_examples()
+                    self.assertEqual(len(examples), 1)
+                    self.assertEqual((examples[0]["scene"], examples[0]["vote"]), (SCENE, 1))
+                    daemon.db.close()
+
+        asyncio.run(go())
+
+
+class TestNoteWishes(unittest.TestCase):
+    def test_instead_of_on_a_never_show_is_a_wish(self) -> None:
+        note = "focus more on tight streets and alleyways instead of wider more panoramic"
+        self.assertEqual(
+            note_wishes(note, -1),
+            [("tight streets and alleyways", 1), ("wider more panoramic", -1)],
+        )
+        self.assertEqual(note_wishes("too cluttered", -1), [("too cluttered", -1)])
+        self.assertEqual(note_wishes("more ski area photos", -1), [("ski area photos", 1)])
+        self.assertEqual(note_wishes("less fog", 1), [("fog", -1)])
+
+    def test_distiller_boosts_the_wish_and_avoids_the_rest(self) -> None:
+        note = "focus more on tight streets and alleyways instead of wider more panoramic"
+        out = distill_taste_profile_deterministic({}, [{"vote": -1, "reason_text": note}])
+        self.assertIn("alleyways", out["boost_tags"])
+        self.assertNotIn("alleyways", out["avoid_tags"])
+        self.assertIn("panoramic", out["avoid_tags"])
+        self.assertIn("tight streets and alleyways", out["likes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

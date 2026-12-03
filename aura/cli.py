@@ -135,8 +135,18 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.add_argument("--clear", action="store_true", help="Clear current theme chat history")
     chat_p.add_argument("message", nargs="*", help="Message for the curator (omit to view history)")
 
-    ai_p = sub.add_parser("ai", help="Enable, disable, or inspect AI-generated wallpaper mixing")
-    ai_p.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
+    ai_p = sub.add_parser(
+        "ai",
+        help="AI wallpapers: status, on/off, imaginative touches, or the local model",
+        description=(
+            "aura ai [status|on|off]; aura ai imagination never|sometimes|often; "
+            "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo"
+        ),
+    )
+    ai_p.add_argument(
+        "action", choices=["status", "on", "off", "imagination", "model"], nargs="?", default="status"
+    )
+    ai_p.add_argument("value", nargs="?", help="Level for imagination, or model key for model")
 
     sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
     return p
@@ -263,17 +273,34 @@ def main(argv: list[str] | None = None) -> int:
                         f"(model={cfg.get('ai_wallpaper_model', 'gemini-3.1-flash-image')}, "
                         f"ratio={cfg.get('ai_wallpaper_ratio', 0.35)})"
                     )
+                    print(f"Imaginative touches: {cfg.get('ai_imagination', 'sometimes')}")
+                    print(f"Local model: {cfg.get('local_ai_model', 'z-image-turbo')}")
                 return 0
-            res = await _call_daemon(
-                "update_config",
-                json.dumps({"ai_wallpapers_enabled": args.action == "on"}),
-            )
-            if not args.json and res.get("ok"):
-                enabled = bool((res.get("config") or {}).get("ai_wallpapers_enabled"))
-                print(
-                    f"AI-generated wallpaper mixing is now {'ON' if enabled else 'OFF'}."
+            if args.action in ("imagination", "model"):
+                key = "ai_imagination" if args.action == "imagination" else "local_ai_model"
+                choices = (
+                    ("never", "sometimes", "often")
+                    if args.action == "imagination"
+                    else ("z-image-turbo", "krea2-turbo", "ernie-image-turbo")
                 )
-                return 0
+                if args.value not in choices:
+                    print(f"Choose one of: {', '.join(choices)}", file=sys.stderr)
+                    return 2
+                res = await _call_daemon("update_config", json.dumps({key: args.value}))
+                if not args.json and res.get("ok"):
+                    print(f"{args.action.capitalize()}: {(res.get('config') or {}).get(key)}")
+                    return 0
+            else:
+                res = await _call_daemon(
+                    "update_config",
+                    json.dumps({"ai_wallpapers_enabled": args.action == "on"}),
+                )
+                if not args.json and res.get("ok"):
+                    enabled = bool((res.get("config") or {}).get("ai_wallpapers_enabled"))
+                    print(
+                        f"AI-generated wallpaper mixing is now {'ON' if enabled else 'OFF'}."
+                    )
+                    return 0
         elif args.cmd == "restore":
             res = await _call_daemon("restore_desktop")
         else:

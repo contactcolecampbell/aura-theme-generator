@@ -20,16 +20,36 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
 2. **Cloudflare Workers AI**: free daily allowance of 10,000 "neurons" (resets 00:00 UTC), about 6 FLUX.2 klein 9B
    images at ~2 MP, then klein 4B and FLUX.1 schnell. Needs an account ID and an API token with Workers AI access
    (Configure → API Keys → Image generation).
-3. **Local Z-Image Turbo** (Apache-2.0) through stable-diffusion.cpp on the GPU, **only while on AC power**
-   (`/sys/class/power_supply/*` with type `Mains`). Files live in `~/.local/share/aura/local-model/`
-   (`bin/sd-cli` built with CUDA, `models/` with the Q6_K GGUF, the Qwen3-4B text encoder and the VAE).
+3. **A local model** through stable-diffusion.cpp on the GPU, **only while plugged in and the computer is
+   mostly idle**: 1-minute load under 35 % of the cores, CPU under 30 % over a 1 s sample, GPU under 25 %,
+   and enough free RAM for the model's weights (they are offloaded to RAM on the 8 GB GPU). Pick it in
+   Configure → General → **Local model** or with `aura ai model <key>`:
+   - `z-image-turbo` (default, lighter): Z-Image Turbo Q6_K, Apache-2.0, ~35 s per wallpaper, ~11 GB RAM free.
+   - `krea2-turbo` (heavier): Krea 2 Turbo Q6_K with Qwen3-VL 4B, Krea 2 Community License, ~19 GB RAM free.
+   - `ernie-image-turbo` (heavier): ERNIE-Image-Turbo Q8_0 with Ministral 3 3B, Apache-2.0, ~16 GB RAM free.
+   `scripts/setup-local-model.sh <key>` downloads and checksums a model into `~/.local/share/aura/local-model/`
+   (`bin/sd-cli` is built with CUDA, see the script). A heavy model that is not downloaded falls back to
+   Z-Image Turbo.
 A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
+
+## Art Direction for AI Wallpapers
+Before each AI wallpaper the curator model writes one specific, photographable scene (place, weather,
+foreground to background detail, lens or film) instead of a generic template. Its house rules come from a
+review of 25 test images: realism first; no creatures outside their habitat, planets, impossible physics,
+movie spaceships, cliff faces as the subject, telephoto skylines or stacked cliches. **Imaginative touches**
+(Configure → General, or `aura ai imagination never|sometimes|often`) sets how often a wallpaper gets one
+believable made-up detail, like sky lanterns under an aurora or a stone giant half-buried in the snow
+(Sometimes = about 1 in 3). Every Save / Never show on an AI wallpaper, with its note, becomes an example
+the art director sees next time; undoing or unhiding removes it. `POST /api/ai/scenes`
+(`{"theme": "tokyo-streets", "count": 3, "phase": "night", "imaginative": true}`) previews scenes without
+generating images. Without a curator model, the template prompt is used.
 
 ## Learning From Notes
 The optional "Why?" note on Save / Never show is learned where it belongs: notes about the theme's subject stay
 with that theme, notes about quality, composition, clutter, people or style go to the global taste, and mixed
 notes go to both. A quick heuristic decides at once; the curator model refines it when one is available. The note
-field briefly confirms where it went.
+field briefly confirms where it went. A note says what you want whatever the vote: "focus on tight alleys
+instead of wide panoramas" on a Never show boosts tight alleys and avoids wide panoramas.
 
 ## Hidden Wallpapers
 Saved tab → eye button lists everything marked Never show (newest first, with your note) and can **Unhide** it,
@@ -51,6 +71,8 @@ aura pause [minutes]           # Pause automatic hourly rotation
 aura resume                    # Resume rotation
 aura favorites                 # List favorites
 aura history                   # Recent rotation log
+aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|sometimes|often
+aura ai model krea2-turbo      # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

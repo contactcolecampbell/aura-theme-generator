@@ -14,7 +14,20 @@ KCM.SimpleKCM {
 
     readonly property string apiBase: "http://127.0.0.1:49731"
     readonly property var providerIds: ["gemini", "anthropic", "openai", "ollama", "auto"]
+    readonly property var imaginationIds: ["never", "sometimes", "often"]
     property var imageStatus: ({}) // local generator status from aurad
+    property string localModelKey: "z-image-turbo"
+    readonly property var localModels: {
+        const list = page.imageStatus.local_models || [];
+        if (list.length === 0) {
+            return [{ key: "z-image-turbo", text: "Z-Image Turbo" }];
+        }
+        return list.map(m => ({
+            key: m.key,
+            text: m.label + (m.weight === "light" ? " (lighter)" : " (heavier)")
+                  + (m.installed ? "" : ", not installed")
+        }));
+    }
 
     function load() {
         const xhr = new XMLHttpRequest();
@@ -41,6 +54,8 @@ KCM.SimpleKCM {
             visionCheck.checked = cfg.vision_vetting_enabled !== false;
             aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
             localAiCheck.checked = cfg.local_ai_enabled !== false;
+            page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
+            imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
         };
         xhr.send();
 
@@ -72,7 +87,9 @@ KCM.SimpleKCM {
             ollama_enabled: ollamaCheck.checked,
             vision_vetting_enabled: visionCheck.checked,
             ai_wallpapers_enabled: aiWallpapersCheck.checked,
-            local_ai_enabled: localAiCheck.checked
+            ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
+            local_ai_enabled: localAiCheck.checked,
+            local_ai_model: page.localModelKey
         }));
     }
 
@@ -173,10 +190,40 @@ KCM.SimpleKCM {
             text: "Mix in AI-generated wallpapers"
         }
 
+        QQC2.ComboBox {
+            id: imaginationCombo
+            Kirigami.FormData.label: "Imaginative touches:"
+            enabled: aiWallpapersCheck.checked
+            model: ["Never", "Sometimes", "Often"]
+            currentIndex: 1
+        }
+
+        QQC2.Label {
+            visible: aiWallpapersCheck.checked
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: "One believable made-up detail in an AI wallpaper, like sky lanterns or a stone giant in the snow. "
+                  + "Never creatures, planets or impossible physics."
+        }
+
         QQC2.CheckBox {
             id: localAiCheck
             enabled: aiWallpapersCheck.checked
             text: "If cloud services fail, generate on this computer"
+        }
+
+        QQC2.ComboBox {
+            id: localModelCombo
+            Kirigami.FormData.label: "Local model:"
+            enabled: aiWallpapersCheck.checked && localAiCheck.checked
+            model: page.localModels
+            textRole: "text"
+            valueRole: "key"
+            implicitContentWidthPolicy: QQC2.ComboBox.WidestText
+            currentIndex: Math.max(0, page.localModels.findIndex(m => m.key === page.localModelKey))
+            onActivated: index => page.localModelKey = page.localModels[index].key
         }
 
         QQC2.Label {
@@ -187,12 +234,18 @@ KCM.SimpleKCM {
             opacity: 0.75
             text: {
                 const s = page.imageStatus;
+                const chosen = (s.local_models || []).find(m => m.key === page.localModelKey) || {};
+                if (chosen.key && !chosen.installed) {
+                    return chosen.label + " is not downloaded yet (scripts/setup-local-model.sh "
+                           + chosen.key + "), so Z-Image Turbo is used.";
+                }
                 if (!s.local_installed) {
-                    return "Local model (Z-Image Turbo) is not installed.";
+                    return "No local model is installed (scripts/setup-local-model.sh).";
                 }
                 const power = s.on_ac_power ? "plugged in now" : "on battery now, so it waits";
-                return "Z-Image Turbo runs on your GPU only while plugged in (" + power + "). "
-                       + "Tried after Gemini, OpenAI and Cloudflare.";
+                const ram = chosen.ram_gb ? ", about " + Math.round(chosen.ram_gb) + " GB of RAM free" : "";
+                return "Runs only while plugged in (" + power + ") with the CPU and GPU mostly idle" + ram
+                       + ". Tried after Gemini, OpenAI and Cloudflare.";
             }
         }
 

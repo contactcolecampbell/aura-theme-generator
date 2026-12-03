@@ -22,11 +22,14 @@ from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
 from aura.ai_image import (
+    LOCAL_MODELS,
     build_wallpaper_prompt,
     generate_ai_wallpaper_detailed,
     is_on_ac_power,
+    local_model_ram_gb,
     local_model_status,
 )
+from aura.art_director import Scene, direct_scene, wants_imaginative_touch
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
@@ -76,6 +79,13 @@ DBUS_IFACE = "io.aura.Daemon"
 
 # "Never show" can be undone for this long (the applet shows its Undo bar for the same time).
 UNDO_BAN_SECONDS = 10.0
+# Shown as the "author" of AI wallpapers, by generator.
+_AI_AUTHORS = {
+    "gemini": "Gemini AI",
+    "openai": "OpenAI",
+    "cloudflare": "Cloudflare Workers AI",
+    "local": "Generated on this computer",
+}
 # Extra time the daemon keeps the files so a click at the last moment still works.
 _UNDO_BAN_GRACE_SECONDS = 5.0
 
@@ -514,6 +524,18 @@ class AuraDaemon:
                 self.handle_set_paused(int(data.get("minutes", 60)))
             )
 
+        async def handle_ai_scenes_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            raw_touch = data.get("imaginative")
+            return web.json_response(
+                await self.handle_preview_ai_scenes(
+                    str(data.get("theme") or ""),
+                    int(data.get("count") or 3),
+                    None if raw_touch is None else bool(raw_touch),
+                    str(data.get("phase") or ""),
+                )
+            )
+
         async def handle_get_config(_: web.Request) -> web.Response:
             return web.json_response(self.config.to_dict())
 
@@ -614,6 +636,7 @@ class AuraDaemon:
         app.router.add_post("/api/solar", handle_solar_http)
         app.router.add_post("/api/tint", handle_tint_http)
         app.router.add_post("/api/pause", handle_pause_http)
+        app.router.add_post("/api/ai/scenes", handle_ai_scenes_http)
         app.router.add_get("/api/config", handle_get_config)
         app.router.add_post("/api/config", handle_post_config)
         app.router.add_get("/api/providers", handle_providers)
@@ -931,13 +954,27 @@ class AuraDaemon:
     def image_generation_status(self) -> dict[str, Any]:
         """What the applet shows about AI image generators (no secrets)."""
         sd_binary, model_dir = self._local_ai_paths()
-        local = local_model_status(model_dir, sd_binary)
+        local = local_model_status(model_dir, sd_binary, self.config.local_ai_model)
+        models = []
+        for key, model in LOCAL_MODELS.items():
+            st = local_model_status(model_dir, sd_binary, key)
+            models.append(
+                {
+                    "key": key,
+                    "label": model.label,
+                    "weight": model.weight,
+                    "installed": bool(st["installed"]),
+                    "ram_gb": local_model_ram_gb(model_dir, key) if st["installed"] else None,
+                }
+            )
         return {
             "cloudflare": bool(self.config.cloudflare_account_id and self.secrets.get_key("cloudflare")),
             "cloudflare_account_id": self.config.cloudflare_account_id,
             "local_installed": bool(local["installed"]),
             "local_enabled": bool(self.config.local_ai_enabled),
             "local_model": local["model"],
+            "local_label": local["label"],
+            "local_models": models,
             "on_ac_power": is_on_ac_power(),
         }
 
@@ -946,7 +983,10 @@ class AuraDaemon:
             return True
         if self.config.local_ai_enabled:
             sd_binary, model_dir = self._local_ai_paths()
-            return bool(local_model_status(model_dir, sd_binary)["installed"])
+            return any(
+                local_model_status(model_dir, sd_binary, key)["installed"]
+                for key in dict.fromkeys([self.config.local_ai_model, "z-image-turbo"])
+            )
         return False
 
     def _wants_ai_generation(
@@ -972,6 +1012,98 @@ class AuraDaemon:
         )
         return queued_ai_count < max_ai_queued
 
+    async def _direct_ai_scene(
+        self,
+        theme: dict[str, Any],
+        *,
+        solar_phase: str,
+        is_dark: bool,
+        taste: dict[str, Any],
+        imaginative: bool | None = None,
+    ) -> Scene | None:
+        """Have the curator model write one specific scene; None falls back to the template."""
+        if self.session is None or self.llm.resolve_backend()[0] == "none":
+            return None
+        if imaginative is None:
+            imaginative = wants_imaginative_touch(self.config.ai_imagination, self.rng)
+        favorite_titles = (
+            [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
+            if theme.get("kind") != "custom"
+            else []
+        )
+        try:
+            scene = await direct_scene(
+                self.session,
+                self.llm,
+                theme_name=str(theme.get("name") or ""),
+                theme_prompt=str(theme.get("prompt") or ""),
+                theme_kind=str(theme.get("kind") or "custom"),
+                theme_id=int(theme["id"]) if theme.get("kind") == "custom" else None,
+                solar_phase=solar_phase,
+                is_dark=is_dark,
+                theme_taste=taste if theme.get("kind") == "custom" else {},
+                global_taste=self.db.get_global_taste(),
+                examples=self.db.get_ai_examples(60),
+                recent_scenes=self.db.get_recent_ai_scenes(int(theme["id"]), 4),
+                favorite_titles=favorite_titles,
+                imaginative=imaginative,
+            )
+        except Exception as exc:  # the template prompt still works
+            LOG.warning("Art direction failed, using the template prompt: %s", exc)
+            return None
+        if scene is not None:
+            LOG.info(
+                "AI scene via %s (imaginative touch: %s): %s",
+                scene.provider, "yes" if scene.imaginative else "no", scene.scene,
+            )
+        return scene
+
+    async def handle_preview_ai_scenes(
+        self,
+        theme_key: str = "",
+        count: int = 3,
+        imaginative: bool | None = None,
+        phase: str = "",
+    ) -> dict[str, Any]:
+        """Scenes the art director would paint for a theme, without generating images."""
+        theme = self.db.get_theme(theme_key) if theme_key else self.db.get_active_theme()
+        if theme is None:
+            return {"ok": False, "error": f"No theme called {theme_key!r}"}
+        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        if phase in ("dawn", "day", "dusk", "night"):
+            is_dark = phase in ("dusk", "night")
+        else:
+            phase, is_dark = solar_state.phase, solar_state.is_dark
+        taste = (
+            self.db.get_global_taste()
+            if theme["kind"] == "discover"
+            else (theme.get("taste_profile") or {})
+        )
+        scenes: list[dict[str, Any]] = []
+        for _ in range(max(1, min(6, int(count)))):
+            scene = await self._direct_ai_scene(
+                theme, solar_phase=phase, is_dark=is_dark, taste=taste, imaginative=imaginative
+            )
+            if scene is None:
+                break
+            scenes.append(
+                {
+                    "scene": scene.scene,
+                    "title": scene.title,
+                    "prompt": scene.prompt,
+                    "imaginative": scene.imaginative,
+                    "provider": scene.provider,
+                }
+            )
+        return {
+            "ok": bool(scenes),
+            "theme": theme["name"],
+            "phase": phase,
+            "is_dark": is_dark,
+            "scenes": scenes,
+            **({} if scenes else {"error": "The curator model did not answer."}),
+        }
+
     async def _generate_and_stage_ai_wallpaper(
         self,
         theme: dict[str, Any],
@@ -996,14 +1128,21 @@ class AuraDaemon:
         sd_binary, model_dir = self._local_ai_paths()
         use_local = self.config.local_ai_enabled
 
-        prompt_text, title = build_wallpaper_prompt(
-            str(theme.get("prompt") or "scenic landscape"),
-            solar_phase=solar_phase,
-            is_dark=effective_is_dark,
-            taste_profile=taste,
-            rng=self.rng,
-        )
         self._last_ai_gen_at = time.time()
+        directed = await self._direct_ai_scene(
+            theme, solar_phase=solar_phase, is_dark=effective_is_dark, taste=taste
+        )
+        if directed is not None:
+            prompt_text, title, gen_prompt = directed.prompt, directed.title, directed.scene
+        else:
+            prompt_text, title = build_wallpaper_prompt(
+                str(theme.get("prompt") or "scenic landscape"),
+                solar_phase=solar_phase,
+                is_dark=effective_is_dark,
+                taste_profile=taste,
+                rng=self.rng,
+            )
+            gen_prompt = prompt_text
         gen_res = await generate_ai_wallpaper_detailed(
             self.session,
             gemini_api_key=gemini_key,
@@ -1018,6 +1157,7 @@ class AuraDaemon:
             cloudflare_api_token=self._cloudflare_token(),
             local_sd_binary=sd_binary if use_local else None,
             local_model_dir=model_dir if use_local else None,
+            local_model_key=self.config.local_ai_model,
             cooldowns=self._ai_cooldowns,
         )
         if gen_res.image is None:
@@ -1083,7 +1223,7 @@ class AuraDaemon:
             url_full="",
             url_thumb="",
             title=title,
-            author="Gemini AI" if gen.provider == "gemini" else "OpenAI AI",
+            author=_AI_AUTHORS.get(gen.provider, gen.provider),
             author_url="",
             source_url="",
             license_name="AI Generated",
@@ -1097,6 +1237,7 @@ class AuraDaemon:
             dominant_hue=feats.dominant_hue_deg,
             palette=palette_meta,
             tags=tags,
+            gen_prompt=gen_prompt,
         )
         return {
             "id": int(wp["id"]),
@@ -2176,7 +2317,19 @@ class AuraDaemon:
 
     def _learn_from_vote(self, wallpaper_id: int, vote: int, theme: dict[str, Any], reason: str) -> None:
         """A plain vote is learned at once. A vote with a "Why?" note first decides where the note
-        belongs (this theme, every theme, or both) and only then updates the taste profiles."""
+        belongs (this theme, every theme, or both) and only then updates the taste profiles.
+        A vote on an AI wallpaper also becomes an example for the art director."""
+        wp = self.db.get_wallpaper(wallpaper_id)
+        if wp is not None and wp.get("source") == "ai_gen" and wp.get("gen_prompt"):
+            custom = theme.get("kind") == "custom"
+            self.db.record_ai_example(
+                scene=str(wp["gen_prompt"]),
+                vote=vote,
+                note=reason,
+                theme_id=int(theme["id"]) if custom else None,
+                theme_name=str(theme.get("name") or "") if custom else "",
+                wallpaper_id=wallpaper_id,
+            )
         if not reason.strip():
             self._update_taste_after_vote(theme, reason)
             return
@@ -2468,7 +2621,7 @@ class AuraDaemon:
         if curated.get("ban_current") and current_wp is not None:
             await self.handle_vote(-1, cleaned)
         elif curated.get("favorite_current") and current_wp is not None:
-            self.db.record_upvote(current_wp["id"], theme["id"], solar_state.phase, cleaned)
+            await self.handle_vote(1, cleaned)
 
         if theme["kind"] != "favorites":
             base_taste = {} if curated.get("reset_filters") else dict(taste)

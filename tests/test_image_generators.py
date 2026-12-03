@@ -12,7 +12,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -20,12 +20,29 @@ from PIL import Image
 
 from aura.ai_image import (
     LOCAL_MODEL_FILES,
+    LOCAL_MODELS,
     generate_ai_wallpaper_detailed,
     generation_size,
     is_on_ac_power,
     local_generation_command,
+    local_idle_reason,
+    local_model_ram_gb,
     local_model_status,
 )
+from aura.config import VALID_LOCAL_AI_MODELS, AuraConfig
+
+# The machine running the tests may be busy: make the idle check see a quiet computer.
+_QUIET = [
+    patch("aura.ai_image._cpu_busy_fraction", new=AsyncMock(return_value=0.02)),
+    patch("aura.ai_image._mem_available_gb", new=MagicMock(return_value=64.0)),
+    patch("aura.ai_image.os.getloadavg", new=MagicMock(return_value=(0.1, 0.1, 0.1))),
+]
+
+
+def _quiet(cls):  # noqa: ANN001, ANN202
+    for p in _QUIET:
+        cls = p(cls)
+    return cls
 from aura.daemon import AuraDaemon
 from aura.db import AuraDB
 from aura.paths import get_paths
@@ -141,6 +158,7 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--llm") + 1], str(models / LOCAL_MODEL_FILES["llm"]))
 
 
+@_quiet
 @patch("aura.ai_image._gpu_busy", new=AsyncMock(return_value=False))
 class TestProviderChain(unittest.TestCase):
     def _run(self, coro):  # noqa: ANN001
@@ -253,6 +271,7 @@ class TestProviderChain(unittest.TestCase):
         self._run(go())
 
 
+@_quiet
 class TestGpuBusy(unittest.TestCase):
     def test_local_waits_while_gpu_is_busy(self) -> None:
         async def go() -> None:
@@ -271,6 +290,82 @@ class TestGpuBusy(unittest.TestCase):
                         )
                 self.assertIsNone(res.image)
                 self.assertIn("GPU is busy", res.error)
+
+        asyncio.run(go())
+
+
+def _install(models: Path, key: str) -> None:
+    models.mkdir(parents=True, exist_ok=True)
+    for name in LOCAL_MODELS[key].files.values():
+        (models / name).write_bytes(b"x" * 1000)
+
+
+class TestLocalModelChoice(unittest.TestCase):
+    def test_registry_matches_config_choices(self) -> None:
+        self.assertEqual(set(LOCAL_MODELS), set(VALID_LOCAL_AI_MODELS))
+        self.assertEqual(AuraConfig(local_ai_model="KREA2-turbo").normalize().local_ai_model, "krea2-turbo")
+        self.assertEqual(AuraConfig(local_ai_model="flux9000").normalize().local_ai_model, "z-image-turbo")
+        self.assertEqual(AuraConfig(ai_imagination="Often").normalize().ai_imagination, "often")
+        self.assertEqual(AuraConfig(ai_imagination="wild").normalize().ai_imagination, "sometimes")
+
+    def test_heavy_model_command_and_ram_need(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp) / "models"
+            _install(models, "ernie-image-turbo")
+            binary = _fake_sd_cli(Path(tmp) / "bin" / "sd-cli")
+            self.assertTrue(local_model_status(models, binary, "ernie-image-turbo")["installed"])
+            self.assertFalse(local_model_status(models, binary, "krea2-turbo")["installed"])
+            cmd = local_generation_command(
+                binary, models, "a lake", Path(tmp) / "o.png", 1792, 1120, 7, "ernie-image-turbo"
+            )
+            files = LOCAL_MODELS["ernie-image-turbo"].files
+            self.assertEqual(cmd[cmd.index("--diffusion-model") + 1], str(models / files["diffusion"]))
+            self.assertEqual(cmd[cmd.index("--vae") + 1], str(models / files["vae"]))
+            # three 1000-byte files: nearly nothing, plus the 2 GB headroom
+            self.assertEqual(local_model_ram_gb(models, "ernie-image-turbo"), 2.0)
+
+    def test_idle_reasons(self) -> None:
+        async def go() -> None:
+            with patch("aura.ai_image.os.getloadavg", return_value=(0.1, 0.1, 0.1)), patch(
+                "aura.ai_image._gpu_busy", new=AsyncMock(return_value=False)
+            ):
+                with patch("aura.ai_image._cpu_busy_fraction", new=AsyncMock(return_value=0.6)):
+                    self.assertIn("CPU is busy", await local_idle_reason(4.0) or "")
+                with patch("aura.ai_image._cpu_busy_fraction", new=AsyncMock(return_value=0.05)):
+                    with patch("aura.ai_image._mem_available_gb", return_value=9.0):
+                        self.assertIn("RAM", await local_idle_reason(18.0) or "")
+                        self.assertIsNone(await local_idle_reason(8.0))
+            with patch("aura.ai_image.os.getloadavg", return_value=(64.0, 64.0, 64.0)):
+                self.assertIn("busy", await local_idle_reason(1.0) or "")
+
+        asyncio.run(go())
+
+
+@_quiet
+@patch("aura.ai_image._gpu_busy", new=AsyncMock(return_value=False))
+class TestLocalModelFallback(unittest.TestCase):
+    def test_missing_heavy_model_uses_light_and_busy_computer_waits(self) -> None:
+        async def go() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                models = root / "models"
+                _install(models, "z-image-turbo")
+                binary = _fake_sd_cli(root / "bin" / "sd-cli")
+                async with aiohttp.ClientSession() as sess:
+                    res = await generate_ai_wallpaper_detailed(
+                        sess, prompt="x", cache_dir=root / "cache", local_sd_binary=binary,
+                        local_model_dir=models, power_dir=_power_tree(root / "ps", "1"),
+                        local_model_key="krea2-turbo",
+                    )
+                    self.assertIsNotNone(res.image, res.error)
+                    self.assertEqual(res.image.model, "z-image-turbo")
+                    with patch("aura.ai_image._cpu_busy_fraction", new=AsyncMock(return_value=0.9)):
+                        busy = await generate_ai_wallpaper_detailed(
+                            sess, prompt="x", cache_dir=root / "cache", local_sd_binary=binary,
+                            local_model_dir=models, power_dir=_power_tree(root / "ps2", "1"),
+                        )
+                    self.assertIsNone(busy.image)
+                    self.assertIn("CPU is busy", busy.error)
 
         asyncio.run(go())
 

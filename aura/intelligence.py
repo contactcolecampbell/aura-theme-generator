@@ -349,6 +349,39 @@ def remove_steer_deterministic(
     }
 
 
+_INSTEAD_RE = re.compile(r"\s*,?\s*\b(?:instead of|rather than)\b\s*", re.IGNORECASE)
+_WISH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:focus(?:\s+more)?\s+on|more(?:\s+of)?|prefer|i\s+(?:want|prefer)|"
+    r"show\s+me|go\s+for)\b\s*",
+    re.IGNORECASE,
+)
+_UNWISH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:less|fewer|no\s+more|avoid|stop\s+showing|don'?t\s+show)\b\s*",
+    re.IGNORECASE,
+)
+
+
+def note_wishes(reason: str, vote: int) -> list[tuple[str, int]]:
+    """Split a "Why?" note into (text, +1 wanted / -1 unwanted) parts.
+
+    A note says what the user wants whatever the vote: "focus more on tight alleys instead of
+    wide panoramas" on a Never show wants tight alleys and not wide panoramas. A plain note
+    ("too cluttered") follows the vote.
+    """
+    text = " ".join(str(reason or "").split())
+    if not text:
+        return []
+    parts = _INSTEAD_RE.split(text, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip(" ,.") and parts[1].strip(" ,."):
+        wanted = _WISH_RE.sub("", parts[0]).strip(" ,.")
+        return [(wanted or parts[0].strip(" ,."), 1), (parts[1].strip(" ,."), -1)]
+    if _WISH_RE.match(text) and _WISH_RE.sub("", text).strip(" ,."):
+        return [(_WISH_RE.sub("", text).strip(" ,."), 1)]
+    if _UNWISH_RE.match(text) and _UNWISH_RE.sub("", text).strip(" ,."):
+        return [(_UNWISH_RE.sub("", text).strip(" ,."), -1)]
+    return [(text, 1 if vote > 0 else -1)]
+
+
 def distill_taste_profile_deterministic(
     existing_profile: dict[str, Any] | None,
     feedback_events: list[dict[str, Any]],
@@ -364,24 +397,22 @@ def distill_taste_profile_deterministic(
         vote = int(ev.get("vote") or 0)
         reason = str(ev.get("reason_text") or "").strip()
         tags = [str(t).lower().strip() for t in (ev.get("tags") or []) if str(t).strip()]
-        reason_kws = extract_keywords(reason, limit=6)
 
-        if vote > 0:
-            if reason:
-                likes_counter[reason[:80]] += 1
-            for kw in reason_kws:
-                boost_counter[kw] += 2
+        for part, wanted in note_wishes(reason, vote) if vote else []:
+            kws = extract_keywords(part, limit=6)
+            if wanted > 0:
+                likes_counter[part[:80]] += 1
+                for kw in kws:
+                    boost_counter[kw] += 2
+            else:
+                dislikes_counter[part[:80]] += 1
+                for kw in kws:
+                    avoid_counter[kw] += 2
+        tag_counter = boost_counter if vote > 0 else avoid_counter if vote < 0 else None
+        if tag_counter is not None:
             for tag in tags[:4]:
                 if tag not in _STOPWORDS and len(tag) >= 3:
-                    boost_counter[tag] += 1
-        elif vote < 0:
-            if reason:
-                dislikes_counter[reason[:80]] += 1
-            for kw in reason_kws:
-                avoid_counter[kw] += 2
-            for tag in tags[:4]:
-                if tag not in _STOPWORDS and len(tag) >= 3:
-                    avoid_counter[tag] += 1
+                    tag_counter[tag] += 1
 
     # Resolve conflicts cleanly (prefer avoid if strongly downvoted)
     boost_tags = [
@@ -554,6 +585,9 @@ async def distill_taste_profile_ollama(
     ]
     system_prompt = (
         "Distill wallpaper feedback into compact JSON separating concrete visual subjects from aesthetic criteria. "
+        "A note says what the user wants whatever the vote: 'focus on narrow alleys instead of wide panoramas' "
+        "on a dislike means they WANT narrow alleys, so put wishes in likes/subject_boosts and only the unwanted "
+        "part in dislikes/avoid lists. "
         'Return JSON with keys "likes", "dislikes", "boost_tags", "avoid_tags", '
         '"aesthetic_rubric", "subject_boosts", "avoid_subjects" (arrays of short strings, max 8 each).'
     )
