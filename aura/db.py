@@ -908,6 +908,39 @@ class AuraDB:
             )
         return wp
 
+    def undo_downvote(
+        self,
+        wallpaper_id: int,
+        *,
+        status: str | None,
+        local_path: str | None,
+        favorite_path: str | None,
+    ) -> bool:
+        """Reverse record_downvote(): restore the row, lift its hash ban and drop the vote."""
+        restored_status = status if status in ("queued", "shown", "favorite") else "shown"
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE wallpapers SET status = ?, local_path = ?, favorite_path = ?
+                WHERE id = ? AND status = 'banned'
+                """,
+                (restored_status, local_path, favorite_path, wallpaper_id),
+            )
+            if not cur.rowcount:
+                return False
+            self.conn.execute("DELETE FROM banned_phashes WHERE wallpaper_id = ?", (wallpaper_id,))
+            self.conn.execute(
+                """
+                DELETE FROM feedback_events WHERE id = (
+                    SELECT id FROM feedback_events
+                    WHERE wallpaper_id = ? AND vote = -1
+                    ORDER BY created_at DESC, id DESC LIMIT 1
+                )
+                """,
+                (wallpaper_id,),
+            )
+        return True
+
     # ---- Query helpers for recommender & UI ----
 
     def clear_theme_queue(self, theme_id: int) -> int:

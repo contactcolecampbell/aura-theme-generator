@@ -67,6 +67,11 @@ DBUS_NAME = "io.aura.Daemon"
 DBUS_PATH = "/io/aura/Daemon"
 DBUS_IFACE = "io.aura.Daemon"
 
+# "Never show" can be undone for this long (the applet shows its Undo bar for the same time).
+UNDO_BAN_SECONDS = 10.0
+# Extra time the daemon keeps the files so a click at the last moment still works.
+_UNDO_BAN_GRACE_SECONDS = 5.0
+
 _AI_GEN_REQUEST_RE = re.compile(
     r"\b(?:ai[- ]?(?:generated?|image|wallpaper|art|pick)s?|generate\b.{0,30}\b(?:image|wallpaper|picture|scene|one)|create\b.{0,30}\b(?:image|wallpaper|art)|imagine)\b",
     re.IGNORECASE,
@@ -263,6 +268,8 @@ class AuraDaemon:
         self._theme_transition_task: asyncio.Task[Any] | None = None
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # Last "Never show" that can still be undone (files are parked in pending-delete/ meanwhile).
+        self._pending_ban: dict[str, Any] | None = None
 
     def _clear_ai_error_state(self) -> None:
         self._ai_backoff_until = 0.0
@@ -458,6 +465,14 @@ class AuraDaemon:
             self.emit_state_changed()
             return web.json_response({"ok": ok, "state": self.build_state_payload()})
 
+        async def handle_undo_ban_http(request: web.Request) -> web.Response:
+            data = await request.json()
+            try:
+                wp_id = int(data.get("id", 0))
+            except (TypeError, ValueError):
+                wp_id = 0
+            return web.json_response(await self.handle_undo_ban(wp_id))
+
         async def handle_solar_http(request: web.Request) -> web.Response:
             data = await request.json()
             return web.json_response(
@@ -564,6 +579,7 @@ class AuraDaemon:
         app.router.add_get("/api/state", handle_state)
         app.router.add_post("/api/next", handle_next)
         app.router.add_post("/api/vote", handle_vote_http)
+        app.router.add_post("/api/undo_ban", handle_undo_ban_http)
         app.router.add_post("/api/theme", handle_theme_http)
         app.router.add_post("/api/steer", handle_steer_http)
         app.router.add_post("/api/clear_steer", handle_clear_steer_http)
@@ -600,6 +616,8 @@ class AuraDaemon:
     # ---- Startup & Lifecycle ----
 
     async def start(self) -> None:
+        # Files parked for Undo by a previous run were never restored, so finish deleting them.
+        shutil.rmtree(self._pending_delete_dir(), ignore_errors=True)
         connector = aiohttp.TCPConnector(limit=12)
         self.session = aiohttp.ClientSession(connector=connector)
         await self.solar.start()
@@ -666,6 +684,7 @@ class AuraDaemon:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._finalize_pending_ban()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -2008,15 +2027,93 @@ class AuraDaemon:
                 "state": self.build_state_payload(),
             }
 
-        # Thumbs Down -> Permanent ban + immediate file deletion + fade to next!
-        old_paths = [wp.get("local_path"), wp.get("favorite_path")]
+        # Never show -> permanent ban + fade to the next one. The files are parked for a few
+        # seconds so the applet can offer Undo, and deleted once that window closes.
+        self._finalize_pending_ban()  # an earlier ban can no longer be undone
         self.db.record_downvote(wp["id"], theme["id"], solar_state.phase, reason=reason)
-        for raw_p in old_paths:
-            if raw_p:
-                Path(raw_p).unlink(missing_ok=True)
+        pending = {
+            "wallpaper_id": int(wp["id"]),
+            "status": wp.get("status"),
+            "local_path": wp.get("local_path"),
+            "favorite_path": wp.get("favorite_path"),
+            "theme_id": theme["id"],
+            "reason": reason,
+            "files": self._park_files(int(wp["id"]), [wp.get("local_path"), wp.get("favorite_path")]),
+            "expires_at": time.time() + UNDO_BAN_SECONDS + _UNDO_BAN_GRACE_SECONDS,
+        }
+        self._pending_ban = pending
+        self._spawn_bg(self._expire_pending_ban(pending))
         self._update_taste_after_vote(theme, reason)
         next_res = await self.rotate_now(skipped_early=True)
-        return {"ok": True, "vote": -1, "banned_id": wp["id"], **next_res}
+        return {
+            "ok": True,
+            "vote": -1,
+            "banned_id": wp["id"],
+            "undo_seconds": UNDO_BAN_SECONDS,
+            **next_res,
+        }
+
+    # ---- "Never show" Undo ----
+
+    def _pending_delete_dir(self) -> Path:
+        return self.paths.data_dir / "pending-delete"
+
+    def _park_files(self, wallpaper_id: int, raw_paths: list[str | None]) -> list[tuple[str, str]]:
+        """Move a banned wallpaper's files aside; returns (original, parked) pairs."""
+        parked: list[tuple[str, str]] = []
+        for raw_p in dict.fromkeys(p for p in raw_paths if p):
+            src = Path(raw_p)
+            if not src.exists():
+                continue
+            dest = self._pending_delete_dir() / f"{wallpaper_id}-{len(parked)}-{src.name}"
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dest))
+                parked.append((str(src), str(dest)))
+            except OSError:
+                src.unlink(missing_ok=True)  # cannot park it: delete now, as before
+        return parked
+
+    def _finalize_pending_ban(self) -> None:
+        """Make the last ban permanent: delete its parked files."""
+        pending, self._pending_ban = self._pending_ban, None
+        if pending:
+            for _original, parked in pending["files"]:
+                Path(parked).unlink(missing_ok=True)
+
+    async def _expire_pending_ban(self, pending: dict[str, Any]) -> None:
+        await asyncio.sleep(max(0.0, pending["expires_at"] - time.time()))
+        if self._pending_ban is pending:
+            self._finalize_pending_ban()
+
+    async def handle_undo_ban(self, wallpaper_id: int) -> dict[str, Any]:
+        """Reverse the last "Never show" while its Undo window is open and show it again."""
+        pending = self._pending_ban
+        if (
+            pending is None
+            or pending["wallpaper_id"] != int(wallpaper_id)
+            or time.time() > pending["expires_at"]
+        ):
+            return {"ok": False, "error": "Too late to undo.", "state": self.build_state_payload()}
+        self._pending_ban = None
+        restored: set[str] = set()
+        for original, parked in pending["files"]:
+            try:
+                Path(original).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(parked, original)
+                restored.add(original)
+            except OSError:
+                LOG.warning("Undo could not restore %s", original)
+        self.db.undo_downvote(
+            int(wallpaper_id),
+            status=pending["status"],
+            local_path=pending["local_path"] if pending["local_path"] in restored else None,
+            favorite_path=pending["favorite_path"] if pending["favorite_path"] in restored else None,
+        )
+        theme = self.db.get_theme(pending["theme_id"]) or self.db.get_active_theme()
+        self._update_taste_after_vote(theme, pending["reason"])
+        res = await self.apply_wallpaper_by_id(int(wallpaper_id))
+        return {**res, "undone": int(wallpaper_id)}
 
     def _update_taste_after_vote(self, theme: dict[str, Any], reason: str) -> None:
         if theme["kind"] == "custom":
