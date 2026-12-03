@@ -5,11 +5,12 @@
 #   scripts/setup-local-model.sh [MODEL...] --check   only report what is installed
 #
 # MODEL is one of:
-#   z-image-turbo      the light model (Apache-2.0), ~7.9 GB, about 35 s per wallpaper
-#   krea2-turbo        heavier: Krea 2 Turbo Q6_K + Qwen3-VL 4B + Wan 2.1 VAE, ~15 GB
-#                      (Krea 2 Community License: personal use)
-#   ernie-image-turbo  heavier: ERNIE-Image-Turbo Q8_0 + Ministral 3 3B + FLUX.2 VAE, ~12.7 GB
-#                      (Apache-2.0)
+#   z-image-turbo      the light model (Apache-2.0), ~7.9 GB, about 42 s per wallpaper
+#   krea2-turbo        heavier: Krea 2 Turbo Q6_K + Qwen3-VL 4B + Wan 2.1 VAE, ~15 GB, about 84 s
+#                      (Krea 2 Community License: free under US$1M yearly revenue; asks for
+#                      content filtering and its Acceptable Use Policy)
+#   ernie-image-turbo  heavier: ERNIE-Image-Turbo Q8_0 + Ministral 3 3B + FLUX.2 VAE, ~12.7 GB,
+#                      about 58 s (Apache-2.0)
 # Pick the model in Configure Aura Wallpaper… → General → Local model.
 #
 # Model files are not backed up (they can be downloaded again). The sd-cli binary is built from

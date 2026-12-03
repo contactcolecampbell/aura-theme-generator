@@ -22,11 +22,15 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
    (Configure → API Keys → Image generation).
 3. **A local model** through stable-diffusion.cpp on the GPU, **only while plugged in and the computer is
    mostly idle**: 1-minute load under 35 % of the cores, CPU under 30 % over a 1 s sample, GPU under 25 %,
-   and enough free RAM for the model's weights (they are offloaded to RAM on the 8 GB GPU). Pick it in
-   Configure → General → **Local model** or with `aura ai model <key>`:
-   - `z-image-turbo` (default, lighter): Z-Image Turbo Q6_K, Apache-2.0, ~35 s per wallpaper, ~11 GB RAM free.
-   - `krea2-turbo` (heavier): Krea 2 Turbo Q6_K with Qwen3-VL 4B, Krea 2 Community License, ~19 GB RAM free.
-   - `ernie-image-turbo` (heavier): ERNIE-Image-Turbo Q8_0 with Ministral 3 3B, Apache-2.0, ~16 GB RAM free.
+   and enough free RAM for the model (weights are offloaded to RAM on the 8 GB GPU). Times and RAM below were
+   measured at 1792×1120 on the RTX 5070 Laptop; the RAM need is the measured use plus 2 GB headroom. Pick it
+   in Configure → General → **Local model** or with `aura ai model <key>`:
+   - `z-image-turbo` (default, lighter): Z-Image Turbo Q6_K, Apache-2.0, ~42 s per wallpaper, 8.5 GB RAM free.
+   - `krea2-turbo` (heavier): Krea 2 Turbo Q6_K with Qwen3-VL 4B, ~84 s, 14.5 GB RAM free. Krea 2 Community
+     License: free for personal use and under US$1M yearly revenue; asks for content filtering and its
+     Acceptable Use Policy.
+   - `ernie-image-turbo` (heavier): ERNIE-Image-Turbo Q8_0 with Ministral 3 3B, Apache-2.0, ~58 s,
+     12.5 GB RAM free.
    `scripts/setup-local-model.sh <key>` downloads and checksums a model into `~/.local/share/aura/local-model/`
    (`bin/sd-cli` is built with CUDA, see the script). A heavy model that is not downloaded falls back to
    Z-Image Turbo.

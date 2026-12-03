@@ -86,9 +86,12 @@ class LocalModel:
     label: str
     weight: str  # "light" or "heavy"
     files: dict[str, str]  # role ("diffusion", "llm", "vae") -> file name
+    # RAM one 1792x1120 render takes: the largest drop in MemAvailable over 5 renders on an
+    # RTX 5070 Laptop (8 GB) with --offload-to-cpu, rounded up to 0.5 GB (2026-12-03 bake-off).
+    ram_gb: float
     steps: int = 8
     cfg_scale: float = 1.0
-    timeout_s: float = 900.0
+    timeout_s: float = 900.0  # measured renders take 42-85 s
 
 
 # Local fallback models (scripts/setup-local-model.sh downloads them). Z-Image Turbo is the light
@@ -103,6 +106,7 @@ LOCAL_MODELS: dict[str, LocalModel] = {
             "llm": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
             "vae": "z_image_turbo_vae.safetensors",
         },
+        ram_gb=6.5,  # measured 6.2 GB, 42 s
     ),
     "krea2-turbo": LocalModel(
         key="krea2-turbo",
@@ -113,7 +117,7 @@ LOCAL_MODELS: dict[str, LocalModel] = {
             "llm": "Qwen3VL-4B-Instruct-Q8_0.gguf",
             "vae": "wan_2.1_vae.safetensors",
         },
-        timeout_s=1800.0,
+        ram_gb=12.5,  # measured 12.4 GB, 84 s
     ),
     "ernie-image-turbo": LocalModel(
         key="ernie-image-turbo",
@@ -124,9 +128,11 @@ LOCAL_MODELS: dict[str, LocalModel] = {
             "llm": "Ministral-3-3B-Instruct-2512-Q8_0.gguf",
             "vae": "flux2-vae.safetensors",
         },
-        timeout_s=1800.0,
+        ram_gb=10.5,  # measured 10.1 GB, 58 s
     ),
 }
+# Free RAM kept for the rest of the desktop while a render runs.
+RAM_HEADROOM_GB = 2.0
 DEFAULT_LOCAL_MODEL = "z-image-turbo"
 LOCAL_MODEL_NAME = DEFAULT_LOCAL_MODEL
 LOCAL_MODEL_FILES = LOCAL_MODELS[DEFAULT_LOCAL_MODEL].files
@@ -187,15 +193,9 @@ def local_model_status(
     }
 
 
-def local_model_ram_gb(model_dir: Path, model_key: str = DEFAULT_LOCAL_MODEL) -> float:
-    """Free RAM a generation needs: the model files (weights are offloaded to RAM) plus headroom."""
-    total = 0
-    for name in local_model(model_key).files.values():
-        try:
-            total += (model_dir / name).stat().st_size
-        except OSError:
-            continue
-    return round(total / 1e9 * 1.1 + 2.0, 1)
+def local_model_ram_gb(model_key: str = DEFAULT_LOCAL_MODEL) -> float:
+    """Free RAM a generation needs: the model's measured use plus headroom for the desktop."""
+    return round(local_model(model_key).ram_gb + RAM_HEADROOM_GB, 1)
 
 
 def _mem_available_gb(meminfo: Path = Path("/proc/meminfo")) -> float | None:
@@ -839,7 +839,7 @@ async def _generate_via_local(
     if not status["installed"]:
         return GenerationResult(image=None, error="not installed (" + ", ".join(status["missing"]) + ")")
     model = local_model(model_key)
-    busy = await local_idle_reason(local_model_ram_gb(model_dir, model.key))
+    busy = await local_idle_reason(local_model_ram_gb(model.key))
     if busy:
         return GenerationResult(image=None, error=busy)
     timeout_s = timeout_s or model.timeout_s

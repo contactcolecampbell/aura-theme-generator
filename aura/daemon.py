@@ -973,7 +973,7 @@ class AuraDaemon:
                     "label": model.label,
                     "weight": model.weight,
                     "installed": bool(st["installed"]),
-                    "ram_gb": local_model_ram_gb(model_dir, key) if st["installed"] else None,
+                    "ram_gb": local_model_ram_gb(key) if st["installed"] else None,
                 }
             )
         return {

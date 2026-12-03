@@ -321,8 +321,10 @@ class TestLocalModelChoice(unittest.TestCase):
             files = LOCAL_MODELS["ernie-image-turbo"].files
             self.assertEqual(cmd[cmd.index("--diffusion-model") + 1], str(models / files["diffusion"]))
             self.assertEqual(cmd[cmd.index("--vae") + 1], str(models / files["vae"]))
-            # three 1000-byte files: nearly nothing, plus the 2 GB headroom
-            self.assertEqual(local_model_ram_gb(models, "ernie-image-turbo"), 2.0)
+            # the measured use plus 2 GB headroom; the heavier the model, the more it needs
+            self.assertEqual(local_model_ram_gb("ernie-image-turbo"), 12.5)
+            needs = [local_model_ram_gb(key) for key in ("z-image-turbo", "ernie-image-turbo", "krea2-turbo")]
+            self.assertEqual(needs, sorted(needs))
 
     def test_idle_reasons(self) -> None:
         async def go() -> None:
