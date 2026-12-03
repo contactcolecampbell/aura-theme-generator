@@ -1,10 +1,13 @@
 /*
     Aura settings as a standard Plasma "Configure…" page (right-click → Configure Aura Wallpaper…).
-    Settings live in aurad, so the page reads /api/config on open and posts it back on Apply.
+    Settings live in aurad, so the page reads /api/config on open and posts it back on Apply / OK.
+    Plasma's dialog enables Apply (and asks before closing) while `unsavedChanges` is true.
     SPDX-License-Identifier: GPL-2.0-or-later
 */
+import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
@@ -12,7 +15,11 @@ import org.kde.kcmutils as KCM
 KCM.SimpleKCM {
     id: page
 
-    readonly property string apiBase: "http://127.0.0.1:49731"
+    property string apiBase: "http://127.0.0.1:49731"
+    // The settings as last loaded from or saved to aurad (JSON); "" until the first load.
+    property string savedState: ""
+    readonly property bool unsavedChanges: savedState !== "" && JSON.stringify(currentSettings()) !== savedState
+    property string saveError: ""
     readonly property var providerIds: ["gemini", "anthropic", "openai", "ollama", "auto"]
     readonly property var imaginationIds: ["never", "sometimes", "often"]
     property var imageStatus: ({}) // local generator status from aurad
@@ -29,6 +36,73 @@ KCM.SimpleKCM {
         }));
     }
 
+    // An editable SpinBox only updates `value` when editing ends: read what is typed right now.
+    function typedValue(spin) {
+        const input = spin.contentItem;
+        if (input && input.activeFocus && input.text !== undefined) {
+            const v = spin.valueFromText(input.text, spin.locale);
+            if (!isNaN(v)) {
+                return Math.max(spin.from, Math.min(spin.to, v));
+            }
+        }
+        return spin.value;
+    }
+
+    function currentSettings() {
+        const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+        return {
+            interval_minutes: typedValue(intervalSpin),
+            fade_duration_ms: typedValue(fadeSpin),
+            local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
+            smooth_theme_transition: smoothThemeCheck.checked,
+            sync_gtk4_accent: gtk4Check.checked,
+            sync_konsole: konsoleCheck.checked,
+            sync_alacritty: alacrittyCheck.checked,
+            llm_provider: providerIds[providerCombo.currentIndex] || "gemini",
+            ollama_enabled: ollamaCheck.checked,
+            vision_vetting_enabled: visionCheck.checked,
+            ai_wallpapers_enabled: aiWallpapersCheck.checked,
+            ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
+            local_ai_enabled: localAiCheck.checked,
+            local_ai_model: page.localModelKey
+        };
+    }
+
+    function addFolder(url) {
+        const home = String(StandardPaths.writableLocation(StandardPaths.HomeLocation)).replace(/^file:\/\//, "");
+        let path = decodeURIComponent(String(url).replace(/^file:\/\//, ""));
+        if (home && (path === home || path.startsWith(home + "/"))) {
+            path = "~" + path.slice(home.length);
+        }
+        const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+        if (dirs.indexOf(path) < 0) {
+            dirs.push(path);
+        }
+        localDirsField.text = dirs.join(", ");
+    }
+
+    function applyConfig(cfg) {
+        if (cfg.interval_minutes !== undefined) {
+            intervalSpin.value = Number(cfg.interval_minutes);
+        }
+        if (cfg.fade_duration_ms !== undefined) {
+            fadeSpin.value = Number(cfg.fade_duration_ms);
+        }
+        localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
+        smoothThemeCheck.checked = cfg.smooth_theme_transition !== false;
+        gtk4Check.checked = cfg.sync_gtk4_accent !== false;
+        konsoleCheck.checked = !!cfg.sync_konsole;
+        alacrittyCheck.checked = !!cfg.sync_alacritty;
+        const idx = providerIds.indexOf(String(cfg.llm_provider || "gemini").toLowerCase());
+        providerCombo.currentIndex = Math.max(0, idx);
+        ollamaCheck.checked = cfg.ollama_enabled !== false;
+        visionCheck.checked = cfg.vision_vetting_enabled !== false;
+        aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
+        localAiCheck.checked = cfg.local_ai_enabled !== false;
+        page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
+        imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
+    }
+
     function load() {
         const xhr = new XMLHttpRequest();
         xhr.open("GET", apiBase + "/api/config");
@@ -36,26 +110,8 @@ KCM.SimpleKCM {
             if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) {
                 return;
             }
-            const cfg = JSON.parse(xhr.responseText) || {};
-            if (cfg.interval_minutes !== undefined) {
-                intervalSpin.value = Number(cfg.interval_minutes);
-            }
-            if (cfg.fade_duration_ms !== undefined) {
-                fadeSpin.value = Number(cfg.fade_duration_ms);
-            }
-            localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
-            smoothThemeCheck.checked = cfg.smooth_theme_transition !== false;
-            gtk4Check.checked = cfg.sync_gtk4_accent !== false;
-            konsoleCheck.checked = !!cfg.sync_konsole;
-            alacrittyCheck.checked = !!cfg.sync_alacritty;
-            const idx = providerIds.indexOf(String(cfg.llm_provider || "gemini").toLowerCase());
-            providerCombo.currentIndex = Math.max(0, idx);
-            ollamaCheck.checked = cfg.ollama_enabled !== false;
-            visionCheck.checked = cfg.vision_vetting_enabled !== false;
-            aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
-            localAiCheck.checked = cfg.local_ai_enabled !== false;
-            page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
-            imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
+            page.applyConfig(JSON.parse(xhr.responseText) || {});
+            page.savedState = JSON.stringify(page.currentSettings());
         };
         xhr.send();
 
@@ -69,33 +125,57 @@ KCM.SimpleKCM {
         status.send();
     }
 
-    // Plasma's configure dialog calls this on Apply / OK.
+    // Plasma's configure dialog calls this on Apply / OK. The page counts as saved at once; if aurad
+    // refuses or is not running, the changes count as unsaved again (Apply re-enables) with the error.
     function saveConfig() {
-        const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+        const settings = currentSettings();
+        intervalSpin.value = settings.interval_minutes; // commit numbers still being typed
+        fadeSpin.value = settings.fade_duration_ms;
+        const previous = page.savedState;
+        page.savedState = JSON.stringify(settings);
+        page.saveError = "";
         const xhr = new XMLHttpRequest();
         xhr.open("POST", apiBase + "/api/config");
         xhr.setRequestHeader("Content-Type", "application/json");
-        xhr.send(JSON.stringify({
-            interval_minutes: intervalSpin.value,
-            fade_duration_ms: fadeSpin.value,
-            local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
-            smooth_theme_transition: smoothThemeCheck.checked,
-            sync_gtk4_accent: gtk4Check.checked,
-            sync_konsole: konsoleCheck.checked,
-            sync_alacritty: alacrittyCheck.checked,
-            llm_provider: providerIds[providerCombo.currentIndex] || "gemini",
-            ollama_enabled: ollamaCheck.checked,
-            vision_vetting_enabled: visionCheck.checked,
-            ai_wallpapers_enabled: aiWallpapersCheck.checked,
-            ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
-            local_ai_enabled: localAiCheck.checked,
-            local_ai_model: page.localModelKey
-        }));
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) {
+                return;
+            }
+            try {
+                let res = {};
+                try {
+                    res = JSON.parse(xhr.responseText || "{}") || {};
+                } catch (e) {
+                    res = {};
+                }
+                if (xhr.status !== 200 || !res.ok) {
+                    page.savedState = previous;
+                    page.saveError = res.error || (xhr.status === 0 ? "Aura's service (aurad) is not running."
+                                                                    : "HTTP " + xhr.status);
+                    return;
+                }
+                if (res.config) { // show what aurad kept (it clamps out-of-range values)
+                    page.applyConfig(res.config);
+                    page.savedState = JSON.stringify(page.currentSettings());
+                }
+            } catch (e) {
+                // the dialog was closed (OK) before aurad answered
+            }
+        };
+        xhr.send(JSON.stringify(settings));
     }
 
     Component.onCompleted: load()
 
     Kirigami.FormLayout {
+        Kirigami.InlineMessage {
+            Kirigami.FormData.isSection: true
+            Layout.fillWidth: true
+            visible: page.saveError !== ""
+            type: Kirigami.MessageType.Error
+            text: "Could not save: " + page.saveError
+        }
+
         Kirigami.Separator {
             Kirigami.FormData.isSection: true
             Kirigami.FormData.label: "Rotation"
@@ -134,6 +214,13 @@ KCM.SimpleKCM {
             QQC2.Button {
                 icon.name: "document-open-folder"
                 text: "Add…"
+                onClicked: folderDialog.open()
+            }
+            Dialogs.FolderDialog {
+                id: folderDialog
+                title: "Add a Wallpaper Folder"
+                currentFolder: StandardPaths.writableLocation(StandardPaths.PicturesLocation)
+                onAccepted: page.addFolder(selectedFolder)
             }
         }
 

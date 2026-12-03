@@ -1,6 +1,8 @@
 /*
     Aura API keys as a standard Plasma "Configure…" page. Keys are written to KWallet by aurad;
     this page only shows whether each one is saved and lets you add, replace or remove it.
+    A key typed but not saved with its row's Save button counts as an unsaved change, so Plasma's
+    Apply / OK save it too (and closing the dialog asks first).
     SPDX-License-Identifier: GPL-2.0-or-later
 */
 import QtQuick
@@ -12,10 +14,20 @@ import org.kde.kcmutils as KCM
 KCM.SimpleKCM {
     id: page
 
-    readonly property string apiBase: "http://127.0.0.1:49731"
+    property string apiBase: "http://127.0.0.1:49731"
     property var llmKeys: ({})
     property var providers: []
     property var imageStatus: ({}) // Cloudflare / local generator status from aurad
+    property int pendingEdits: 0 // rows with a key typed but not saved yet
+    readonly property bool unsavedChanges: pendingEdits > 0
+    property string requestError: ""
+
+    signal commitAll()
+
+    // Plasma's configure dialog calls this on Apply / OK.
+    function saveConfig() {
+        page.commitAll();
+    }
 
     readonly property var services: [
         {id: "gemini", name: "Gemini", llm: true},
@@ -34,21 +46,41 @@ KCM.SimpleKCM {
             xhr.setRequestHeader("Content-Type", "application/json");
         }
         xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status < 200 || xhr.status >= 300) {
+            if (xhr.readyState !== XMLHttpRequest.DONE) {
                 return;
             }
-            const res = JSON.parse(xhr.responseText || "{}");
-            if (res.llm && res.llm.llm_keys) {
-                page.llmKeys = res.llm.llm_keys;
-            }
-            if (res.providers) {
-                page.providers = res.providers;
-            }
-            if (res.image) {
-                page.imageStatus = res.image;
-            }
-            if (done) {
-                done(res);
+            try {
+                let res = {};
+                try {
+                    res = JSON.parse(xhr.responseText || "{}") || {};
+                } catch (e) {
+                    res = {};
+                }
+                if (xhr.status === 0) {
+                    page.requestError = "Aura's service (aurad) is not running, so keys cannot be read or saved.";
+                    return;
+                }
+                const httpOk = xhr.status >= 200 && xhr.status < 300;
+                if (!httpOk) {
+                    page.requestError = "Aura could not do that: " + (res.error || "HTTP " + xhr.status);
+                } else if (res.ok === false) {
+                    page.requestError = res.error ? "Aura could not do that: " + res.error
+                                                  : "KWallet did not store the key. Is the wallet open?";
+                }
+                if (res.llm && res.llm.llm_keys) {
+                    page.llmKeys = res.llm.llm_keys;
+                }
+                if (res.providers) {
+                    page.providers = res.providers;
+                }
+                if (res.image) {
+                    page.imageStatus = res.image;
+                }
+                if (done && httpOk) {
+                    done(res);
+                }
+            } catch (e) {
+                // the dialog was closed (OK) before aurad answered
             }
         };
         xhr.send(payload ? JSON.stringify(payload) : null);
@@ -70,6 +102,13 @@ KCM.SimpleKCM {
 
     ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            visible: page.requestError !== ""
+            type: Kirigami.MessageType.Error
+            text: page.requestError
+        }
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
@@ -116,11 +155,24 @@ KCM.SimpleKCM {
         property bool editing: false
         property bool confirmRemove: false // removing asks once before it happens
         readonly property bool saved: page.hasKey(modelData)
+        readonly property bool pending: row.editing && keyField.text.trim().length > 0
 
         Kirigami.FormData.label: modelData.name + ":"
         spacing: Kirigami.Units.smallSpacing
 
+        onPendingChanged: page.pendingEdits += pending ? 1 : -1
+
+        Connections {
+            target: page
+            function onCommitAll() {
+                if (row.pending) {
+                    row.commit();
+                }
+            }
+        }
+
         function commit() {
+            page.requestError = "";
             const key = keyField.text.trim();
             if (key.length > 0) {
                 page.request("POST", "/api/key", {provider: row.modelData.id, key: key});
@@ -171,6 +223,7 @@ KCM.SimpleKCM {
                     row.commit();
                 } else if (row.confirmRemove) {
                     row.confirmRemove = false;
+                    page.requestError = "";
                     page.request("POST", "/api/key", {provider: row.modelData.id, key: ""});
                 } else {
                     row.editing = true;
@@ -204,12 +257,26 @@ KCM.SimpleKCM {
         property bool editing: false
         property bool confirmRemove: false
         readonly property bool saved: !!page.imageStatus.cloudflare
+        readonly property bool pending: cf.editing && (tokenField.text.trim().length > 0
+            || accountField.text.trim() !== String(page.imageStatus.cloudflare_account_id || ""))
 
         Kirigami.FormData.label: "Cloudflare Workers AI:"
         Kirigami.FormData.labelAlignment: Qt.AlignTop
         spacing: Kirigami.Units.smallSpacing
 
+        onPendingChanged: page.pendingEdits += pending ? 1 : -1
+
+        Connections {
+            target: page
+            function onCommitAll() {
+                if (cf.pending) {
+                    cf.commit();
+                }
+            }
+        }
+
         function commit() {
+            page.requestError = "";
             const account = accountField.text.trim();
             const token = tokenField.text.trim();
             const saveToken = function() {
@@ -271,6 +338,7 @@ KCM.SimpleKCM {
                         cf.commit();
                     } else if (cf.confirmRemove) {
                         cf.confirmRemove = false;
+                        page.requestError = "";
                         page.request("POST", "/api/key", {provider: "cloudflare", key: ""});
                     } else {
                         cf.editing = true;
@@ -289,6 +357,7 @@ KCM.SimpleKCM {
                 onClicked: {
                     if (cf.editing) {
                         tokenField.text = "";
+                        accountField.text = Qt.binding(() => page.imageStatus.cloudflare_account_id || "");
                         cf.editing = false;
                     } else {
                         cf.confirmRemove = !cf.confirmRemove;
