@@ -8,7 +8,6 @@ dependencies = []
 [project.scripts]
 aurad = "aura.daemon:main"
 aura = "aura.cli:main"
-aura-tray = "aura.tray:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
