@@ -109,6 +109,15 @@ def _safe_filename(source: str, external_id: str, ext: str) -> str:
     return f"{clean_src}_{clean_id[:64]}{ext}"
 
 
+@web.middleware
+async def _bad_json_is_400(request: web.Request, handler: Any) -> web.StreamResponse:
+    """A malformed JSON body is the caller's mistake: answer 400 instead of logging a traceback."""
+    try:
+        return await handler(request)
+    except json.JSONDecodeError as exc:
+        return web.json_response({"ok": False, "error": f"invalid JSON body: {exc}"}, status=400)
+
+
 class AuraDBusInterface(ServiceInterface):
     """Session D-Bus interface exposed by `aurad` at `io.aura.Daemon`."""
 
@@ -435,7 +444,7 @@ class AuraDaemon:
 
     def build_http_app(self) -> web.Application:
         """Build loopback HTTP + WebSocket API for native Plasma tray applet."""
-        app = web.Application()
+        app = web.Application(middlewares=[_bad_json_is_400])
 
         async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             ws = web.WebSocketResponse(heartbeat=30.0)

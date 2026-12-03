@@ -205,6 +205,33 @@ class TestVotesBecomeExamples(unittest.TestCase):
         asyncio.run(go())
 
 
+class TestScenesEndpoint(unittest.TestCase):
+    def test_malformed_json_is_a_400_not_a_crash(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def go() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {
+                    "AURA_CONFIG_DIR": str(Path(tmp) / "cfg"),
+                    "AURA_DATA_DIR": str(Path(tmp) / "data"),
+                    "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
+                    "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+                }
+                with patch.dict(os.environ, env):
+                    daemon = AuraDaemon(get_paths())
+                    async with TestClient(TestServer(daemon.build_http_app())) as client:
+                        resp = await client.post(
+                            "/api/ai/scenes",
+                            data='{"theme": "tokyo-streets", "imaginative": , "count": 1}',
+                            headers={"Content-Type": "application/json"},
+                        )
+                        self.assertEqual(resp.status, 400)
+                        self.assertIn("invalid JSON body", (await resp.json())["error"])
+                    daemon.db.close()
+
+        asyncio.run(go())
+
+
 class TestNoteWishes(unittest.TestCase):
     def test_instead_of_on_a_never_show_is_a_wish(self) -> None:
         note = "focus more on tight streets and alleyways instead of wider more panoramic"
