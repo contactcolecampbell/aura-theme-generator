@@ -27,6 +27,8 @@ PlasmoidItem {
     property string statusNotice: ""
     property string _lastChatThemeSlug: ""
     property int _lastFavCount: -1
+    // Last "Never show" ({id, title}), kept briefly so the popup can offer Undo.
+    property var lastBan: null
 
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
     Plasmoid.icon: "aura-symbolic"
@@ -225,6 +227,35 @@ PlasmoidItem {
         });
     }
 
+    // "Never show": bans everywhere and skips; the daemon keeps the files for the Undo window.
+    function banCurrent(reason) {
+        const wp = auraState ? auraState.current_wallpaper : null;
+        const title = wp && wp.title ? String(wp.title) : "";
+        postApi("/api/vote", {vote: -1, reason: reason || ""}, true, function(res) {
+            if (res && res.banned_id !== undefined) {
+                lastBan = {id: Number(res.banned_id), title: title};
+                undoTimer.interval = Math.round(Number(res.undo_seconds || 10) * 1000);
+                undoTimer.restart();
+            }
+        });
+    }
+
+    function undoBan() {
+        if (!lastBan) {
+            return;
+        }
+        const id = lastBan.id;
+        lastBan = null;
+        undoTimer.stop();
+        postApi("/api/undo_ban", {id: id}, true);
+    }
+
+    Timer {
+        id: undoTimer
+        interval: 10000
+        onTriggered: root.lastBan = null
+    }
+
     onActiveTabChanged: {
         if (activeTab === "chat") {
             fetchChat();
@@ -292,18 +323,18 @@ PlasmoidItem {
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
             text: "Next Wallpaper"
-            icon.name: "go-next"
+            icon.name: "media-skip-forward-symbolic"
             onTriggered: root.postApi("/api/next", {}, true)
         },
         PlasmaCore.Action {
-            text: "Thumbs Up"
-            icon.name: "thumbs-up"
+            text: "Save Wallpaper"
+            icon.name: "starred-symbolic"
             onTriggered: root.postApi("/api/vote", {vote: 1, reason: ""}, false)
         },
         PlasmaCore.Action {
-            text: "Thumbs Down & Skip"
-            icon.name: "thumbs-down"
-            onTriggered: root.postApi("/api/vote", {vote: -1, reason: ""}, true)
+            text: "Never Show Again"
+            icon.name: "view-hidden-symbolic"
+            onTriggered: root.banCurrent("")
         },
         PlasmaCore.Action {
             text: (root.auraState && root.auraState.paused) ? "Resume Rotation" : "Pause 1 Hour"

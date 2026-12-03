@@ -11,8 +11,8 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
   - `discover` (`✦ Discover`): fetches **all-new** wallpapers inspired by your favorites and written feedback, never replaying previously shown or banned images.
   - Custom prompts (e.g., `"skiing"`, `"mountains"`, `"cyberpunk"`, `"dogs"`): expanded into phase-aware queries (optionally enhanced via local Ollama `qwen3.5:9b`).
 - **Feedback Learning & Replay Bounds:**
-  - **👍 Thumbs Up:** Saves wallpaper persistently in `~/.local/share/aura/favorites/`. Multiple upvotes over separate appearances increase replay frequency sublinearly (`1 + 0.8 ln(u)`), bounded by a hard cooldown (`>= 48h` AND `>= 18` other wallpapers) and capped replay probability (`<= 35%`).
-  - **👎 Thumbs Down:** Permanently bans the source ID and 64-bit `dHash` across all themes, deletes the file immediately, and fades to the next wallpaper.
+  - **Save (thumbs up):** Saves wallpaper persistently in `~/.local/share/aura/favorites/`. Multiple upvotes over separate appearances increase replay frequency sublinearly (`1 + 0.8 ln(u)`), bounded by a hard cooldown (`>= 48h` AND `>= 18` other wallpapers) and capped replay probability (`<= 35%`).
+  - **Never show (thumbs down):** Permanently bans the source ID and 64-bit `dHash` across all themes and fades to the next wallpaper. For 10 seconds the applet offers **Undo** (`POST /api/undo_ban`); the files wait in `~/.local/share/aura/pending-delete/` and are deleted when that window closes.
 
 ## CLI Usage (`aura`)
 ```bash
@@ -38,17 +38,20 @@ aura restore                   # Restore original desktop wallpaper & color sche
 ## Optional API Keys (Stored in KWallet)
 Aura works immediately using keyless sources (**Wallhaven SFW**, **Openverse**, **Wikimedia Commons**, **NASA Images**, and local folders in `~/Pictures/Wallpapers`).
 To also enable **Unsplash**, **Pexels**, or **Pixabay**, store free API keys securely in KWallet via:
-- Tray Popover → `⚙ Settings`, or
+- right-click Aura → **Configure Aura Wallpaper…** → **API Keys**, or
 - `aura keys set unsplash` / `aura keys set pexels` / `aura keys set pixabay`
 
-## System Tray (`aura-tray`)
-- **Left-click:** Opens the native-themed control popover (thumbnail preview, palette dots, 👍/👎 + optional reason, theme prompt input, theme pills, solar/tint controls, Settings).
+## Plasma Applet (`io.aura.applet`)
+- **Left-click:** Opens the popup with three tabs: **Chat** (AI curator), **Saved** (gallery) and **Controls** (preview, optional "Why?" note with Save / Never show, Refine, theme chips, Pause / Next, Tint and Light/Dark).
 - **Middle-click:** Instant next wallpaper.
-- **Right-click:** Quick menu (👍, 👎, Next, Themes, Solar Mode, Theme Tint, Pause/Resume, Restore Desktop).
+- **Right-click:** Next, Save, Never Show Again, Pause/Resume, Restore Original Desktop, and **Configure Aura Wallpaper…** (General and API Keys pages; the gear in the popup header opens it too).
+- Upgrade the installed copy with plasmashell stopped so the system tray keeps its applet order:
+  `systemctl --user stop plasma-plasmashell && kpackagetool6 -t Plasma/Applet -u plasma-applet/io.aura.applet && systemctl --user restart aurad && systemctl --user start plasma-plasmashell`
 
 ## Rollback / Uninstall
 ```bash
 aura restore
-systemctl --user disable --now aura-tray.service aurad.service
+systemctl --user disable --now aurad.service
+kpackagetool6 -t Plasma/Applet -r io.aura.applet
 kpackagetool6 -t Plasma/Wallpaper -r io.aura.fade
 ```
