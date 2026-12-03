@@ -528,6 +528,8 @@ PlasmaExtras.Representation {
             spacing: Kirigami.Units.smallSpacing
 
             property string themeFilter: "All themes"
+            // Semi-hidden: the eye button swaps the gallery for wallpapers marked "Never show".
+            property bool showHidden: false
 
             readonly property var availableThemeNames: {
                 const list = rep.plasmoidRoot.savedWallpapers || [];
@@ -579,8 +581,16 @@ PlasmaExtras.Representation {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
+                PlasmaComponents3.Label {
+                    visible: savedCol.showHidden
+                    Layout.fillWidth: true
+                    text: "Never shown again (" + (rep.plasmoidRoot.hiddenWallpapers || []).length + ")"
+                    elide: Text.ElideRight
+                }
+
                 PlasmaComponents3.ComboBox {
                     id: savedThemeFilter
+                    visible: !savedCol.showHidden
                     implicitWidth: Kirigami.Units.gridUnit * 8 // fixed: avoids an implicitWidth binding loop
                     Layout.fillWidth: true
                     font.pointSize: rep.metaPt
@@ -591,6 +601,7 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents3.Button {
+                    visible: !savedCol.showHidden
                     font.pointSize: rep.metaPt
                     checkable: true
                     checked: !!(rep.activeThemeObj && rep.activeThemeObj.kind === "favorites")
@@ -603,10 +614,26 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents3.ToolButton {
+                    icon.name: "view-hidden-symbolic"
+                    text: savedCol.showHidden ? "Back to Saved" : "Show wallpapers marked Never show"
+                    display: QQC2.AbstractButton.IconOnly
+                    checkable: true
+                    checked: savedCol.showHidden
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.text: text
+                    onToggled: {
+                        savedCol.showHidden = checked;
+                        if (checked) {
+                            rep.plasmoidRoot.fetchHidden();
+                        }
+                    }
+                }
+
+                PlasmaComponents3.ToolButton {
                     icon.name: "view-refresh"
                     PlasmaComponents3.ToolTip.visible: hovered
-                    PlasmaComponents3.ToolTip.text: "Refresh saved wallpapers"
-                    onClicked: rep.plasmoidRoot.fetchFavorites()
+                    PlasmaComponents3.ToolTip.text: savedCol.showHidden ? "Refresh hidden wallpapers" : "Refresh saved wallpapers"
+                    onClicked: savedCol.showHidden ? rep.plasmoidRoot.fetchHidden() : rep.plasmoidRoot.fetchFavorites()
                 }
             }
 
@@ -617,7 +644,7 @@ PlasmaExtras.Representation {
                 clip: true
                 cellWidth: Math.max(140, Math.floor((savedGrid.width - 12) / 2))
                 cellHeight: 146
-                model: savedCol.filteredWallpapers
+                model: savedCol.showHidden ? (rep.plasmoidRoot.hiddenWallpapers || []) : savedCol.filteredWallpapers
                 PlasmaComponents3.ScrollBar.vertical: PlasmaComponents3.ScrollBar {}
 
                 PlasmaComponents3.Label {
@@ -628,12 +655,15 @@ PlasmaExtras.Representation {
                     wrapMode: Text.WordWrap
                     font.pointSize: rep.bodyPt
                     opacity: 0.72
-                    text: "No saved wallpapers yet. Press Save on any wallpaper in Chat or Controls to keep it here."
+                    text: savedCol.showHidden
+                          ? "Nothing hidden. Wallpapers you mark Never show appear here, so you can bring them back."
+                          : "No saved wallpapers yet. Press Save on any wallpaper in Chat or Controls to keep it here."
                 }
 
                 delegate: Item {
                     id: savedTile
                     required property var modelData
+                    readonly property bool hiddenItem: savedCol.showHidden
                     width: savedGrid.cellWidth
                     height: savedGrid.cellHeight
 
@@ -662,17 +692,31 @@ PlasmaExtras.Representation {
                             asynchronous: true
                             cache: false
                             smooth: true
+                            opacity: savedTile.hiddenItem ? 0.55 : 1.0
+                        }
+
+                        Kirigami.Icon { // hidden wallpapers whose source had no thumbnail
+                            anchors.centerIn: parent
+                            width: Kirigami.Units.iconSizes.large
+                            height: width
+                            visible: savedTile.hiddenItem && !savedTile.modelData.thumb_url
+                            source: "view-hidden-symbolic"
+                            opacity: 0.5
                         }
 
                         MouseArea {
                             id: savedCardMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: rep.plasmoidRoot.applyWallpaperId(savedTile.modelData.id)
+                            cursorShape: savedTile.hiddenItem ? Qt.ArrowCursor : Qt.PointingHandCursor
+                            onClicked: {
+                                if (!savedTile.hiddenItem) {
+                                    rep.plasmoidRoot.applyWallpaperId(savedTile.modelData.id);
+                                }
+                            }
                         }
 
-                        PlasmaComponents3.ToolTip.visible: savedCardMouse.containsMouse
+                        PlasmaComponents3.ToolTip.visible: savedCardMouse.containsMouse && !savedTile.hiddenItem
                         PlasmaComponents3.ToolTip.text: {
                             const w = savedTile.modelData;
                             const dims = (w.width > 0 && w.height > 0) ? (" (" + w.width + "x" + w.height + ")") : "";
@@ -708,7 +752,7 @@ PlasmaExtras.Representation {
                             anchors.margins: 6
                             spacing: 4
                             z: 2
-                            visible: tileHover.hovered
+                            visible: tileHover.hovered || savedTile.hiddenItem
 
                             Rectangle {
                                 width: 24
@@ -742,13 +786,15 @@ PlasmaExtras.Representation {
                                 width: 24
                                 height: 24
                                 radius: 12
-                                color: rmBtnMouse.containsMouse ? Qt.rgba(0.75, 0.15, 0.15, 0.90) : Qt.rgba(0, 0, 0, 0.58)
+                                color: rmBtnMouse.containsMouse
+                                       ? (savedTile.hiddenItem ? Kirigami.Theme.highlightColor : Qt.rgba(0.75, 0.15, 0.15, 0.90))
+                                       : Qt.rgba(0, 0, 0, 0.58)
 
                                 Kirigami.Icon {
                                     anchors.centerIn: parent
                                     width: 14
                                     height: 14
-                                    source: "edit-delete-remove"
+                                    source: savedTile.hiddenItem ? "view-visible-symbolic" : "edit-delete-remove"
                                     isMask: true
                                     color: "#ffffff"
                                 }
@@ -758,11 +804,15 @@ PlasmaExtras.Representation {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: rep.plasmoidRoot.unfavoriteWallpaper(savedTile.modelData.id)
+                                    onClicked: savedTile.hiddenItem
+                                               ? rep.plasmoidRoot.unhideWallpaper(savedTile.modelData.id)
+                                               : rep.plasmoidRoot.unfavoriteWallpaper(savedTile.modelData.id)
                                 }
 
                                 PlasmaComponents3.ToolTip.visible: rmBtnMouse.containsMouse
-                                PlasmaComponents3.ToolTip.text: "Remove from Saved (does not ban)"
+                                PlasmaComponents3.ToolTip.text: savedTile.hiddenItem
+                                                                ? "Unhide: allow this wallpaper again"
+                                                                : "Remove from Saved (does not ban)"
                             }
                         }
 
@@ -822,6 +872,10 @@ PlasmaExtras.Representation {
                                     elide: Text.ElideRight
                                     text: {
                                         const w = savedTile.modelData;
+                                        if (savedTile.hiddenItem) {
+                                            const src = String(w.source || "");
+                                            return w.reason ? ("“" + w.reason + "” · " + src) : ("Hidden · " + src);
+                                        }
                                         const ths = w.themes || [];
                                         const lbl = ths.length > 0 ? String(ths[0].name) : String(w.source || "");
                                         const dims = (w.width > 0 && w.height > 0) ? (" · " + w.width + "x" + w.height) : "";
@@ -1236,9 +1290,10 @@ PlasmaExtras.Representation {
         PlasmaComponents3.TextField {
             id: noteField
             Layout.fillWidth: true
-            placeholderText: "Why? (optional)"
+            placeholderText: rep.plasmoidRoot.noteConfirmation !== "" ? rep.plasmoidRoot.noteConfirmation : "Why? (optional)"
             enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
-            PlasmaComponents3.ToolTip.text: "An optional note sent with Save or Never show, so Aura learns why"
+            PlasmaComponents3.ToolTip.text: "An optional note sent with Save or Never show. Aura learns it for this theme, "
+                                            + "for every theme, or both, depending on what it says."
             PlasmaComponents3.ToolTip.visible: hovered && text === ""
             PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
         }

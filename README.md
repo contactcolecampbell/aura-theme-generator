@@ -14,6 +14,27 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
   - **Save (thumbs up):** Saves wallpaper persistently in `~/.local/share/aura/favorites/`. Multiple upvotes over separate appearances increase replay frequency sublinearly (`1 + 0.8 ln(u)`), bounded by a hard cooldown (`>= 48h` AND `>= 18` other wallpapers) and capped replay probability (`<= 35%`).
   - **Never show (thumbs down):** Permanently bans the source ID and 64-bit `dHash` across all themes and fades to the next wallpaper. For 10 seconds the applet offers **Undo** (`POST /api/undo_ban`); the files wait in `~/.local/share/aura/pending-delete/` and are deleted when that window closes.
 
+## AI Wallpapers (optional)
+When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in turn until one works:
+1. **Gemini**, then **OpenAI** (if their keys are set; Gemini's free tier does not include image models).
+2. **Cloudflare Workers AI**: free daily allowance of 10,000 "neurons" (resets 00:00 UTC), about 6 FLUX.2 klein 9B
+   images at ~2 MP, then klein 4B and FLUX.1 schnell. Needs an account ID and an API token with Workers AI access
+   (Configure → API Keys → Image generation).
+3. **Local Z-Image Turbo** (Apache-2.0) through stable-diffusion.cpp on the GPU, **only while on AC power**
+   (`/sys/class/power_supply/*` with type `Mains`). Files live in `~/.local/share/aura/local-model/`
+   (`bin/sd-cli` built with CUDA, `models/` with the Q6_K GGUF, the Qwen3-4B text encoder and the VAE).
+A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
+
+## Learning From Notes
+The optional "Why?" note on Save / Never show is learned where it belongs: notes about the theme's subject stay
+with that theme, notes about quality, composition, clutter, people or style go to the global taste, and mixed
+notes go to both. A quick heuristic decides at once; the curator model refines it when one is available. The note
+field briefly confirms where it went.
+
+## Hidden Wallpapers
+Saved tab → eye button lists everything marked Never show (newest first, with your note) and can **Unhide** it,
+which also removes that vote from the taste profiles.
+
 ## CLI Usage (`aura`)
 ```bash
 aura status                    # Current theme, solar phase, wallpaper, and accent

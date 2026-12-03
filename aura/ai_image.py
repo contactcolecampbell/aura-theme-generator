@@ -1,11 +1,23 @@
-"""Async AI wallpaper generation via Gemini native image models with OpenAI fallback."""
+"""Async AI wallpaper generation.
+
+Providers are tried in order until one returns an image: Gemini, OpenAI, Cloudflare Workers AI
+(free daily allowance), then a local Z-Image Turbo model through stable-diffusion.cpp, which only
+runs while the computer is on AC power.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import datetime as dt
 import io
+import json
 import logging
+import math
+import os
 import random
+import shutil
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +33,28 @@ DEFAULT_GEMINI_IMAGE_MODELS = (
     "gemini-3.1-flash-image-preview",
     "gemini-2.5-flash-image",
 )
+
+CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
+# Most photorealistic first. All share Cloudflare's free 10,000 "neurons" a day (resets 00:00 UTC):
+# roughly 6 klein-9b, 40 klein-4b or 100 schnell images. schnell only makes 1024x1024 images.
+CLOUDFLARE_IMAGE_MODELS = (
+    "@cf/black-forest-labs/flux-2-klein-9b",
+    "@cf/black-forest-labs/flux-2-klein-4b",
+    "@cf/black-forest-labs/flux-1-schnell",
+)
+
+# Local fallback: Z-Image Turbo (Apache-2.0) run by stable-diffusion.cpp's sd-cli.
+LOCAL_MODEL_NAME = "z-image-turbo"
+LOCAL_MODEL_FILES = {
+    "diffusion": "z_image_turbo-Q6_K.gguf",
+    "llm": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "vae": "z_image_turbo_vae.safetensors",
+}
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+
+# After a quota error a provider is skipped for a while (the caller owns the cooldown dict).
+_QUOTA_COOLDOWN_S = 1800.0
+_LOCAL_LOCK: asyncio.Lock | None = None
 
 _VARIATION_HINTS = (
     "panoramic vista",
@@ -50,6 +84,57 @@ class GenerationResult:
     image: GeneratedImage | None
     error: str = ""
     quota_exceeded: bool = False
+
+
+def is_on_ac_power(power_dir: Path = POWER_SUPPLY_DIR) -> bool:
+    """True when plugged in. Machines without a mains sensor (desktops) count as plugged in."""
+    try:
+        supplies = list(power_dir.iterdir())
+    except OSError:
+        return True
+    saw_mains = False
+    for supply in supplies:
+        try:
+            if (supply / "type").read_text().strip() != "Mains":
+                continue
+            saw_mains = True
+            if (supply / "online").read_text().strip() == "1":
+                return True
+        except OSError:
+            continue
+    return not saw_mains
+
+
+def generation_size(display_w: int, display_h: int, *, megapixels: float = 2.0) -> tuple[int, int]:
+    """About `megapixels` at the display's aspect ratio, in multiples of 16 (model-friendly)."""
+    ar = max(0.5, min(3.0, display_w / max(1, display_h)))
+    height = math.sqrt(megapixels * 1_000_000 / ar)
+    width = height * ar
+    return max(1024, int(round(width / 16)) * 16), max(640, int(round(height / 16)) * 16)
+
+
+def local_model_status(model_dir: Path, sd_binary: Path) -> dict[str, Any]:
+    """Whether the local generator (sd-cli + Z-Image Turbo files) is installed."""
+    missing = [name for name in LOCAL_MODEL_FILES.values() if not (model_dir / name).is_file()]
+    has_binary = sd_binary.is_file() and os.access(sd_binary, os.X_OK)
+    if not has_binary:
+        missing.insert(0, sd_binary.name)
+    return {"installed": not missing, "missing": missing, "model": LOCAL_MODEL_NAME}
+
+
+def _cooling_down(cooldowns: dict[str, float] | None, provider: str) -> bool:
+    return cooldowns is not None and time.time() < cooldowns.get(provider, 0.0)
+
+
+def _start_cooldown(cooldowns: dict[str, float] | None, provider: str, seconds: float = _QUOTA_COOLDOWN_S) -> None:
+    if cooldowns is not None:
+        cooldowns[provider] = time.time() + max(60.0, seconds)
+
+
+def _seconds_until_utc_midnight() -> float:
+    now = dt.datetime.now(dt.timezone.utc)
+    tomorrow = (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+    return (tomorrow - now).total_seconds()
 
 
 def choose_aspect_ratio(display_w: int, display_h: int) -> str:
@@ -285,9 +370,8 @@ async def _generate_via_gemini(
                         )
                         saw_quota = True
                         last_error = (
-                            "Gemini image generation quota exceeded (HTTP 429) — "
-                            "Google AI Studio free tier requires billing for image models, "
-                            "or add an OpenAI key in Settings."
+                            "Gemini image quota exceeded (HTTP 429): the free tier needs billing "
+                            "for image models"
                         )
                         break
                     if resp.status in (401, 403):
@@ -439,6 +523,226 @@ async def _generate_via_openai(
     )
 
 
+def _extract_cloudflare_image(body: bytes, content_type: str) -> bytes | None:
+    """Workers AI returns raw image bytes or JSON with a base64 `image` (top level or in `result`)."""
+    if content_type.startswith("image/"):
+        return body or None
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    result = data.get("result") if isinstance(data.get("result"), dict) else data
+    encoded = result.get("image") if isinstance(result, dict) else None
+    if not isinstance(encoded, str) or not encoded:
+        return None
+    if encoded.startswith("data:") and "," in encoded:
+        encoded = encoded.split(",", 1)[1]
+    try:
+        return base64.b64decode(encoded)
+    except Exception:
+        return None
+
+
+def _cloudflare_error_text(body: bytes) -> str:
+    try:
+        data = json.loads(body.decode("utf-8"))
+        errors = data.get("errors") if isinstance(data, dict) else None
+        if errors and isinstance(errors[0], dict):
+            return str(errors[0].get("message") or "")[:200]
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return body[:200].decode("utf-8", errors="replace")
+
+
+async def _generate_via_cloudflare(
+    session: aiohttp.ClientSession,
+    *,
+    account_id: str,
+    api_token: str,
+    prompt: str,
+    cache_dir: Path,
+    display_w: int,
+    display_h: int,
+    timeout_s: float,
+    api_base: str = CLOUDFLARE_API_BASE,
+    models: tuple[str, ...] = CLOUDFLARE_IMAGE_MODELS,
+) -> GenerationResult:
+    headers = {"Authorization": f"Bearer {api_token}"}
+    timeout = aiohttp.ClientTimeout(total=timeout_s)
+    width, height = generation_size(display_w, display_h)
+    last_error = ""
+    for model in models:
+        short = model.rsplit("/", 1)[-1]
+        url = f"{api_base.rstrip('/')}/accounts/{account_id}/ai/run/{model}"
+        seed = random.randint(1, 2**31 - 1)
+        try:
+            if short == "flux-1-schnell":  # JSON input, fixed 1024x1024 output
+                request = session.post(
+                    url, headers=headers, timeout=timeout,
+                    json={"prompt": prompt[:2048], "steps": 8, "seed": seed},
+                )
+            else:  # FLUX.2 models take multipart form input
+                # Text-only FormData is sent URL-encoded by default; FLUX.2 needs multipart.
+                form = aiohttp.FormData(default_to_multipart=True)
+                form.add_field("prompt", prompt[:2048])
+                form.add_field("width", str(width))
+                form.add_field("height", str(height))
+                form.add_field("seed", str(seed))
+                request = session.post(url, headers=headers, timeout=timeout, data=form)
+            async with request as resp:
+                status = resp.status
+                content_type = resp.headers.get("Content-Type", "")
+                body = await resp.read()
+        except Exception as exc:
+            LOG.warning("Cloudflare image request error (%s): %s", short, exc)
+            last_error = f"Cloudflare {short} request failed: {exc}"
+            continue
+
+        if status >= 400:
+            detail = _cloudflare_error_text(body)
+            LOG.warning("Cloudflare %s failed HTTP %d: %s", short, status, detail)
+            if status == 429 or "allocation" in detail.lower() or "neurons" in detail.lower():
+                return GenerationResult(
+                    image=None,
+                    error="Cloudflare's free daily allowance is used up (resets 00:00 UTC)",
+                    quota_exceeded=True,
+                )
+            if status in (401, 403):
+                return GenerationResult(
+                    image=None,
+                    error=f"Cloudflare rejected the account ID or API token (HTTP {status})",
+                )
+            last_error = f"Cloudflare {short} failed (HTTP {status}): {detail}"
+            continue
+
+        raw_bytes = _extract_cloudflare_image(body, content_type)
+        if not raw_bytes:
+            last_error = f"Cloudflare {short} returned no image"
+            continue
+        uid = uuid.uuid4().hex[:12]
+        dest_path = cache_dir / f"ai_gen_{uid}.jpg"
+        dims = _decode_and_save_image(raw_bytes, dest_path)
+        if dims is None:
+            last_error = f"Cloudflare {short} image failed size/image validation"
+            continue
+        LOG.info("Generated AI wallpaper via Cloudflare %s (%dx%d -> %s)", short, *dims, dest_path.name)
+        return GenerationResult(
+            image=GeneratedImage(
+                path=dest_path, provider="cloudflare", model=short,
+                external_id=uid, width=dims[0], height=dims[1],
+            )
+        )
+    return GenerationResult(image=None, error=last_error or "Cloudflare returned no image")
+
+
+async def _gpu_busy(threshold: int = 40) -> bool:
+    """True when the NVIDIA GPU is already working hard (a game, a render): don't pile on."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    values = [int(v) for v in out.decode().split() if v.strip().isdigit()]
+    return any(v >= threshold for v in values)
+
+
+def _local_lock() -> asyncio.Lock:
+    global _LOCAL_LOCK
+    if _LOCAL_LOCK is None:
+        _LOCAL_LOCK = asyncio.Lock()  # one local generation at a time; it uses the whole GPU
+    return _LOCAL_LOCK
+
+
+def local_generation_command(
+    sd_binary: Path, model_dir: Path, prompt: str, out_png: Path, width: int, height: int, seed: int
+) -> list[str]:
+    """sd-cli arguments for Z-Image Turbo sized for an 8 GB GPU (weights offloaded, flash attention)."""
+    return [
+        str(sd_binary),
+        "--diffusion-model", str(model_dir / LOCAL_MODEL_FILES["diffusion"]),
+        "--llm", str(model_dir / LOCAL_MODEL_FILES["llm"]),
+        "--vae", str(model_dir / LOCAL_MODEL_FILES["vae"]),
+        "-p", prompt,
+        "--cfg-scale", "1.0",
+        "--steps", "8",
+        "-W", str(width),
+        "-H", str(height),
+        "--seed", str(seed),
+        "--offload-to-cpu",
+        "--diffusion-fa",
+        "-o", str(out_png),
+    ]
+
+
+async def _generate_via_local(
+    *,
+    sd_binary: Path,
+    model_dir: Path,
+    prompt: str,
+    cache_dir: Path,
+    display_w: int,
+    display_h: int,
+    timeout_s: float,
+    power_dir: Path = POWER_SUPPLY_DIR,
+) -> GenerationResult:
+    if not is_on_ac_power(power_dir):
+        return GenerationResult(image=None, error="skipped on battery power")
+    status = local_model_status(model_dir, sd_binary)
+    if not status["installed"]:
+        return GenerationResult(image=None, error="not installed (" + ", ".join(status["missing"]) + ")")
+    if await _gpu_busy():
+        return GenerationResult(image=None, error="skipped while the GPU is busy")
+
+    width, height = generation_size(display_w, display_h)
+    uid = uuid.uuid4().hex[:12]
+    out_png = cache_dir / f"ai_local_{uid}.png"
+    cmd = local_generation_command(
+        sd_binary, model_dir, prompt, out_png, width, height, random.randint(1, 2**31 - 1)
+    )
+    started = time.monotonic()
+    async with _local_lock():
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            out_png.unlink(missing_ok=True)
+            return GenerationResult(image=None, error=f"timed out after {int(timeout_s)} s")
+    if proc.returncode != 0 or not out_png.is_file():
+        tail = [ln for ln in (output or b"").decode("utf-8", "replace").splitlines() if ln.strip()][-2:]
+        out_png.unlink(missing_ok=True)
+        return GenerationResult(image=None, error="failed: " + " | ".join(tail)[:240])
+
+    raw_bytes = out_png.read_bytes()
+    out_png.unlink(missing_ok=True)
+    dest_path = cache_dir / f"ai_gen_{uid}.jpg"
+    dims = _decode_and_save_image(raw_bytes, dest_path)
+    if dims is None:
+        return GenerationResult(image=None, error="image failed size/image validation")
+    LOG.info(
+        "Generated AI wallpaper locally with %s (%dx%d in %.0f s -> %s)",
+        LOCAL_MODEL_NAME, dims[0], dims[1], time.monotonic() - started, dest_path.name,
+    )
+    return GenerationResult(
+        image=GeneratedImage(
+            path=dest_path, provider="local", model=LOCAL_MODEL_NAME,
+            external_id=uid, width=dims[0], height=dims[1],
+        )
+    )
+
+
 async def generate_ai_wallpaper_detailed(
     session: aiohttp.ClientSession,
     *,
@@ -451,66 +755,84 @@ async def generate_ai_wallpaper_detailed(
     display_w: int = 2560,
     display_h: int = 1600,
     timeout_s: float = 45.0,
+    cloudflare_account_id: str | None = None,
+    cloudflare_api_token: str | None = None,
+    cloudflare_api_base: str = CLOUDFLARE_API_BASE,
+    local_sd_binary: Path | None = None,
+    local_model_dir: Path | None = None,
+    local_timeout_s: float = 900.0,
+    power_dir: Path = POWER_SUPPLY_DIR,
+    cooldowns: dict[str, float] | None = None,
 ) -> GenerationResult:
-    """Generate a landscape AI wallpaper and return full image/error/quota outcome."""
+    """Try each configured generator in turn: Gemini, OpenAI, Cloudflare, then the local model.
+
+    On failure the error lists what each provider said, e.g.
+    "Gemini: quota … · Cloudflare: … · Local model: skipped on battery power".
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     aspect_ratio = choose_aspect_ratio(display_w, display_h)
-    last_failure = GenerationResult(image=None)
+    failures: list[str] = []
+    saw_quota = False
 
-    if gemini_api_key and gemini_api_key.strip():
-        res = await _generate_via_gemini(
-            session,
-            api_key=gemini_api_key.strip(),
-            model=model,
-            prompt=prompt,
-            cache_dir=cache_dir,
-            aspect_ratio=aspect_ratio,
-            timeout_s=timeout_s,
-        )
+    async def attempt(name: str, label: str, coro: Any, cooldown_s: float = _QUOTA_COOLDOWN_S) -> GenerationResult | None:
+        nonlocal saw_quota
+        res: GenerationResult = await coro
         if res.image is not None:
             return res
-        last_failure = res
+        failures.append(f"{label}: {res.error or 'no image'}")
+        if res.quota_exceeded:
+            saw_quota = True
+            _start_cooldown(cooldowns, name, cooldown_s)
+        return None
 
-    if openai_api_key and openai_api_key.strip():
-        res2 = await _generate_via_openai(
-            session,
-            api_key=openai_api_key.strip(),
-            base_url=openai_base_url,
-            prompt=prompt,
-            cache_dir=cache_dir,
-            timeout_s=timeout_s,
-        )
-        if res2.image is not None:
-            return res2
-        return res2 if res2.error else last_failure
+    gemini = (gemini_api_key or "").strip()
+    if gemini and not _cooling_down(cooldowns, "gemini"):
+        got = await attempt("gemini", "Gemini", _generate_via_gemini(
+            session, api_key=gemini, model=model, prompt=prompt, cache_dir=cache_dir,
+            aspect_ratio=aspect_ratio, timeout_s=timeout_s,
+        ))
+        if got:
+            return got
 
-    return last_failure
+    openai = (openai_api_key or "").strip()
+    if openai and not _cooling_down(cooldowns, "openai"):
+        got = await attempt("openai", "OpenAI", _generate_via_openai(
+            session, api_key=openai, base_url=openai_base_url, prompt=prompt,
+            cache_dir=cache_dir, timeout_s=timeout_s,
+        ))
+        if got:
+            return got
+
+    cf_account, cf_token = (cloudflare_account_id or "").strip(), (cloudflare_api_token or "").strip()
+    if cf_account and cf_token and not _cooling_down(cooldowns, "cloudflare"):
+        got = await attempt("cloudflare", "Cloudflare", _generate_via_cloudflare(
+            session, account_id=cf_account, api_token=cf_token, prompt=prompt, cache_dir=cache_dir,
+            display_w=display_w, display_h=display_h, timeout_s=max(timeout_s, 90.0),
+            api_base=cloudflare_api_base,
+        ), cooldown_s=_seconds_until_utc_midnight())
+        if got:
+            return got
+
+    if local_sd_binary is not None and local_model_dir is not None:
+        got = await attempt("local", "Local model", _generate_via_local(
+            sd_binary=local_sd_binary, model_dir=local_model_dir, prompt=prompt,
+            cache_dir=cache_dir, display_w=display_w, display_h=display_h,
+            timeout_s=local_timeout_s, power_dir=power_dir,
+        ))
+        if got:
+            return got
+
+    error = " · ".join(failures) if failures else "No image generator is set up"
+    return GenerationResult(image=None, error=error, quota_exceeded=saw_quota)
 
 
 async def generate_ai_wallpaper(
     session: aiohttp.ClientSession,
     *,
-    gemini_api_key: str | None = None,
-    openai_api_key: str | None = None,
-    openai_base_url: str = "https://api.openai.com/v1",
-    model: str = "gemini-3.1-flash-image",
     prompt: str,
     cache_dir: Path,
-    display_w: int = 2560,
-    display_h: int = 1600,
-    timeout_s: float = 45.0,
+    **kwargs: Any,
 ) -> GeneratedImage | None:
-    """Generate a high-res landscape AI wallpaper via Gemini (primary) or OpenAI (fallback)."""
-    outcome = await generate_ai_wallpaper_detailed(
-        session,
-        gemini_api_key=gemini_api_key,
-        openai_api_key=openai_api_key,
-        openai_base_url=openai_base_url,
-        model=model,
-        prompt=prompt,
-        cache_dir=cache_dir,
-        display_w=display_w,
-        display_h=display_h,
-        timeout_s=timeout_s,
-    )
+    """Generate a high-res landscape AI wallpaper with the first generator that succeeds."""
+    outcome = await generate_ai_wallpaper_detailed(session, prompt=prompt, cache_dir=cache_dir, **kwargs)
     return outcome.image

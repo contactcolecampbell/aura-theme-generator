@@ -21,7 +21,12 @@ from aiohttp import web
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
-from aura.ai_image import build_wallpaper_prompt, generate_ai_wallpaper_detailed
+from aura.ai_image import (
+    build_wallpaper_prompt,
+    generate_ai_wallpaper_detailed,
+    is_on_ac_power,
+    local_model_status,
+)
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
@@ -29,6 +34,8 @@ from aura.imaging import ImageFeatures, analyze_image, features_from_dict
 from aura.intelligence import (
     apply_steer_deterministic,
     build_deterministic_queries,
+    classify_feedback_scope,
+    classify_feedback_scope_llm,
     build_discover_queries,
     distill_taste_profile_deterministic,
     distill_taste_profile_ollama,
@@ -270,6 +277,10 @@ class AuraDaemon:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         # Last "Never show" that can still be undone (files are parked in pending-delete/ meanwhile).
         self._pending_ban: dict[str, Any] | None = None
+        # Image generators that hit a quota are skipped until their cooldown ends.
+        self._ai_cooldowns: dict[str, float] = {}
+        # Where the latest "Why?" note was learned, for the popup's confirmation.
+        self._last_note: dict[str, Any] | None = None
 
     def _clear_ai_error_state(self) -> None:
         self._ai_backoff_until = 0.0
@@ -383,6 +394,7 @@ class AuraDaemon:
             "display": {"width": self.display_w, "height": self.display_h},
             "last_error": self._last_error,
             "llm": self.llm.status(),
+            "last_note": self._last_note,
         }
 
     def emit_state_changed(self) -> None:
@@ -465,6 +477,17 @@ class AuraDaemon:
             self.emit_state_changed()
             return web.json_response({"ok": ok, "state": self.build_state_payload()})
 
+        async def handle_hidden_get(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_get_hidden())
+
+        async def handle_unhide_http(request: web.Request) -> web.Response:
+            data = await request.json()
+            try:
+                wp_id = int(data.get("id", 0))
+            except (TypeError, ValueError):
+                wp_id = 0
+            return web.json_response(await self.handle_unhide(wp_id))
+
         async def handle_undo_ban_http(request: web.Request) -> web.Response:
             data = await request.json()
             try:
@@ -503,6 +526,7 @@ class AuraDaemon:
                 {
                     "providers": self.providers.provider_status(),
                     "llm": self.llm.status(),
+                    "image": self.image_generation_status(),
                 }
             )
 
@@ -521,6 +545,7 @@ class AuraDaemon:
                     "ok": ok,
                     "providers": self.providers.provider_status(),
                     "llm": self.llm.status(),
+                    "image": self.image_generation_status(),
                 }
             )
 
@@ -580,6 +605,8 @@ class AuraDaemon:
         app.router.add_post("/api/next", handle_next)
         app.router.add_post("/api/vote", handle_vote_http)
         app.router.add_post("/api/undo_ban", handle_undo_ban_http)
+        app.router.add_get("/api/hidden", handle_hidden_get)
+        app.router.add_post("/api/unhide", handle_unhide_http)
         app.router.add_post("/api/theme", handle_theme_http)
         app.router.add_post("/api/steer", handle_steer_http)
         app.router.add_post("/api/clear_steer", handle_clear_steer_http)
@@ -894,8 +921,33 @@ class AuraDaemon:
             )
         ]
 
+    def _local_ai_paths(self) -> tuple[Path, Path]:
+        base = Path(os.path.expanduser(self.config.local_ai_dir))
+        return base / "bin" / "sd-cli", base / "models"
+
+    def _cloudflare_token(self) -> str | None:
+        return self.secrets.get_key("cloudflare") if self.config.cloudflare_account_id else None
+
+    def image_generation_status(self) -> dict[str, Any]:
+        """What the applet shows about AI image generators (no secrets)."""
+        sd_binary, model_dir = self._local_ai_paths()
+        local = local_model_status(model_dir, sd_binary)
+        return {
+            "cloudflare": bool(self.config.cloudflare_account_id and self.secrets.get_key("cloudflare")),
+            "cloudflare_account_id": self.config.cloudflare_account_id,
+            "local_installed": bool(local["installed"]),
+            "local_enabled": bool(self.config.local_ai_enabled),
+            "local_model": local["model"],
+            "on_ac_power": is_on_ac_power(),
+        }
+
     def _has_ai_image_key(self) -> bool:
-        return bool(self.llm._get_key("gemini") or self.llm._get_key("openai"))
+        if self.llm._get_key("gemini") or self.llm._get_key("openai") or self._cloudflare_token():
+            return True
+        if self.config.local_ai_enabled:
+            sd_binary, model_dir = self._local_ai_paths()
+            return bool(local_model_status(model_dir, sd_binary)["installed"])
+        return False
 
     def _wants_ai_generation(
         self,
@@ -937,10 +989,12 @@ class AuraDaemon:
     ) -> dict[str, Any] | None:
         if not self.config.ai_wallpapers_enabled or self.session is None:
             return None
+        if not self._has_ai_image_key():
+            return None
         gemini_key = self.llm._get_key("gemini")
         openai_key = self.llm._get_key("openai")
-        if not gemini_key and not openai_key:
-            return None
+        sd_binary, model_dir = self._local_ai_paths()
+        use_local = self.config.local_ai_enabled
 
         prompt_text, title = build_wallpaper_prompt(
             str(theme.get("prompt") or "scenic landscape"),
@@ -960,6 +1014,11 @@ class AuraDaemon:
             cache_dir=self.paths.wallpapers_cache_dir,
             display_w=self.display_w,
             display_h=self.display_h,
+            cloudflare_account_id=self.config.cloudflare_account_id,
+            cloudflare_api_token=self._cloudflare_token(),
+            local_sd_binary=sd_binary if use_local else None,
+            local_model_dir=model_dir if use_local else None,
+            cooldowns=self._ai_cooldowns,
         )
         if gen_res.image is None:
             self._last_ai_error = gen_res.error
@@ -2017,7 +2076,7 @@ class AuraDaemon:
                 reason=reason,
                 favorite_path=fav_path_str,
             )
-            self._update_taste_after_vote(theme, reason)
+            self._learn_from_vote(int(wp["id"]), 1, theme, reason)
             self.emit_state_changed()
             return {
                 "ok": True,
@@ -2043,7 +2102,7 @@ class AuraDaemon:
         }
         self._pending_ban = pending
         self._spawn_bg(self._expire_pending_ban(pending))
-        self._update_taste_after_vote(theme, reason)
+        self._learn_from_vote(int(wp["id"]), -1, theme, reason)
         next_res = await self.rotate_now(skipped_early=True)
         return {
             "ok": True,
@@ -2114,6 +2173,39 @@ class AuraDaemon:
         self._update_taste_after_vote(theme, pending["reason"])
         res = await self.apply_wallpaper_by_id(int(wallpaper_id))
         return {**res, "undone": int(wallpaper_id)}
+
+    def _learn_from_vote(self, wallpaper_id: int, vote: int, theme: dict[str, Any], reason: str) -> None:
+        """A plain vote is learned at once. A vote with a "Why?" note first decides where the note
+        belongs (this theme, every theme, or both) and only then updates the taste profiles."""
+        if not reason.strip():
+            self._update_taste_after_vote(theme, reason)
+            return
+        self._spawn_bg(self._learn_from_note(wallpaper_id, vote, theme, reason))
+
+    async def _learn_from_note(
+        self, wallpaper_id: int, vote: int, theme: dict[str, Any], reason: str
+    ) -> str:
+        scope = classify_feedback_scope(reason, theme)
+        if (
+            theme.get("kind") == "custom"
+            and self.session is not None
+            and self.llm.resolve_backend()[0] != "none"
+        ):
+            try:
+                scope = await classify_feedback_scope_llm(
+                    self.session,
+                    self.llm,
+                    reason=reason,
+                    theme_name=str(theme.get("name") or ""),
+                    theme_prompt=str(theme.get("prompt") or ""),
+                ) or scope
+            except Exception as exc:  # the quick guess is good enough
+                LOG.debug("Note scope classification failed: %s", exc)
+        self.db.set_feedback_scope(wallpaper_id, vote, scope)
+        self._last_note = {"scope": scope, "theme": str(theme.get("name") or ""), "at": time.time()}
+        self._update_taste_after_vote(theme, reason)
+        self.emit_state_changed()
+        return scope
 
     def _update_taste_after_vote(self, theme: dict[str, Any], reason: str) -> None:
         if theme["kind"] == "custom":
@@ -2596,6 +2688,34 @@ class AuraDaemon:
                 }
             )
         return {"ok": True, "favorites": items, "count": len(items)}
+
+    def handle_get_hidden(self) -> dict[str, Any]:
+        """Wallpapers marked "Never show" (their files are gone, so thumbnails come from the source)."""
+        items = [
+            {
+                "id": int(row["id"]),
+                "title": str(row.get("title") or f"Wallpaper #{row['id']}"),
+                "source": str(row.get("source") or ""),
+                "source_url": str(row.get("source_url") or ""),
+                "thumb_url": str(row.get("url_thumb") or ""),
+                "width": int(row.get("width") or 0),
+                "height": int(row.get("height") or 0),
+                "hidden_at": row.get("hidden_at"),
+                "reason": str(row.get("reason") or ""),
+            }
+            for row in self.db.get_hidden_wallpapers()
+        ]
+        return {"ok": True, "hidden": items, "count": len(items)}
+
+    async def handle_unhide(self, wallpaper_id: int) -> dict[str, Any]:
+        """Allow a hidden wallpaper again and re-learn the taste profile without that vote."""
+        ok = self.db.unhide_wallpaper(int(wallpaper_id))
+        if ok:
+            if self._pending_ban and self._pending_ban["wallpaper_id"] == int(wallpaper_id):
+                self._finalize_pending_ban()  # the Undo window no longer applies
+            self._update_taste_after_vote(self.db.get_active_theme(), "")
+            self.emit_state_changed()
+        return {**self.handle_get_hidden(), "ok": ok}
 
     def handle_unfavorite(self, wallpaper_id: int) -> dict[str, Any]:
         """Remove a saved wallpaper from Favorites without banning it."""

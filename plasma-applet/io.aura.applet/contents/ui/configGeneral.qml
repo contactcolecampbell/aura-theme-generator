@@ -14,6 +14,7 @@ KCM.SimpleKCM {
 
     readonly property string apiBase: "http://127.0.0.1:49731"
     readonly property var providerIds: ["gemini", "anthropic", "openai", "ollama", "auto"]
+    property var imageStatus: ({}) // local generator status from aurad
 
     function load() {
         const xhr = new XMLHttpRequest();
@@ -39,8 +40,18 @@ KCM.SimpleKCM {
             ollamaCheck.checked = cfg.ollama_enabled !== false;
             visionCheck.checked = cfg.vision_vetting_enabled !== false;
             aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
+            localAiCheck.checked = cfg.local_ai_enabled !== false;
         };
         xhr.send();
+
+        const status = new XMLHttpRequest();
+        status.open("GET", apiBase + "/api/providers");
+        status.onreadystatechange = function() {
+            if (status.readyState === XMLHttpRequest.DONE && status.status === 200) {
+                page.imageStatus = (JSON.parse(status.responseText) || {}).image || {};
+            }
+        };
+        status.send();
     }
 
     // Plasma's configure dialog calls this on Apply / OK.
@@ -60,7 +71,8 @@ KCM.SimpleKCM {
             llm_provider: providerIds[providerCombo.currentIndex] || "gemini",
             ollama_enabled: ollamaCheck.checked,
             vision_vetting_enabled: visionCheck.checked,
-            ai_wallpapers_enabled: aiWallpapersCheck.checked
+            ai_wallpapers_enabled: aiWallpapersCheck.checked,
+            local_ai_enabled: localAiCheck.checked
         }));
     }
 
@@ -159,6 +171,29 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: aiWallpapersCheck
             text: "Mix in AI-generated wallpapers"
+        }
+
+        QQC2.CheckBox {
+            id: localAiCheck
+            enabled: aiWallpapersCheck.checked
+            text: "If cloud services fail, generate on this computer"
+        }
+
+        QQC2.Label {
+            visible: aiWallpapersCheck.checked
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: {
+                const s = page.imageStatus;
+                if (!s.local_installed) {
+                    return "Local model (Z-Image Turbo) is not installed.";
+                }
+                const power = s.on_ac_power ? "plugged in now" : "on battery now, so it waits";
+                return "Z-Image Turbo runs on your GPU only while plugged in (" + power + "). "
+                       + "Tried after Gemini, OpenAI and Cloudflare.";
+            }
         }
 
         Kirigami.InlineMessage {

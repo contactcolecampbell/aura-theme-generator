@@ -620,3 +620,88 @@ async def distill_taste_profile_ollama(
         if isinstance(vals, list) and vals:
             out[key] = [str(v).strip() for v in vals if str(v).strip()][:10]
     return out
+
+
+# ---- Where a "Why?" note should be learned ---------------------------------------------------
+
+# Words about photo quality, composition and general style describe taste in *any* wallpaper.
+_GENERAL_TASTE_WORDS = frozenset(
+    {
+        "cluttered", "clutter", "busy", "messy", "chaotic", "noisy", "noise", "grainy", "grain",
+        "blurry", "blur", "blurred", "soft", "sharp", "crisp", "focus", "unfocused", "dark", "darker",
+        "bright", "brighter", "dim", "overexposed", "underexposed", "exposure", "saturated",
+        "oversaturated", "desaturated", "washed", "contrast", "hdr", "vignette", "colors", "colours",
+        "color", "colour", "colorful", "colourful", "palette", "tones", "warm", "cool", "cold",
+        "moody", "calm", "minimal", "minimalist", "simple", "clean", "composition", "framing",
+        "framed", "crop", "cropped", "centered", "symmetry", "quality", "resolution", "pixelated",
+        "compressed", "artifacts", "watermark", "text", "logo", "logos", "signature", "border",
+        "collage", "people", "person", "faces", "face", "crowd", "crowds", "portrait", "selfie",
+        "fake", "cgi", "render", "rendered", "cartoon", "illustration", "painting", "drawing",
+        "photoshop", "photoshopped", "edited", "filter", "filtered", "cheesy", "cliche", "boring",
+        "dull", "generic", "stock", "technically", "aesthetic", "ugly", "photo", "photos",
+        "photograph", "shot", "image", "picture", "lighting", "light", "lit", "style", "mood",
+    }
+)
+_GENERAL_TASTE_PHRASES = ("low quality", "out of focus", "not a good photo", "bad photo", "too much going on")
+# Words that carry no subject on their own ("too", "more", "good", ...).
+_NOTE_FILLER_WORDS = frozenset(
+    {
+        "good", "bad", "nice", "great", "fine", "okay", "best", "worst", "better", "worse", "love",
+        "like", "hate", "really", "very", "just", "bit", "little", "kind", "sort", "more", "less",
+        "too", "much", "many", "not", "no", "fewer", "lot", "lots", "enough", "way", "quite", "pretty",
+        "want", "wants", "need", "prefer", "please", "show", "keep", "less", "small", "big", "large",
+        "technically", "also", "only", "maybe", "again", "never", "always", "here", "one", "ones",
+    }
+)
+
+
+def classify_feedback_scope(reason: str, theme: dict[str, Any]) -> str:
+    """Quick guess at where a note should be learned: "theme" (this theme's subject matter),
+    "global" (taste in any wallpaper: quality, composition, clutter, people, style) or "both".
+
+    Meta themes (Favorites, Discover) have no taste profile of their own, so their notes go global.
+    """
+    text = " ".join(str(reason or "").lower().split())
+    if not text:
+        return "both"
+    if theme.get("kind") != "custom":
+        return "global"
+    words = set(re.findall(r"[a-z]+", text))
+    general = bool(words & _GENERAL_TASTE_WORDS) or any(p in text for p in _GENERAL_TASTE_PHRASES)
+    subject_words = {
+        w for w in words - _GENERAL_TASTE_WORDS - _STOPWORDS - _NOTE_FILLER_WORDS if len(w) > 2
+    }
+    if general and subject_words:
+        return "both"
+    if general:
+        return "global"
+    return "theme"
+
+
+async def classify_feedback_scope_llm(
+    session: aiohttp.ClientSession,
+    llm: Any,
+    *,
+    reason: str,
+    theme_name: str,
+    theme_prompt: str,
+    timeout_s: float = 12.0,
+) -> str | None:
+    """Ask the curator model where a note applies; None when it can't say."""
+    system_prompt = (
+        "You decide where a wallpaper app should learn from a short feedback note. Reply only with "
+        'JSON {"scope": "theme" | "global" | "both"}. "theme": the note is about this theme\'s '
+        "subject or content. \"global\": a general taste that should apply to every theme (photo "
+        'quality, composition, clutter, brightness, colours, people, text, style). "both": it says '
+        "something about each."
+    )
+    user = f"Theme: {theme_name} (prompt: {theme_prompt}). Note about one of its wallpapers: {reason}"
+    data, _provider = await llm.chat_json(
+        session,
+        system_prompt=system_prompt,
+        messages=[{"role": "user", "content": user}],
+        temperature=0.0,
+        timeout_s=timeout_s,
+    )
+    scope = str((data or {}).get("scope") or "").strip().lower() if isinstance(data, dict) else ""
+    return scope if scope in ("theme", "global", "both") else None

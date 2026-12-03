@@ -29,6 +29,33 @@ PlasmoidItem {
     property int _lastFavCount: -1
     // Last "Never show" ({id, title}), kept briefly so the popup can offer Undo.
     property var lastBan: null
+    // Wallpapers marked "Never show" (Saved tab → eye button).
+    property var hiddenWallpapers: []
+    // Where the last "Why?" note was learned, shown briefly in the note field.
+    property string noteConfirmation: ""
+    property real _shownNoteAt: 0
+
+    onAuraStateChanged: {
+        const note = auraState ? auraState.last_note : null;
+        if (!note || Number(note.at) <= _shownNoteAt) {
+            return;
+        }
+        _shownNoteAt = Number(note.at);
+        if (Date.now() / 1000 - _shownNoteAt > 20) {
+            return; // an old note from before the popup opened
+        }
+        const theme = String(note.theme || "this theme");
+        noteConfirmation = note.scope === "global" ? "Noted for all themes"
+                         : (note.scope === "theme" ? "Noted for " + theme
+                                                   : "Noted for " + theme + " and all themes");
+        noteTimer.restart();
+    }
+
+    Timer {
+        id: noteTimer
+        interval: 6000
+        onTriggered: root.noteConfirmation = ""
+    }
 
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
     Plasmoid.icon: "aura-symbolic"
@@ -223,6 +250,20 @@ PlasmoidItem {
         postApi("/api/unfavorite", {id: Number(wpId)}, false, function(parsed) {
             if (parsed && parsed.favorites) {
                 savedWallpapers = parsed.favorites;
+            }
+        });
+    }
+
+    function fetchHidden() {
+        getApi("/api/hidden", function(parsed) {
+            hiddenWallpapers = (parsed && parsed.hidden) ? parsed.hidden : [];
+        });
+    }
+
+    function unhideWallpaper(wpId) {
+        postApi("/api/unhide", {id: Number(wpId)}, false, function(parsed) {
+            if (parsed && parsed.hidden) {
+                hiddenWallpapers = parsed.hidden;
             }
         });
     }

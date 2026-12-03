@@ -15,6 +15,7 @@ KCM.SimpleKCM {
     readonly property string apiBase: "http://127.0.0.1:49731"
     property var llmKeys: ({})
     property var providers: []
+    property var imageStatus: ({}) // Cloudflare / local generator status from aurad
 
     readonly property var services: [
         {id: "gemini", name: "Gemini", llm: true},
@@ -26,7 +27,7 @@ KCM.SimpleKCM {
         {id: "wallhaven", name: "Wallhaven", llm: false}
     ]
 
-    function request(method, path, payload) {
+    function request(method, path, payload, done) {
         const xhr = new XMLHttpRequest();
         xhr.open(method, apiBase + path);
         if (payload) {
@@ -42,6 +43,12 @@ KCM.SimpleKCM {
             }
             if (res.providers) {
                 page.providers = res.providers;
+            }
+            if (res.image) {
+                page.imageStatus = res.image;
+            }
+            if (done) {
+                done(res);
             }
         };
         xhr.send(payload ? JSON.stringify(payload) : null);
@@ -83,6 +90,13 @@ KCM.SimpleKCM {
                 model: page.services.filter(s => s.llm)
                 delegate: KeyRow {}
             }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: "Image generation"
+            }
+
+            CloudflareRow {}
 
             Kirigami.Separator {
                 Kirigami.FormData.isSection: true
@@ -181,6 +195,128 @@ KCM.SimpleKCM {
                     row.confirmRemove = !row.confirmRemove;
                 }
             }
+        }
+    }
+    // Cloudflare Workers AI needs an account ID (not secret, kept in Aura's config) and an API token
+    // (kept in KWallet). Its free daily allowance covers about 6 photoreal FLUX.2 images.
+    component CloudflareRow: ColumnLayout {
+        id: cf
+        property bool editing: false
+        property bool confirmRemove: false
+        readonly property bool saved: !!page.imageStatus.cloudflare
+
+        Kirigami.FormData.label: "Cloudflare Workers AI:"
+        Kirigami.FormData.labelAlignment: Qt.AlignTop
+        spacing: Kirigami.Units.smallSpacing
+
+        function commit() {
+            const account = accountField.text.trim();
+            const token = tokenField.text.trim();
+            const saveToken = function() {
+                if (token.length > 0) {
+                    page.request("POST", "/api/key", {provider: "cloudflare", key: token});
+                } else {
+                    page.request("GET", "/api/providers", null);
+                }
+            };
+            if (account.length > 0) {
+                page.request("POST", "/api/config", {cloudflare_account_id: account}, saveToken);
+            } else {
+                saveToken();
+            }
+            tokenField.text = "";
+            cf.editing = false;
+        }
+
+        RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                visible: !cf.editing
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 7
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "checkmark-symbolic"
+                    color: Kirigami.Theme.positiveTextColor
+                    isMask: true
+                    opacity: cf.saved && !cf.confirmRemove ? 1 : 0
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: cf.confirmRemove ? "Remove this key?" : (cf.saved ? "Saved" : "Not set")
+                    color: cf.confirmRemove ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                    opacity: cf.saved || cf.confirmRemove ? 1.0 : 0.6
+                }
+            }
+
+            QQC2.TextField {
+                id: accountField
+                visible: cf.editing
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 14
+                placeholderText: "Account ID"
+                text: page.imageStatus.cloudflare_account_id || ""
+            }
+
+            QQC2.Button {
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+                text: cf.editing ? "Save" : (cf.confirmRemove ? "Remove" : (cf.saved ? "Replace…" : "Add…"))
+                icon.name: cf.editing ? "document-save-symbolic" : (cf.confirmRemove ? "edit-delete-symbolic" : "")
+                onClicked: {
+                    if (cf.editing) {
+                        cf.commit();
+                    } else if (cf.confirmRemove) {
+                        cf.confirmRemove = false;
+                        page.request("POST", "/api/key", {provider: "cloudflare", key: ""});
+                    } else {
+                        cf.editing = true;
+                    }
+                }
+            }
+
+            QQC2.ToolButton {
+                opacity: (cf.editing || cf.saved) ? 1 : 0
+                enabled: cf.editing || cf.saved
+                icon.name: (cf.editing || cf.confirmRemove) ? "dialog-cancel-symbolic" : "edit-delete-symbolic"
+                text: (cf.editing || cf.confirmRemove) ? "Cancel" : "Remove key"
+                display: QQC2.AbstractButton.IconOnly
+                QQC2.ToolTip.text: text
+                QQC2.ToolTip.visible: hovered
+                onClicked: {
+                    if (cf.editing) {
+                        tokenField.text = "";
+                        cf.editing = false;
+                    } else {
+                        cf.confirmRemove = !cf.confirmRemove;
+                    }
+                }
+            }
+        }
+
+        QQC2.TextField {
+            id: tokenField
+            visible: cf.editing
+            Layout.minimumWidth: Kirigami.Units.gridUnit * 14
+            echoMode: TextInput.Password
+            placeholderText: "API token"
+            onAccepted: cf.commit()
+        }
+
+        QQC2.Label {
+            visible: cf.editing || !cf.saved
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            textFormat: Text.StyledText
+            text: "Free: about 6 photoreal FLUX.2 wallpapers a day, tried after Gemini and OpenAI. "
+                  + "<a href=\"https://dash.cloudflare.com/profile/api-tokens\">Create a token</a> "
+                  + "with Workers AI access; your account ID is on the Cloudflare dashboard."
+            onLinkActivated: link => Qt.openUrlExternally(link)
         }
     }
 }

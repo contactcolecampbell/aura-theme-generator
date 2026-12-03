@@ -69,6 +69,11 @@ class AuraConfig:
     ai_wallpapers_enabled: bool = False
     ai_wallpaper_model: str = "gemini-3.1-flash-image"
     ai_wallpaper_ratio: float = 0.35
+    # Cloudflare Workers AI image generation (the API token lives in KWallet as provider "cloudflare").
+    cloudflare_account_id: str = ""
+    # Local Z-Image Turbo fallback via stable-diffusion.cpp; only runs on AC power.
+    local_ai_enabled: bool = True
+    local_ai_dir: str = "~/.local/share/aura/local-model"
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
@@ -102,6 +107,14 @@ class AuraConfig:
         else:
             self.ai_wallpaper_model = self.ai_wallpaper_model.strip()
         self.ai_wallpaper_ratio = max(0.0, min(1.0, float(self.ai_wallpaper_ratio)))
+        self.cloudflare_account_id = "".join(
+            ch for ch in str(self.cloudflare_account_id or "") if ch.isalnum()
+        )[:64]
+        self.local_ai_enabled = bool(self.local_ai_enabled)
+        if not isinstance(self.local_ai_dir, str) or not self.local_ai_dir.strip():
+            self.local_ai_dir = "~/.local/share/aura/local-model"
+        else:
+            self.local_ai_dir = self.local_ai_dir.strip()
         self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
         self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
         self.smooth_theme_transition = bool(self.smooth_theme_transition)

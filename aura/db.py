@@ -165,6 +165,12 @@ class AuraDB:
                 ON chat_messages(theme_id, id DESC);
             """
         )
+        # Where a "Why?" note applies: 'theme', 'global' or 'both' (added after release 1).
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(feedback_events)")}
+        if "scope" not in columns:
+            self.conn.execute(
+                "ALTER TABLE feedback_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'"
+            )
         self.conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -941,6 +947,56 @@ class AuraDB:
             )
         return True
 
+    def set_feedback_scope(self, wallpaper_id: int, vote: int, scope: str) -> bool:
+        """Set where the latest note on this wallpaper's vote applies: 'theme', 'global' or 'both'."""
+        if scope not in ("theme", "global", "both"):
+            scope = "both"
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE feedback_events SET scope = ? WHERE id = (
+                    SELECT id FROM feedback_events WHERE wallpaper_id = ? AND vote = ?
+                    ORDER BY created_at DESC, id DESC LIMIT 1
+                )
+                """,
+                (scope, wallpaper_id, vote),
+            )
+        return bool(cur.rowcount)
+
+    def get_hidden_wallpapers(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Wallpapers marked "Never show", most recently hidden first, with when and why."""
+        rows = self.conn.execute(
+            """
+            SELECT w.id, w.source, w.title, w.source_url, w.url_thumb, w.width, w.height,
+                   (SELECT MAX(f.created_at) FROM feedback_events f
+                     WHERE f.wallpaper_id = w.id AND f.vote = -1) AS hidden_at,
+                   (SELECT f.reason_text FROM feedback_events f
+                     WHERE f.wallpaper_id = w.id AND f.vote = -1
+                     ORDER BY f.created_at DESC, f.id DESC LIMIT 1) AS reason
+            FROM wallpapers w
+            WHERE w.status = 'banned'
+            ORDER BY hidden_at DESC NULLS LAST, w.id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def unhide_wallpaper(self, wallpaper_id: int) -> bool:
+        """Lift a "Never show" for good: it can be shown again and no longer counts against it."""
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE wallpapers SET status = 'shown' WHERE id = ? AND status = 'banned'",
+                (wallpaper_id,),
+            )
+            if not cur.rowcount:
+                return False
+            self.conn.execute("DELETE FROM banned_phashes WHERE wallpaper_id = ?", (wallpaper_id,))
+            self.conn.execute(
+                "DELETE FROM feedback_events WHERE wallpaper_id = ? AND vote = -1", (wallpaper_id,)
+            )
+        return True
+
     # ---- Query helpers for recommender & UI ----
 
     def clear_theme_queue(self, theme_id: int) -> int:
@@ -1109,10 +1165,16 @@ class AuraDB:
     def get_recent_feedback(
         self, theme_id: int | None = None, limit: int = 40
     ) -> list[dict[str, Any]]:
+        """Recent votes for one theme (theme_id) or for the global taste (None).
+
+        A note only reaches the profiles its scope covers: theme-only notes are blanked for the
+        global taste and global-only notes for the theme's taste. The votes themselves still count.
+        """
         if theme_id is not None:
             rows = self.conn.execute(
                 """
-                SELECT f.*, w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
+                SELECT f.id, f.wallpaper_id, f.theme_id, f.vote, CASE WHEN f.scope = 'global' THEN '' ELSE f.reason_text END AS reason_text, f.solar_phase, f.created_at, f.scope,
+                       w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
                        w.tags_json, w.title, w.source
                 FROM feedback_events f
                 JOIN wallpapers w ON w.id = f.wallpaper_id
@@ -1125,7 +1187,8 @@ class AuraDB:
         else:
             rows = self.conn.execute(
                 """
-                SELECT f.*, w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
+                SELECT f.id, f.wallpaper_id, f.theme_id, f.vote, CASE WHEN f.scope = 'theme' THEN '' ELSE f.reason_text END AS reason_text, f.solar_phase, f.created_at, f.scope,
+                       w.mean_luma, w.saturation, w.busyness, w.dominant_hue,
                        w.tags_json, w.title, w.source
                 FROM feedback_events f
                 JOIN wallpapers w ON w.id = f.wallpaper_id
