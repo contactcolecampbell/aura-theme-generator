@@ -19,6 +19,7 @@ from aiohttp import web
 from PIL import Image
 
 from aura.ai_image import (
+    AUTO_LOCAL_MODEL,
     LOCAL_MODEL_FILES,
     LOCAL_MODELS,
     generate_ai_wallpaper_detailed,
@@ -302,7 +303,8 @@ def _install(models: Path, key: str) -> None:
 
 class TestLocalModelChoice(unittest.TestCase):
     def test_registry_matches_config_choices(self) -> None:
-        self.assertEqual(set(LOCAL_MODELS), set(VALID_LOCAL_AI_MODELS))
+        self.assertEqual(set(LOCAL_MODELS) | {AUTO_LOCAL_MODEL}, set(VALID_LOCAL_AI_MODELS))
+        self.assertEqual(AuraConfig(local_ai_model="Auto").normalize().local_ai_model, "auto")
         self.assertEqual(AuraConfig(local_ai_model="KREA2-turbo").normalize().local_ai_model, "krea2-turbo")
         self.assertEqual(AuraConfig(local_ai_model="flux9000").normalize().local_ai_model, "z-image-turbo")
         self.assertEqual(AuraConfig(ai_imagination="Often").normalize().ai_imagination, "often")

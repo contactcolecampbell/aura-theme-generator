@@ -140,7 +140,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="AI wallpapers: status, on/off, imaginative touches, or the local model",
         description=(
             "aura ai [status|on|off]; aura ai imagination never|sometimes|often; "
-            "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo"
+            "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo|auto "
+            "(auto alternates the heavier models and learns from your votes which one to use)"
         ),
     )
     ai_p.add_argument(
@@ -274,14 +275,17 @@ def main(argv: list[str] | None = None) -> int:
                         f"ratio={cfg.get('ai_wallpaper_ratio', 0.35)})"
                     )
                     print(f"Imaginative touches: {cfg.get('ai_imagination', 'sometimes')}")
-                    print(f"Local model: {cfg.get('local_ai_model', 'z-image-turbo')}")
+                    local = cfg.get("local_ai_model", "z-image-turbo")
+                    if local == "auto":
+                        local += " (alternates Krea 2 and ERNIE, learns from your votes)"
+                    print(f"Local model: {local}")
                 return 0
             if args.action in ("imagination", "model"):
                 key = "ai_imagination" if args.action == "imagination" else "local_ai_model"
                 choices = (
                     ("never", "sometimes", "often")
                     if args.action == "imagination"
-                    else ("z-image-turbo", "krea2-turbo", "ernie-image-turbo")
+                    else ("z-image-turbo", "krea2-turbo", "ernie-image-turbo", "auto")
                 )
                 if args.value not in choices:
                     print(f"Choose one of: {', '.join(choices)}", file=sys.stderr)

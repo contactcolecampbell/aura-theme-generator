@@ -22,10 +22,10 @@ KCM.SimpleKCM {
         if (list.length === 0) {
             return [{ key: "z-image-turbo", text: "Z-Image Turbo" }];
         }
+        const kind = { light: " (lighter)", heavy: " (heavier)", auto: " (learns from your votes)" };
         return list.map(m => ({
             key: m.key,
-            text: m.label + (m.weight === "light" ? " (lighter)" : " (heavier)")
-                  + (m.installed ? "" : ", not installed")
+            text: m.label + (kind[m.weight] || "") + (m.installed ? "" : ", not installed")
         }));
     }
 
@@ -235,6 +235,11 @@ KCM.SimpleKCM {
             text: {
                 const s = page.imageStatus;
                 const chosen = (s.local_models || []).find(m => m.key === page.localModelKey) || {};
+                const auto = chosen.key === "auto";
+                if (auto && !chosen.installed) {
+                    return "Neither heavier model is downloaded yet (scripts/setup-local-model.sh "
+                           + "krea2-turbo ernie-image-turbo), so Z-Image Turbo is used.";
+                }
                 if (chosen.key && !chosen.installed) {
                     return chosen.label + " is not downloaded yet (scripts/setup-local-model.sh "
                            + chosen.key + "), so Z-Image Turbo is used.";
@@ -243,9 +248,21 @@ KCM.SimpleKCM {
                     return "No local model is installed (scripts/setup-local-model.sh).";
                 }
                 const power = s.on_ac_power ? "plugged in now" : "on battery now, so it waits";
-                const ram = chosen.ram_gb ? ", about " + Math.round(chosen.ram_gb) + " GB of RAM free" : "";
-                return "Runs only while plugged in (" + power + ") with the CPU and GPU mostly idle" + ram
-                       + ". Tried after Gemini, OpenAI and Cloudflare.";
+                const ram = chosen.ram_gb
+                    ? (auto ? ", up to " : ", about ") + Math.round(chosen.ram_gb) + " GB of RAM free" : "";
+                let learned = "";
+                if (auto) {
+                    const votes = s.model_votes || {};
+                    const heavy = (s.local_models || []).filter(m => m.weight === "heavy" && m.installed);
+                    const made = heavy.filter(m => (votes[m.key] || {}).made > 0).map(m => {
+                        const v = votes[m.key];
+                        return m.short + " drew " + v.made + " (" + v.liked + " saved, " + v.disliked + " hidden)";
+                    });
+                    learned = "Takes turns, then favours the one whose pictures you save for each kind of scene. "
+                              + (made.length ? "So far " + made.join(", ") + ". " : "");
+                }
+                return learned + "Runs only while plugged in (" + power + ") with the CPU and GPU mostly idle"
+                       + ram + ". Tried after Gemini, OpenAI and Cloudflare.";
             }
         }
 

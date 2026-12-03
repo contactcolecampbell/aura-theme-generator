@@ -31,6 +31,14 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
      Acceptable Use Policy.
    - `ernie-image-turbo` (heavier): ERNIE-Image-Turbo Q8_0 with Ministral 3 3B, Apache-2.0, ~58 s,
      12.5 GB RAM free.
+   - `auto` ("Alternate Krea 2 and ERNIE"): the two heavier models take turns, and every AI wallpaper
+     remembers which model drew it (`wallpapers.gen_model`). A Save counts as a like for that model while
+     the picture stays saved, a Never show as a dislike. Once the votes add up, each new scene goes to the
+     model more likely to be liked for scenes like it: votes count most for the same theme and time of day
+     and for shared subjects (city streets, neon, snow, landscapes, rain, vehicles, people, night sky,
+     interiors, festive), and the other model still gets an occasional turn (Thompson sampling,
+     `aura/model_chooser.py`). If the chosen model does not fit in the RAM free right now, the other one
+     draws. Configure shows how many each drew and how they were voted on; the log says why each was picked.
    `scripts/setup-local-model.sh <key>` downloads and checksums a model into `~/.local/share/aura/local-model/`
    (`bin/sd-cli` is built with CUDA, see the script). A heavy model that is not downloaded falls back to
    Z-Image Turbo.
@@ -76,7 +84,7 @@ aura resume                    # Resume rotation
 aura favorites                 # List favorites
 aura history                   # Recent rotation log
 aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|sometimes|often
-aura ai model krea2-turbo      # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo
+aura ai model auto             # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo|auto
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

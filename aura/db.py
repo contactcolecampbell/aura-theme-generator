@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +190,11 @@ class AuraDB:
         if "gen_prompt" not in wp_columns:
             self.conn.execute(
                 "ALTER TABLE wallpapers ADD COLUMN gen_prompt TEXT NOT NULL DEFAULT ''"
+            )
+        # The image model that drew an AI wallpaper (local model key or cloud model name).
+        if "gen_model" not in wp_columns:
+            self.conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN gen_model TEXT NOT NULL DEFAULT ''"
             )
         self.conn.commit()
 
@@ -583,6 +589,7 @@ class AuraDB:
         palette: dict[str, Any] | None = None,
         tags: list[str] | None = None,
         gen_prompt: str = "",
+        gen_model: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         """Insert or update a wallpaper without overwriting existing status/upvotes/bans."""
@@ -603,8 +610,8 @@ class AuraDB:
                         source, external_id, phash, title, author, author_url, source_url,
                         license, url_full, url_thumb, width, height, local_path,
                         mean_luma, saturation, busyness, dominant_hue,
-                        palette_json, tags_json, gen_prompt, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+                        palette_json, tags_json, gen_prompt, gen_model, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
                     """,
                     (
                         source,
@@ -627,6 +634,7 @@ class AuraDB:
                         palette_json,
                         tags_json,
                         gen_prompt,
+                        gen_model,
                         ts,
                     ),
                 )
@@ -653,7 +661,8 @@ class AuraDB:
                         dominant_hue = COALESCE(?, dominant_hue),
                         palette_json = CASE WHEN ? != '{}' THEN ? ELSE palette_json END,
                         tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END,
-                        gen_prompt = CASE WHEN ? != '' THEN ? ELSE gen_prompt END
+                        gen_prompt = CASE WHEN ? != '' THEN ? ELSE gen_prompt END,
+                        gen_model = CASE WHEN ? != '' THEN ? ELSE gen_model END
                     WHERE id = ?
                     """,
                     (
@@ -675,6 +684,7 @@ class AuraDB:
                         palette_json, palette_json,
                         tags_json, tags_json,
                         gen_prompt, gen_prompt,
+                        gen_model, gen_model,
                         wp_id,
                     ),
                 )
@@ -1105,6 +1115,54 @@ class AuraDB:
 
     # ---- Query helpers for recommender & UI ----
 
+
+    def get_model_votes(self, models: Sequence[str]) -> list[dict[str, Any]]:
+        """Current verdicts on AI wallpapers these models drew: +1 while still saved, -1 after Never show.
+
+        The latest vote on each wallpaper counts, in the theme and time of day it was cast in.
+        """
+        if not models:
+            return []
+        marks = ",".join("?" for _ in models)
+        rows = self.conn.execute(
+            f"""
+            SELECT w.gen_model AS model, w.gen_prompt AS scene, w.status,
+                   f.vote, f.theme_id, f.solar_phase AS phase
+            FROM wallpapers w
+            JOIN feedback_events f ON f.id = (
+                SELECT e.id FROM feedback_events e WHERE e.wallpaper_id = w.id
+                ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+            )
+            WHERE w.source = 'ai_gen' AND w.gen_model IN ({marks})
+            """,
+            tuple(models),
+        ).fetchall()
+        return [
+            {
+                "model": str(r["model"]),
+                "vote": int(r["vote"]),
+                "theme_id": r["theme_id"],
+                "phase": str(r["phase"] or ""),
+                "scene": str(r["scene"] or ""),
+            }
+            for r in rows
+            if int(r["vote"]) < 0 or r["status"] == "favorite"  # an un-saved picture no longer counts
+        ]
+
+    def get_model_usage(self, models: Sequence[str]) -> dict[str, dict[str, float]]:
+        """How many AI wallpapers each model drew and when it last drew one."""
+        if not models:
+            return {}
+        marks = ",".join("?" for _ in models)
+        rows = self.conn.execute(
+            f"""
+            SELECT gen_model, COUNT(*) AS made, MAX(created_at) AS last
+            FROM wallpapers WHERE source = 'ai_gen' AND gen_model IN ({marks})
+            GROUP BY gen_model
+            """,
+            tuple(models),
+        ).fetchall()
+        return {str(r["gen_model"]): {"made": int(r["made"]), "last": float(r["last"])} for r in rows}
     def clear_theme_queue(self, theme_id: int) -> int:
         """Delete unshown queued links for a theme so steered searches fetch fresh results."""
         with self.conn:

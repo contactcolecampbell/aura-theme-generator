@@ -14,7 +14,8 @@ VALID_SOLAR_MODES = ("auto", "light", "dark")
 # How often an AI wallpaper gets one grounded imaginative touch (see aura/art_director.py).
 VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
 # Keys of aura.ai_image.LOCAL_MODELS (kept here so the config does not import the generators).
-VALID_LOCAL_AI_MODELS = ("z-image-turbo", "krea2-turbo", "ernie-image-turbo")
+# "auto" alternates the heavier models and learns from votes which one to use (aura.model_chooser).
+VALID_LOCAL_AI_MODELS = ("z-image-turbo", "krea2-turbo", "ernie-image-turbo", "auto")
 
 
 @dataclass

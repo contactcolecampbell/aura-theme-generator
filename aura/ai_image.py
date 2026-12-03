@@ -84,10 +84,11 @@ class LocalModel:
 
     key: str
     label: str
+    short: str  # "Krea 2", for "Alternate Krea 2 and ERNIE"
     weight: str  # "light" or "heavy"
     files: dict[str, str]  # role ("diffusion", "llm", "vae") -> file name
-    # RAM one 1792x1120 render takes: the largest drop in MemAvailable over 5 renders on an
-    # RTX 5070 Laptop (8 GB) with --offload-to-cpu, rounded up to 0.5 GB (2026-12-03 bake-off).
+    # RAM one 1792x1120 render takes, in GiB: the largest drop in MemAvailable over 5 renders on
+    # an RTX 5070 Laptop (8 GB) with --offload-to-cpu, rounded up to 0.5 (2026-12-03 bake-off).
     ram_gb: float
     steps: int = 8
     cfg_scale: float = 1.0
@@ -100,6 +101,7 @@ LOCAL_MODELS: dict[str, LocalModel] = {
     "z-image-turbo": LocalModel(
         key="z-image-turbo",
         label="Z-Image Turbo",
+        short="Z-Image",
         weight="light",
         files={
             "diffusion": "z_image_turbo-Q6_K.gguf",
@@ -111,6 +113,7 @@ LOCAL_MODELS: dict[str, LocalModel] = {
     "krea2-turbo": LocalModel(
         key="krea2-turbo",
         label="Krea 2 Turbo",
+        short="Krea 2",
         weight="heavy",
         files={
             "diffusion": "Krea-2-Turbo-Q6_K.gguf",
@@ -122,6 +125,7 @@ LOCAL_MODELS: dict[str, LocalModel] = {
     "ernie-image-turbo": LocalModel(
         key="ernie-image-turbo",
         label="ERNIE-Image Turbo",
+        short="ERNIE",
         weight="heavy",
         files={
             "diffusion": "ernie-image-turbo-Q8_0.gguf",
@@ -134,6 +138,10 @@ LOCAL_MODELS: dict[str, LocalModel] = {
 # Free RAM kept for the rest of the desktop while a render runs.
 RAM_HEADROOM_GB = 2.0
 DEFAULT_LOCAL_MODEL = "z-image-turbo"
+HEAVY_LOCAL_MODELS = tuple(k for k, m in LOCAL_MODELS.items() if m.weight == "heavy")
+# local_ai_model = "auto": alternate the heavier models, then favour the one whose pictures get
+# saved for each kind of scene (aura.model_chooser). The daemon resolves it to a model key.
+AUTO_LOCAL_MODEL = "auto"
 LOCAL_MODEL_NAME = DEFAULT_LOCAL_MODEL
 LOCAL_MODEL_FILES = LOCAL_MODELS[DEFAULT_LOCAL_MODEL].files
 POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
@@ -202,10 +210,15 @@ def _mem_available_gb(meminfo: Path = Path("/proc/meminfo")) -> float | None:
     try:
         for line in meminfo.read_text().splitlines():
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) / 1e6  # kB -> GB
+                return int(line.split()[1]) / 1048576  # KiB -> GiB, like LocalModel.ram_gb
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def free_ram_gb() -> float | None:
+    """RAM available to a new render now, in GiB (None if unknown)."""
+    return _mem_available_gb()
 
 
 def _cpu_times(stat: Path = Path("/proc/stat")) -> tuple[int, int] | None:

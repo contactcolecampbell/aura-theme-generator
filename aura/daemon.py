@@ -22,8 +22,12 @@ from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
 from aura.ai_image import (
+    AUTO_LOCAL_MODEL,
+    DEFAULT_LOCAL_MODEL,
+    HEAVY_LOCAL_MODELS,
     LOCAL_MODELS,
     build_wallpaper_prompt,
+    free_ram_gb,
     generate_ai_wallpaper_detailed,
     is_on_ac_power,
     local_model_ram_gb,
@@ -48,6 +52,7 @@ from aura.intelligence import (
     sanitize_search_query,
 )
 from aura.llm import LLMClient
+from aura.model_chooser import ModelVote, choose_model
 from aura.palette import AdaptivePalette, generate_palette, palette_distance, run_user_hooks
 from aura.paths import AuraPaths, ensure_dirs, get_paths
 from aura.plasma import (
@@ -971,11 +976,37 @@ class AuraDaemon:
                 {
                     "key": key,
                     "label": model.label,
+                    "short": model.short,
                     "weight": model.weight,
                     "installed": bool(st["installed"]),
                     "ram_gb": local_model_ram_gb(key) if st["installed"] else None,
                 }
             )
+        heavy = [m for m in models if m["weight"] == "heavy" and m["installed"]]
+        auto = {
+            "key": AUTO_LOCAL_MODEL,
+            "label": "Alternate " + " and ".join(LOCAL_MODELS[k].short for k in HEAVY_LOCAL_MODELS),
+            "weight": "auto",
+            "installed": bool(heavy),
+            "ram_gb": max((m["ram_gb"] for m in heavy), default=None),
+        }
+        models.append(auto)
+        if self.config.local_ai_model == AUTO_LOCAL_MODEL:
+            local = {
+                "installed": bool(heavy) or bool(local["installed"]),
+                "model": AUTO_LOCAL_MODEL,
+                "label": auto["label"],
+            }
+        usage = self.db.get_model_usage(list(LOCAL_MODELS))
+        votes = self.db.get_model_votes(list(LOCAL_MODELS))
+        model_votes = {
+            key: {
+                "made": int(usage.get(key, {}).get("made", 0)),
+                "liked": sum(1 for v in votes if v["model"] == key and v["vote"] > 0),
+                "disliked": sum(1 for v in votes if v["model"] == key and v["vote"] < 0),
+            }
+            for key in LOCAL_MODELS
+        }
         return {
             "cloudflare": bool(self.config.cloudflare_account_id and self.secrets.get_key("cloudflare")),
             "cloudflare_account_id": self.config.cloudflare_account_id,
@@ -984,17 +1015,52 @@ class AuraDaemon:
             "local_model": local["model"],
             "local_label": local["label"],
             "local_models": models,
+            "model_votes": model_votes,
             "on_ac_power": is_on_ac_power(),
         }
+
+    def _resolve_local_model(
+        self, theme: dict[str, Any], solar_phase: str, scene: str
+    ) -> tuple[str, str]:
+        """The local model to draw this scene with, and why (local_ai_model = "auto" chooses)."""
+        key = self.config.local_ai_model
+        if key != AUTO_LOCAL_MODEL:
+            return key, ""
+        sd_binary, model_dir = self._local_ai_paths()
+        heavy = [k for k in HEAVY_LOCAL_MODELS if local_model_status(model_dir, sd_binary, k)["installed"]]
+        if not heavy:
+            return DEFAULT_LOCAL_MODEL, "no heavier model is downloaded"
+        choice = choose_model(
+            heavy,
+            theme_id=theme.get("id"),
+            phase=solar_phase,
+            scene=scene,
+            votes=[ModelVote(**v) for v in self.db.get_model_votes(heavy)],
+            last_used={m: u["last"] for m, u in self.db.get_model_usage(heavy).items()},
+            rng=self.rng,
+            labels={k: LOCAL_MODELS[k].short for k in heavy},
+        )
+        # Skip a model that cannot fit in the RAM free right now if another one can.
+        free = free_ram_gb()
+        fits = [m for m in choice.ranked if free is None or local_model_ram_gb(m) <= free]
+        pick = fits[0] if fits else choice.model
+        if pick != choice.model:
+            return pick, f"{choice.reason}; {LOCAL_MODELS[pick].short} fits in the free RAM"
+        return pick, choice.reason
 
     def _has_ai_image_key(self) -> bool:
         if self.llm._get_key("gemini") or self.llm._get_key("openai") or self._cloudflare_token():
             return True
         if self.config.local_ai_enabled:
             sd_binary, model_dir = self._local_ai_paths()
+            keys = (
+                [*HEAVY_LOCAL_MODELS, DEFAULT_LOCAL_MODEL]
+                if self.config.local_ai_model == AUTO_LOCAL_MODEL
+                else [self.config.local_ai_model, DEFAULT_LOCAL_MODEL]
+            )
             return any(
                 local_model_status(model_dir, sd_binary, key)["installed"]
-                for key in dict.fromkeys([self.config.local_ai_model, "z-image-turbo"])
+                for key in dict.fromkeys(keys)
             )
         return False
 
@@ -1095,6 +1161,7 @@ class AuraDaemon:
             )
             if scene is None:
                 break
+            local_key, local_reason = self._resolve_local_model(theme, phase, scene.scene)
             scenes.append(
                 {
                     "scene": scene.scene,
@@ -1102,6 +1169,8 @@ class AuraDaemon:
                     "prompt": scene.prompt,
                     "imaginative": scene.imaginative,
                     "provider": scene.provider,
+                    "local_model": local_key,
+                    "local_reason": local_reason,
                 }
             )
         return {
@@ -1152,6 +1221,11 @@ class AuraDaemon:
                 rng=self.rng,
             )
             gen_prompt = prompt_text
+        local_key, local_reason = (
+            self._resolve_local_model(theme, solar_phase, gen_prompt)
+            if use_local
+            else (self.config.local_ai_model, "")
+        )
         gen_res = await generate_ai_wallpaper_detailed(
             self.session,
             gemini_api_key=gemini_key,
@@ -1166,7 +1240,7 @@ class AuraDaemon:
             cloudflare_api_token=self._cloudflare_token(),
             local_sd_binary=sd_binary if use_local else None,
             local_model_dir=model_dir if use_local else None,
-            local_model_key=self.config.local_ai_model,
+            local_model_key=local_key,
             cooldowns=self._ai_cooldowns,
         )
         if gen_res.image is None:
@@ -1180,6 +1254,12 @@ class AuraDaemon:
 
         gen = gen_res.image
         self._clear_ai_error_state()
+        if gen.provider == "local":
+            LOG.info(
+                "Drawn on this computer by %s%s",
+                LOCAL_MODELS[gen.model].label if gen.model in LOCAL_MODELS else gen.model,
+                f" ({local_reason})" if local_reason else "",
+            )
 
         try:
             feats = analyze_image(gen.path)
@@ -1247,6 +1327,7 @@ class AuraDaemon:
             palette=palette_meta,
             tags=tags,
             gen_prompt=gen_prompt,
+            gen_model=gen.model,
         )
         return {
             "id": int(wp["id"]),
