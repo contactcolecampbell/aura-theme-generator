@@ -987,6 +987,69 @@ class AuraDB:
         ).fetchall()
         return {str(r["solar_phase"]) for r in rows}
 
+    def get_saved_wallpapers(self) -> list[dict[str, Any]]:
+        """Return all saved (favorited) wallpapers newest-saved first with theme & phase tags."""
+        rows = self.conn.execute(
+            """
+            SELECT w.*
+            FROM wallpapers w
+            WHERE w.status = 'favorite'
+            ORDER BY COALESCE(w.last_upvoted_at, w.created_at) DESC, w.upvotes DESC, w.id DESC
+            """
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            wp = self._row_to_wallpaper(r)
+            if wp is None:
+                continue
+            wp_id = int(wp["id"])
+            theme_rows = self.conn.execute(
+                """
+                SELECT DISTINCT t.slug, t.name
+                FROM themes t
+                WHERE t.kind != 'favorites'
+                  AND (
+                      t.id IN (SELECT wt.theme_id FROM wallpaper_themes wt WHERE wt.wallpaper_id = ?)
+                      OR t.id IN (
+                          SELECT fe.theme_id FROM feedback_events fe
+                          WHERE fe.wallpaper_id = ? AND fe.vote = 1 AND fe.theme_id IS NOT NULL
+                      )
+                      OR t.id IN (
+                          SELECT hl.theme_id FROM history_log hl
+                          WHERE hl.wallpaper_id = ? AND hl.theme_id IS NOT NULL
+                      )
+                  )
+                ORDER BY t.name COLLATE NOCASE ASC
+                """,
+                (wp_id, wp_id, wp_id),
+            ).fetchall()
+            wp["themes"] = [
+                {"slug": str(tr["slug"]), "name": str(tr["name"])} for tr in theme_rows
+            ]
+            wp["phases"] = sorted(self.get_favorite_phases(wp_id))
+            items.append(wp)
+        return items
+
+    def remove_favorite(self, wallpaper_id: int) -> dict[str, Any] | None:
+        """Remove a wallpaper from Saved without banning it."""
+        wp = self.get_wallpaper(int(wallpaper_id))
+        if wp is None or wp.get("status") != "favorite":
+            return None
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE wallpapers SET
+                    status = 'shown',
+                    upvotes = 0,
+                    favorite_path = NULL,
+                    last_upvoted_at = NULL,
+                    last_upvoted_seq = NULL
+                WHERE id = ?
+                """,
+                (int(wallpaper_id),),
+            )
+        return wp
+
     def get_recent_history(self, limit: int = 30) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """

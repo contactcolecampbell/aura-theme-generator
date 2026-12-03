@@ -17,14 +17,16 @@ PlasmoidItem {
     property var auraState: null
     property var auraConfig: ({})
     property var providerList: []
+    property var savedWallpapers: []
     property var chatMessages: []
     property var llmStatus: ({})
     property bool daemonOnline: false
     property bool busy: false
     property bool chatBusy: false
-    property string activeTab: "chat"  // "chat" | "controls" | "settings"
+    property string activeTab: "chat"  // "chat" | "saved" | "controls" | "settings"
     property string statusNotice: ""
     property string _lastChatThemeSlug: ""
+    property int _lastFavCount: -1
 
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
     Plasmoid.icon: "aura-symbolic"
@@ -50,6 +52,13 @@ PlasmoidItem {
     function applyStatePayload(obj) {
         if (!obj || typeof obj !== "object") {
             return;
+        }
+        if (obj.config && typeof obj.config === "object") {
+            auraConfig = obj.config;
+        }
+        const hasInlineFavs = !!(obj.favorites && Array.isArray(obj.favorites));
+        if (hasInlineFavs) {
+            savedWallpapers = obj.favorites;
         }
         if (obj.active_theme) {
             auraState = obj;
@@ -77,6 +86,13 @@ PlasmoidItem {
             }
         } else if (obj.error) {
             statusNotice = String(obj.error);
+        }
+        const favCount = (auraState && auraState.favorites_count !== undefined) ? Number(auraState.favorites_count) : -1;
+        if (favCount >= 0 && favCount !== _lastFavCount) {
+            _lastFavCount = favCount;
+            if (!hasInlineFavs) {
+                fetchFavorites();
+            }
         }
         if (obj.messages) {
             chatMessages = obj.messages;
@@ -193,9 +209,27 @@ PlasmoidItem {
         postApi("/api/apply_wallpaper", {id: Number(wpId)}, true);
     }
 
+    function fetchFavorites() {
+        getApi("/api/favorites", function(parsed) {
+            if (parsed && parsed.favorites) {
+                savedWallpapers = parsed.favorites;
+            }
+        });
+    }
+
+    function unfavoriteWallpaper(wpId) {
+        postApi("/api/unfavorite", {id: Number(wpId)}, false, function(parsed) {
+            if (parsed && parsed.favorites) {
+                savedWallpapers = parsed.favorites;
+            }
+        });
+    }
+
     onActiveTabChanged: {
         if (activeTab === "chat") {
             fetchChat();
+        } else if (activeTab === "saved") {
+            fetchFavorites();
         } else if (activeTab === "settings") {
             fetchSettings();
         }
@@ -240,6 +274,8 @@ PlasmoidItem {
             root.fetchState();
             if (root.activeTab === "settings") {
                 root.fetchSettings();
+            } else if (root.activeTab === "saved") {
+                root.fetchFavorites();
             } else if (root.activeTab === "chat") {
                 root.fetchChat();
             }
@@ -248,6 +284,8 @@ PlasmoidItem {
 
     Component.onCompleted: {
         fetchState();
+        fetchSettings();
+        fetchFavorites();
         fetchChat();
     }
 

@@ -29,10 +29,12 @@ PlasmaExtras.Representation {
     readonly property int metaPt: Math.max(11, bodyPt - 1)
 
     readonly property real desiredHeight: {
-        const hdrH = rep.header ? rep.header.implicitHeight : 56;
+        const hdrH = rep.header ? rep.header.implicitHeight : 76;
         let bodyH = mainCol.implicitHeight;
         if (rep.plasmoidRoot.activeTab === "settings") {
             bodyH = settingsCol.implicitHeight;
+        } else if (rep.plasmoidRoot.activeTab === "saved") {
+            bodyH = savedCol.implicitHeight;
         } else if (rep.plasmoidRoot.activeTab === "chat") {
             bodyH = chatCol.implicitHeight;
         }
@@ -44,7 +46,7 @@ PlasmaExtras.Representation {
     Plasmoid.backgroundHints: inPanel ? PlasmaCore.Types.NoBackground : PlasmaCore.Types.DefaultBackground
     collapseMarginsHint: true
     Layout.minimumWidth: Kirigami.Units.gridUnit * 27
-    Layout.preferredWidth: Kirigami.Units.gridUnit * 29
+    Layout.preferredWidth: Kirigami.Units.gridUnit * 30
     Layout.minimumHeight: Math.min(Kirigami.Units.gridUnit * 59, desiredHeight)
     Layout.preferredHeight: Math.min(Kirigami.Units.gridUnit * 59, desiredHeight)
 
@@ -53,6 +55,20 @@ PlasmaExtras.Representation {
         repeat: true
         running: rep.visible
         onTriggered: rep.nowTickSec = Math.floor(Date.now() / 1000)
+    }
+
+    function spinBoxValue(spin) {
+        if (spin && spin.contentItem && spin.contentItem.text !== undefined) {
+            const parsed = parseInt(String(spin.contentItem.text).replace(/[^0-9-]/g, ""), 10);
+            if (!isNaN(parsed)) {
+                const clamped = Math.max(spin.from, Math.min(spin.to, parsed));
+                if (spin.value !== clamped) {
+                    spin.value = clamped;
+                }
+                return clamped;
+            }
+        }
+        return spin ? spin.value : 0;
     }
 
     function countdownLabel() {
@@ -128,12 +144,12 @@ PlasmaExtras.Representation {
     }
 
     header: PlasmaExtras.PlasmoidHeading {
-        contentItem: RowLayout {
-            spacing: Kirigami.Units.smallSpacing
+        contentItem: ColumnLayout {
+            spacing: 6
 
-            ColumnLayout {
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: Kirigami.Units.smallSpacing
 
                 PlasmaComponents3.Label {
                     text: "Aura"
@@ -143,6 +159,7 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents3.Label {
                     Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignRight
                     text: rep.solarSubtitle()
                     font.pointSize: rep.metaPt
                     opacity: 0.78
@@ -151,9 +168,11 @@ PlasmaExtras.Representation {
             }
 
             RowLayout {
-                spacing: 2
+                Layout.fillWidth: true
+                spacing: 4
 
                 PlasmaComponents3.ToolButton {
+                    Layout.fillWidth: true
                     icon.name: "dialog-messages"
                     text: "Chat"
                     font.pointSize: rep.metaPt
@@ -163,6 +182,22 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents3.ToolButton {
+                    Layout.fillWidth: true
+                    icon.name: "rating"
+                    text: {
+                        const n = rep.plasmoidRoot.auraState
+                                  ? Number(rep.plasmoidRoot.auraState.favorites_count || 0)
+                                  : (rep.plasmoidRoot.savedWallpapers || []).length;
+                        return n > 0 ? ("Saved (" + n + ")") : "Saved";
+                    }
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: rep.plasmoidRoot.activeTab === "saved"
+                    onClicked: rep.plasmoidRoot.activeTab = "saved"
+                }
+
+                PlasmaComponents3.ToolButton {
+                    Layout.fillWidth: true
                     icon.name: "view-preview"
                     text: "Controls"
                     font.pointSize: rep.metaPt
@@ -172,6 +207,7 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents3.ToolButton {
+                    Layout.fillWidth: true
                     icon.name: "configure"
                     text: "Settings"
                     font.pointSize: rep.metaPt
@@ -551,6 +587,321 @@ PlasmaExtras.Representation {
                         const cur = (st && st.solar && st.solar.mode) ? String(st.solar.mode) : "auto";
                         if (val && val !== cur) {
                             rep.plasmoidRoot.postApi("/api/solar", {mode: val}, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Saved Wallpapers Gallery View ----
+        ColumnLayout {
+            id: savedCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Kirigami.Units.mediumSpacing
+            visible: rep.plasmoidRoot.activeTab === "saved"
+            spacing: Kirigami.Units.smallSpacing
+
+            property string themeFilter: "All themes"
+
+            readonly property var availableThemeNames: {
+                const list = rep.plasmoidRoot.savedWallpapers || [];
+                const seen = {};
+                const names = [];
+                for (let i = 0; i < list.length; i++) {
+                    const ths = list[i].themes || [];
+                    for (let j = 0; j < ths.length; j++) {
+                        const nm = String(ths[j].name || "").trim();
+                        if (nm && !seen[nm]) {
+                            seen[nm] = true;
+                            names.push(nm);
+                        }
+                    }
+                }
+                names.sort();
+                return ["All themes"].concat(names);
+            }
+
+            readonly property var filteredWallpapers: {
+                const list = rep.plasmoidRoot.savedWallpapers || [];
+                if (themeFilter === "All themes") {
+                    return list;
+                }
+                const out = [];
+                for (let i = 0; i < list.length; i++) {
+                    const ths = list[i].themes || [];
+                    for (let j = 0; j < ths.length; j++) {
+                        if (String(ths[j].name || "") === themeFilter) {
+                            out.push(list[i]);
+                            break;
+                        }
+                    }
+                }
+                return out;
+            }
+
+            onAvailableThemeNamesChanged: {
+                const idx = availableThemeNames.indexOf(themeFilter);
+                if (idx < 0) {
+                    themeFilter = "All themes";
+                    savedThemeFilter.currentIndex = 0;
+                } else if (savedThemeFilter.currentIndex !== idx) {
+                    savedThemeFilter.currentIndex = idx;
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.ComboBox {
+                    id: savedThemeFilter
+                    Layout.fillWidth: true
+                    font.pointSize: rep.metaPt
+                    model: savedCol.availableThemeNames
+                    onActivated: function(idx) {
+                        savedCol.themeFilter = String(savedCol.availableThemeNames[idx] || "All themes");
+                    }
+                }
+
+                PlasmaComponents3.Button {
+                    Layout.preferredHeight: 34
+                    font.pointSize: rep.metaPt
+                    checkable: true
+                    checked: !!(rep.activeThemeObj && rep.activeThemeObj.kind === "favorites")
+                    highlighted: checked
+                    text: "★ Cycle Saved"
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.text: "Switch Aura to cycle only Saved wallpapers"
+                    onClicked: rep.plasmoidRoot.postApi("/api/theme", {prompt: "favorites"}, true)
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "view-refresh"
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.text: "Refresh saved wallpapers"
+                    onClicked: rep.plasmoidRoot.fetchFavorites()
+                }
+            }
+
+            GridView {
+                id: savedGrid
+                Layout.fillWidth: true
+                Layout.preferredHeight: 500
+                clip: true
+                cellWidth: Math.max(140, Math.floor((savedGrid.width - 12) / 2))
+                cellHeight: 146
+                model: savedCol.filteredWallpapers
+                PlasmaComponents3.ScrollBar.vertical: PlasmaComponents3.ScrollBar {}
+
+                PlasmaComponents3.Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 32
+                    visible: savedGrid.count === 0
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    font.pointSize: rep.bodyPt
+                    opacity: 0.72
+                    text: "No saved wallpapers yet. Click 👍 Like on any wallpaper in Chat or Controls to save it here."
+                }
+
+                delegate: Item {
+                    id: savedTile
+                    required property var modelData
+                    width: savedGrid.cellWidth
+                    height: savedGrid.cellHeight
+
+                    Rectangle {
+                        id: savedCard
+                        readonly property bool isActive: !!(rep.currentWp && Number(rep.currentWp.id) === Number(savedTile.modelData.id))
+                        anchors.fill: parent
+                        anchors.margins: 4
+                        radius: Kirigami.Units.cornerRadius
+                        clip: true
+                        color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
+                        border.width: (isActive || savedCardMouse.containsMouse) ? 2 : 1
+                        border.color: (isActive || savedCardMouse.containsMouse)
+                                      ? Kirigami.Theme.highlightColor
+                                      : Qt.rgba(0.5, 0.5, 0.5, 0.28)
+
+                        Image {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            source: savedTile.modelData.path
+                                    ? ("file://" + savedTile.modelData.path)
+                                    : (savedTile.modelData.thumb_url || "")
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            cache: false
+                            smooth: true
+                        }
+
+                        MouseArea {
+                            id: savedCardMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: rep.plasmoidRoot.applyWallpaperId(savedTile.modelData.id)
+                        }
+
+                        PlasmaComponents3.ToolTip.visible: savedCardMouse.containsMouse
+                        PlasmaComponents3.ToolTip.text: {
+                            const w = savedTile.modelData;
+                            const dims = (w.width > 0 && w.height > 0) ? (" (" + w.width + "x" + w.height + ")") : "";
+                            return "Click to apply: " + String(w.title || ("#" + w.id)) + dims;
+                        }
+
+                        // Top-left Active indicator
+                        Rectangle {
+                            anchors.top: parent.top
+                            anchors.left: parent.left
+                            anchors.margins: 6
+                            visible: savedCard.isActive
+                            z: 2
+                            height: activeBadgeLbl.implicitHeight + 4
+                            width: activeBadgeLbl.implicitWidth + 10
+                            radius: 6
+                            color: Kirigami.Theme.highlightColor
+
+                            PlasmaComponents3.Label {
+                                id: activeBadgeLbl
+                                anchors.centerIn: parent
+                                text: "Active"
+                                font.pointSize: Math.max(8, rep.metaPt - 2)
+                                font.weight: Font.DemiBold
+                                color: "#ffffff"
+                            }
+                        }
+
+                        // Top-right quick overlay actions (Source link & Remove from Saved)
+                        Row {
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.margins: 6
+                            spacing: 4
+                            z: 2
+
+                            Rectangle {
+                                width: 24
+                                height: 24
+                                radius: 12
+                                visible: !!savedTile.modelData.source_url
+                                color: srcBtnMouse.containsMouse ? Qt.rgba(0, 0, 0, 0.86) : Qt.rgba(0, 0, 0, 0.58)
+
+                                Kirigami.Icon {
+                                    anchors.centerIn: parent
+                                    width: 14
+                                    height: 14
+                                    source: "internet-web-browser"
+                                    isMask: true
+                                    color: "#ffffff"
+                                }
+
+                                MouseArea {
+                                    id: srcBtnMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: Qt.openUrlExternally(savedTile.modelData.source_url)
+                                }
+
+                                PlasmaComponents3.ToolTip.visible: srcBtnMouse.containsMouse
+                                PlasmaComponents3.ToolTip.text: "Open original source page"
+                            }
+
+                            Rectangle {
+                                width: 24
+                                height: 24
+                                radius: 12
+                                color: rmBtnMouse.containsMouse ? Qt.rgba(0.75, 0.15, 0.15, 0.90) : Qt.rgba(0, 0, 0, 0.58)
+
+                                Kirigami.Icon {
+                                    anchors.centerIn: parent
+                                    width: 14
+                                    height: 14
+                                    source: "edit-delete-remove"
+                                    isMask: true
+                                    color: "#ffffff"
+                                }
+
+                                MouseArea {
+                                    id: rmBtnMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: rep.plasmoidRoot.unfavoriteWallpaper(savedTile.modelData.id)
+                                }
+
+                                PlasmaComponents3.ToolTip.visible: rmBtnMouse.containsMouse
+                                PlasmaComponents3.ToolTip.text: "Remove from Saved (does not ban)"
+                            }
+                        }
+
+                        // Bottom scrim with title, palette dots, theme & resolution
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: savedCaptionCol.implicitHeight + 10
+                            color: Qt.rgba(0, 0, 0, 0.72)
+
+                            ColumnLayout {
+                                id: savedCaptionCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                spacing: 2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+
+                                    PlasmaComponents3.Label {
+                                        Layout.fillWidth: true
+                                        text: String(savedTile.modelData.title || ("#" + savedTile.modelData.id))
+                                        font.pointSize: Math.max(9, rep.metaPt - 1)
+                                        font.weight: Font.DemiBold
+                                        color: "#ffffff"
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Row {
+                                        spacing: 3
+                                        Repeater {
+                                            model: (savedTile.modelData.palette && savedTile.modelData.palette.swatches_hex)
+                                                   ? savedTile.modelData.palette.swatches_hex.slice(0, 4)
+                                                   : []
+                                            delegate: Rectangle {
+                                                required property string modelData
+                                                width: 8
+                                                height: 8
+                                                radius: 4
+                                                color: modelData
+                                                border.width: 1
+                                                border.color: Qt.rgba(1, 1, 1, 0.4)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    font.pointSize: Math.max(8, rep.metaPt - 2)
+                                    color: "#e0e0e0"
+                                    elide: Text.ElideRight
+                                    text: {
+                                        const w = savedTile.modelData;
+                                        const ths = w.themes || [];
+                                        const lbl = ths.length > 0 ? String(ths[0].name) : String(w.source || "");
+                                        const dims = (w.width > 0 && w.height > 0) ? (" · " + w.width + "x" + w.height) : "";
+                                        const stars = Number(w.upvotes || 0) > 1 ? (" · ★" + w.upvotes) : "";
+                                        return lbl + dims + stars;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1023,15 +1374,17 @@ PlasmaExtras.Representation {
                     id: intervalSpin
                     Kirigami.FormData.label: "Interval (min):"
                     font.pointSize: rep.bodyPt
+                    editable: true
                     from: 1
                     to: 1440
-                    value: 60
+                    value: 15
                 }
 
                 PlasmaComponents3.SpinBox {
                     id: fadeSpin
                     Kirigami.FormData.label: "Fade (ms):"
                     font.pointSize: rep.bodyPt
+                    editable: true
                     from: 200
                     to: 8000
                     stepSize: 200
@@ -1117,9 +1470,11 @@ PlasmaExtras.Representation {
                         const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
                         const llmModels = ["gemini", "anthropic", "openai", "ollama", "auto"];
                         const chosenLlm = llmModels[llmProviderCombo.currentIndex] || "gemini";
+                        const chosenInterval = rep.spinBoxValue(intervalSpin);
+                        const chosenFade = rep.spinBoxValue(fadeSpin);
                         rep.plasmoidRoot.postApi("/api/config", {
-                            interval_minutes: intervalSpin.value,
-                            fade_duration_ms: fadeSpin.value,
+                            interval_minutes: chosenInterval,
+                            fade_duration_ms: chosenFade,
                             smooth_theme_transition: smoothThemeCheck.checked,
                             local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
                             ollama_enabled: ollamaCheck.checked,

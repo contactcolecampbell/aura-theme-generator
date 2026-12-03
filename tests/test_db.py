@@ -173,6 +173,58 @@ class TestAuraDB(unittest.TestCase):
         self.assertEqual(deleted, 2)
         self.assertEqual(self.db.get_chat_messages(theme["id"]), [])
 
+    def test_get_saved_wallpapers_and_remove_favorite(self) -> None:
+        base_theme = self.db.get_active_theme()
+        alpine_theme, _ = self.db.create_or_activate_theme("alpine sunrise")
+
+        w1 = self.db.upsert_wallpaper(
+            source="wallhaven",
+            external_id="fav_w1",
+            url_full="https://x/w1.jpg",
+            title="Sunrise Ridge",
+            phash=0x1111222233334444,
+        )
+        w2 = self.db.upsert_wallpaper(
+            source="unsplash",
+            external_id="fav_w2",
+            url_full="https://x/w2.jpg",
+            title="Night Cabin",
+            phash=0x5555666677778888,
+        )
+        self.db.link_wallpaper_theme(w1["id"], base_theme["id"], "day", 1.5)
+        self.db.link_wallpaper_theme(w1["id"], alpine_theme["id"], "night", 1.2)
+        self.db.link_wallpaper_theme(w2["id"], alpine_theme["id"], "night", 1.8)
+
+        self.db.record_upvote(
+            w1["id"],
+            base_theme["id"],
+            "day",
+            favorite_path="/tmp/fav_w1.jpg",
+            now=1000.0,
+        )
+        self.db.record_upvote(
+            w2["id"],
+            alpine_theme["id"],
+            "night",
+            favorite_path="/tmp/fav_w2.jpg",
+            now=2000.0,
+        )
+
+        saved = self.db.get_saved_wallpapers()
+        self.assertEqual([w["id"] for w in saved], [w2["id"], w1["id"]])
+        self.assertEqual([t["name"] for t in saved[1]["themes"]], ["Alpine Sunrise", "Mountains"])
+        self.assertEqual(saved[1]["phases"], ["day", "night"])
+
+        removed = self.db.remove_favorite(w1["id"])
+        self.assertIsNotNone(removed)
+        after = self.db.get_wallpaper(w1["id"])
+        assert after is not None
+        self.assertEqual(after["status"], "shown")
+        self.assertEqual(after["upvotes"], 0)
+        self.assertIsNone(after["favorite_path"])
+        self.assertFalse(self.db.is_phash_banned(0x1111222233334444, max_hamming=6))
+        self.assertEqual([w["id"] for w in self.db.get_saved_wallpapers()], [w2["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

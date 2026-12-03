@@ -159,6 +159,10 @@ class AuraDBusInterface(ServiceInterface):
         return json.dumps({"favorites": items})
 
     @method()
+    async def RemoveFavorite(self, wallpaper_id: "i") -> "s":
+        return json.dumps(self._daemon.handle_unfavorite(int(wallpaper_id)))
+
+    @method()
     async def GetConfig(self) -> "s":
         return json.dumps(self._daemon.config.to_dict())
 
@@ -545,6 +549,17 @@ class AuraDaemon:
         async def handle_restore(_: web.Request) -> web.Response:
             return web.json_response(await restore_original_desktop(self.paths))
 
+        async def handle_favorites_get(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_get_favorites())
+
+        async def handle_unfavorite_http(request: web.Request) -> web.Response:
+            data = await request.json()
+            try:
+                wp_id = int(data.get("id") or 0)
+            except (TypeError, ValueError):
+                wp_id = 0
+            return web.json_response(self.handle_unfavorite(wp_id))
+
         app.router.add_get("/ws", handle_ws)
         app.router.add_get("/api/state", handle_state)
         app.router.add_post("/api/next", handle_next)
@@ -565,6 +580,8 @@ class AuraDaemon:
         app.router.add_post("/api/chat", handle_chat_post)
         app.router.add_post("/api/chat/clear", handle_chat_clear)
         app.router.add_post("/api/apply_wallpaper", handle_apply_wallpaper)
+        app.router.add_get("/api/favorites", handle_favorites_get)
+        app.router.add_post("/api/unfavorite", handle_unfavorite_http)
         app.router.add_get("/api/thumb/{id}", handle_thumb)
         app.router.add_post("/api/restore", handle_restore)
         return app
@@ -2455,12 +2472,86 @@ class AuraDaemon:
         self._wake_event.set()
         return {"ok": True, "state": self.build_state_payload()}
 
+    def handle_get_favorites(self) -> dict[str, Any]:
+        """Return saved (favorited) wallpapers enriched with file paths, themes, and phases."""
+        saved = self.db.get_saved_wallpapers()
+        items: list[dict[str, Any]] = []
+        for wp in saved:
+            resolved = self._resolve_wallpaper_file(wp)
+            items.append(
+                {
+                    "id": int(wp["id"]),
+                    "title": str(wp.get("title") or f"Wallpaper #{wp['id']}"),
+                    "author": str(wp.get("author") or ""),
+                    "source": str(wp.get("source") or ""),
+                    "source_url": str(wp.get("source_url") or ""),
+                    "license": str(wp.get("license") or ""),
+                    "width": int(wp.get("width") or 0),
+                    "height": int(wp.get("height") or 0),
+                    "upvotes": int(wp.get("upvotes") or 1),
+                    "mean_luma": wp.get("mean_luma"),
+                    "path": str(resolved) if resolved is not None else "",
+                    "thumb_url": f"http://127.0.0.1:{self.config.api_port}/api/thumb/{int(wp['id'])}",
+                    "palette": wp.get("palette") or {},
+                    "themes": list(wp.get("themes") or []),
+                    "phases": list(wp.get("phases") or []),
+                    "saved_at": wp.get("last_upvoted_at") or wp.get("created_at"),
+                }
+            )
+        return {"ok": True, "favorites": items, "count": len(items)}
+
+    def handle_unfavorite(self, wallpaper_id: int) -> dict[str, Any]:
+        """Remove a saved wallpaper from Favorites without banning it."""
+        removed = self.db.remove_favorite(int(wallpaper_id))
+        if removed is None:
+            return {
+                "ok": False,
+                "error": f"Saved wallpaper #{wallpaper_id} not found.",
+                "favorites": self.handle_get_favorites()["favorites"],
+                "state": self.build_state_payload(),
+            }
+
+        fav_raw = removed.get("favorite_path")
+        if fav_raw:
+            try:
+                fav_p = Path(str(fav_raw)).resolve()
+                loc_raw = removed.get("local_path")
+                loc_p = Path(str(loc_raw)).resolve() if loc_raw else None
+                fav_dir = self.paths.favorites_dir.resolve()
+                if (
+                    fav_p.is_relative_to(fav_dir)
+                    and fav_p != loc_p
+                    and fav_p.exists()
+                    and fav_p.is_file()
+                ):
+                    fav_p.unlink(missing_ok=True)
+            except Exception as exc:
+                LOG.debug("Failed unlinking unfavorited copy %s: %s", fav_raw, exc)
+
+        self.emit_state_changed()
+        return {
+            "ok": True,
+            "removed_id": int(wallpaper_id),
+            "favorites": self.handle_get_favorites()["favorites"],
+            "state": self.build_state_payload(),
+        }
+
     async def handle_update_config(self, patch_json: str) -> dict[str, Any]:
         patch = json.loads(patch_json)
         if not isinstance(patch, dict):
             return {"ok": False, "error": "Expected JSON object"}
+        old_interval = self.config.interval_minutes
         self.config.apply_patch(patch)
         save_config(self.config, self.paths.config_file)
+        if self.config.interval_minutes != old_interval:
+            now = time.time()
+            last_hist = self.db.get_last_history_entry()
+            if last_hist and last_hist.get("shown_at"):
+                elapsed = max(0.0, now - float(last_hist["shown_at"]))
+                remaining = max(5.0, self.config.interval_minutes * 60.0 - elapsed)
+                self._next_rotation_at = now + remaining
+            else:
+                self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.providers.refresh_config(self.config)
         self.solar.fallback_lat = self.config.fallback_lat
         self.solar.fallback_lon = self.config.fallback_lon
@@ -2468,6 +2559,7 @@ class AuraDaemon:
         if not self.config.ai_wallpapers_enabled:
             self._clear_ai_error_state()
         await self._reapply_current_palette()
+        self.emit_state_changed()
         self._wake_event.set()
         self._prefetch_event.set()
         return {"ok": True, "config": self.config.to_dict(), "state": self.build_state_payload()}

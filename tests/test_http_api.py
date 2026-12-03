@@ -49,6 +49,32 @@ class TestDaemonHttpApi(unittest.TestCase):
                                     self.assertEqual(r.status, 200)
                                     cfg = await r.json()
                                     self.assertIn("api_port", cfg)
+                                    self.assertEqual(cfg["interval_minutes"], 15)
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/config",
+                                    json={"interval_minutes": 40},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    cfg_40 = await r.json()
+                                    self.assertEqual(cfg_40["config"]["interval_minutes"], 40)
+                                    self.assertGreater(
+                                        cfg_40["state"]["next_rotation_at"],
+                                        daemon._next_rotation_at - 5.0,
+                                    )
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/config",
+                                    json={"interval_minutes": 15},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    cfg_15 = await r.json()
+                                    self.assertEqual(cfg_15["config"]["interval_minutes"], 15)
+                                    self.assertEqual(cfg_15["state"]["interval_minutes"], 15)
+                                    self.assertLessEqual(
+                                        cfg_15["state"]["next_rotation_at"] - __import__("time").time(),
+                                        15 * 60.0 + 5.0,
+                                    )
 
                                 async with sess.get(f"http://127.0.0.1:{port}/api/providers") as r:
                                     self.assertEqual(r.status, 200)
@@ -157,6 +183,39 @@ class TestDaemonHttpApi(unittest.TestCase):
                                         app_res = await r.json()
                                         self.assertTrue(app_res["ok"])
                                         self.assertEqual(app_res["state"]["current_wallpaper"]["id"], pick_id)
+
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/vote",
+                                    json={"vote": 1, "reason": "nice ridge"},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    vote_res = await r.json()
+                                    self.assertTrue(vote_res["ok"])
+                                    self.assertEqual(vote_res["state"]["favorites_count"], 1)
+
+                                async with sess.get(f"http://127.0.0.1:{port}/api/favorites") as r:
+                                    self.assertEqual(r.status, 200)
+                                    favs_res = await r.json()
+                                    self.assertTrue(favs_res["ok"])
+                                    self.assertEqual(favs_res["count"], 1)
+                                    self.assertEqual(favs_res["favorites"][0]["id"], pick_id)
+                                    self.assertTrue(Path(favs_res["favorites"][0]["path"]).exists())
+                                    self.assertIn("Mountains", [t["name"] for t in favs_res["favorites"][0]["themes"]])
+
+                                saved_fav_file = Path(favs_res["favorites"][0]["path"])
+                                async with sess.post(
+                                    f"http://127.0.0.1:{port}/api/unfavorite",
+                                    json={"id": pick_id},
+                                ) as r:
+                                    self.assertEqual(r.status, 200)
+                                    unfav_res = await r.json()
+                                    self.assertTrue(unfav_res["ok"])
+                                    self.assertEqual(unfav_res["favorites"], [])
+                                    self.assertEqual(unfav_res["state"]["favorites_count"], 0)
+                                    self.assertFalse(saved_fav_file.exists())
+                                    wp_after = daemon.db.get_wallpaper(pick_id)
+                                    assert wp_after is not None
+                                    self.assertEqual(wp_after["status"], "shown")
 
                                 async with sess.post(f"http://127.0.0.1:{port}/api/chat/clear") as r:
                                     self.assertEqual(r.status, 200)

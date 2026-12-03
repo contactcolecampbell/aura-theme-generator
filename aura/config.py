@@ -17,7 +17,7 @@ VALID_SOLAR_MODES = ("auto", "light", "dark")
 class AuraConfig:
     """User-configurable runtime parameters for the Aura daemon and UI."""
 
-    interval_minutes: int = 60
+    interval_minutes: int = 15
     fade_duration_ms: int = 1800
     smooth_theme_transition: bool = True
     theme_drift_seconds: int = 20
