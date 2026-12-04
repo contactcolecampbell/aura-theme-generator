@@ -713,6 +713,56 @@ class TestOvernightAutoDaemon(unittest.TestCase):
             self.assertEqual(queued["night"], made)
             daemon.db.close()
 
+    def test_run_overnight_now_draws_unlocked_outside_window_and_respects_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, win_start = self._daemon()
+            # Move overnight window strictly outside current hour and unlock screen
+            cur_hour = datetime.fromtimestamp(now).hour
+            daemon.config.overnight_start_hour = (cur_hour + 3) % 24
+            daemon.config.overnight_end_hour = (cur_hour + 6) % 24
+            self._seed_history(daemon, window_start(datetime.fromtimestamp(now), daemon.config.overnight_start_hour), days=3, per_day=20, ai_per_day=7)
+
+            gen = _FakeGenerator()
+            with patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen), \
+                    patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=False)), \
+                    patch("aura.daemon.is_on_ac_power", return_value=False), \
+                    patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=None)), \
+                    patch("aura.daemon.vet_candidates_batch", new=AsyncMock(return_value={})), \
+                    patch.object(daemon, "_has_ai_image_key", return_value=True), \
+                    patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)), \
+                    patch.object(daemon.llm, "status", return_value={"vision_enabled": False}):
+                battery_res = daemon.handle_run_overnight_now()
+                self.assertFalse(battery_res["ok"])
+                self.assertIn("AC power", battery_res["error"])
+
+            async def run_now() -> tuple[dict[str, Any], int, dict[str, Any]]:
+                start_res = daemon.handle_run_overnight_now()
+                task = daemon._overnight_manual_task
+                assert task is not None
+                made_count = await task
+                after_res = daemon.handle_run_overnight_now()
+                return start_res, int(made_count), after_res
+
+            with patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen), \
+                    patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=False)), \
+                    patch("aura.daemon.is_on_ac_power", return_value=True), \
+                    patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=None)), \
+                    patch("aura.daemon.vet_candidates_batch", new=AsyncMock(return_value={})), \
+                    patch.object(daemon, "_has_ai_image_key", return_value=True), \
+                    patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)), \
+                    patch.object(daemon.llm, "status", return_value={"vision_enabled": False}):
+                start_res, made_count, after_res = asyncio.run(run_now())
+
+            self.assertTrue(start_res["ok"])
+            self.assertTrue(start_res["started"])
+            self.assertTrue(start_res["overnight"]["running_now"])
+            self.assertEqual(made_count, 7)
+            self.assertEqual(len(gen.calls), 7)
+            self.assertTrue(after_res["ok"])
+            self.assertTrue(after_res.get("already_stocked"))
+            self.assertFalse(after_res["overnight"]["running_now"])
+            daemon.db.close()
+
 
 class TestOvernightCli(unittest.TestCase):
     def test_overnight_line_formats(self) -> None:
@@ -742,6 +792,10 @@ class TestOvernightCli(unittest.TestCase):
         )
         self.assertIn("Overnight: auto — target 8 (~24 cycled/day over 6d; 5 queued, 3 to draw tonight)", auto_line)
         self.assertIn("01:00-06:00", auto_line)
+        running_line = _overnight_line(
+            {"mode": "auto", "count": 8, "start_hour": 1, "end_hour": 6, "running_now": True}
+        )
+        self.assertIn("[drawing now]", running_line)
 
         cold = _overnight_line(
             {
@@ -764,17 +818,21 @@ class TestOvernightCli(unittest.TestCase):
                 return {"ok": True, "config": {"overnight_ai_mode": patch_dict.get("overnight_ai_mode", "auto"), "overnight_ai_count": patch_dict.get("overnight_ai_count", 4), "overnight_start_hour": patch_dict.get("overnight_start_hour", 1), "overnight_end_hour": patch_dict.get("overnight_end_hour", 6)}}
             if method == "get_provider_status":
                 return {"image": {"overnight": {"mode": "auto", "count": 4, "start_hour": 1, "end_hour": 6}}}
+            if method == "run_overnight_now":
+                return {"ok": True, "started": True, "overnight": {"mode": "auto", "count": 4, "start_hour": 1, "end_hour": 6, "running_now": True}}
             return {}
 
         with patch("aura.cli._call_daemon", side_effect=fake_call):
             self.assertEqual(cli_main(["ai", "overnight", "auto", "1-6"]), 0)
             self.assertEqual(cli_main(["ai", "overnight", "off"]), 0)
             self.assertEqual(cli_main(["ai", "overnight", "6"]), 0)
+            self.assertEqual(cli_main(["ai", "overnight", "now"]), 0)
 
         patches = [json.loads(args[0]) for m, args in calls if m == "update_config"]
         self.assertEqual(patches[0], {"overnight_ai_mode": "auto", "overnight_start_hour": 1, "overnight_end_hour": 6})
         self.assertEqual(patches[1], {"overnight_ai_mode": "off"})
         self.assertEqual(patches[2], {"overnight_ai_mode": "fixed", "overnight_ai_count": 6})
+        self.assertIn(("run_overnight_now", ()), calls)
 
 
 if __name__ == "__main__":

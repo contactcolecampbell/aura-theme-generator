@@ -136,6 +136,7 @@ aura history                   # Recent rotation log
 aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|sometimes|often
 aura ai model auto             # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo|auto
 aura ai overnight auto 1-6     # Auto-predict overnight full-size AI wallpapers (or N / off), 01:00-06:00
+aura ai overnight now          # Start drawing today's remaining predicted supply right now
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

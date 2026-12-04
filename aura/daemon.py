@@ -279,6 +279,10 @@ class AuraDBusInterface(ServiceInterface):
         )
 
     @method()
+    async def RunOvernightNow(self) -> "s":
+        return json.dumps(self._daemon.handle_run_overnight_now())
+
+    @method()
     async def Chat(self, message: "s") -> "s":
         return json.dumps(await self._daemon.handle_chat(message))
 
@@ -428,6 +432,7 @@ class AuraDaemon:
         # Overnight renders tried in the current window ({window start: attempts}), so a render
         # that keeps failing or being rejected stops for the night.
         self._overnight_attempts: dict[float, int] = {}
+        self._overnight_manual_task: asyncio.Task[Any] | None = None
 
     def _clear_ai_error_state(self) -> None:
         # Any banner an AI draw left (e.g. "Gemini: ... · Local model: ...") goes once one works.
@@ -469,10 +474,11 @@ class AuraDaemon:
             "obsidian_vault_dir": self._obsidian_vault_dir(),
         }
 
-    def _spawn_bg(self, coro: Any) -> None:
+    def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _on_solar_schedule_updated(self) -> None:
         self._wake_event.set()
@@ -874,6 +880,9 @@ class AuraDaemon:
                 )
             )
 
+        async def handle_overnight_run_http(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_run_overnight_now())
+
         async def handle_get_config(_: web.Request) -> web.Response:
             return web.json_response(self.config.to_dict())
 
@@ -1110,6 +1119,7 @@ class AuraDaemon:
         app.router.add_post("/api/drift", handle_drift_http)
         app.router.add_post("/api/pause", handle_pause_http)
         app.router.add_post("/api/ai/scenes", handle_ai_scenes_http)
+        app.router.add_post("/api/ai/overnight/run", handle_overnight_run_http)
         app.router.add_get("/api/config", handle_get_config)
         app.router.add_post("/api/config", handle_post_config)
         app.router.add_get("/api/providers", handle_providers)
@@ -2191,6 +2201,9 @@ class AuraDaemon:
             "end_hour": cfg.overnight_end_hour,
             "drawn_last_window": self.db.count_ai_batch_since(OVERNIGHT_BATCH, since),
             "waiting": self.db.count_unseen_ai_batch(OVERNIGHT_BATCH),
+            "running_now": bool(
+                self._overnight_manual_task is not None and not self._overnight_manual_task.done()
+            ),
             "screen": [w, h],
             "daytime_size": list(generation_size(w, h)),
             # What each local model draws overnight: the screen's size, or less where it repeats objects.
@@ -2203,15 +2216,145 @@ class AuraDaemon:
             payload["prediction"] = prediction_dict
         return payload
 
-    async def _overnight_idle(self) -> bool:
-        """Nobody is using the computer: the session is locked, it is plugged in and CPU, GPU and
-        RAM are free (the generator checks the chosen model's exact RAM need again)."""
-        if not await is_session_locked() or not is_on_ac_power():
+    async def _overnight_idle(self, *, require_lock: bool = True) -> bool:
+        """Nobody is using the computer: the session is locked (when required), it is plugged in
+        and CPU, GPU and RAM are free (the generator checks the chosen model's exact RAM need again)."""
+        if require_lock and not await is_session_locked():
+            return False
+        if not is_on_ac_power():
             return False
         busy = await local_idle_reason(local_model_ram_gb(DEFAULT_LOCAL_MODEL))
         if busy:
             LOG.debug("Overnight batch %s", busy)
         return busy is None
+
+    async def _sleep_until_stopped(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning True if shutdown was requested."""
+        if self._stop_event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=max(0.0, float(seconds)))
+            return True
+        except asyncio.TimeoutError:
+            return self._stop_event.is_set()
+
+    def handle_run_overnight_now(self) -> dict[str, Any]:
+        """Start an immediate background pass for today's remaining overnight AI wallpaper budget."""
+        cfg = self.config
+        if not cfg.ai_wallpapers_enabled or not cfg.local_ai_enabled:
+            return {"ok": False, "error": "Local AI wallpapers are currently disabled."}
+        if cfg.overnight_ai_mode == "off":
+            return {"ok": False, "error": "Overnight generation is off."}
+        if self.session is None:
+            return {"ok": False, "error": "Daemon session is not ready."}
+        theme = self.db.get_active_theme()
+        if theme["kind"] == "favorites":
+            return {"ok": False, "error": "Favorites theme only cycles saved wallpapers."}
+        if not is_on_ac_power():
+            return {"ok": False, "error": "Plug in AC power to run local generation."}
+        if self._overnight_manual_task is not None and not self._overnight_manual_task.done():
+            return {"ok": True, "already_running": True, "overnight": self._overnight_status()}
+        if cfg.overnight_ai_mode == "auto":
+            if self._predict_overnight().to_draw <= 0:
+                return {
+                    "ok": True,
+                    "started": False,
+                    "already_stocked": True,
+                    "overnight": self._overnight_status(),
+                }
+        elif cfg.overnight_ai_count <= 0:
+            return {"ok": False, "error": "Overnight generation is off."}
+        self._overnight_manual_task = self._spawn_bg(self._run_overnight_now_task())
+        return {"ok": True, "started": True, "overnight": self._overnight_status()}
+
+    async def _run_overnight_now_task(self) -> int:
+        """Immediately draw today's remaining predicted (or fixed) overnight AI wallpapers."""
+        cfg = self.config
+        mode = cfg.overnight_ai_mode
+        theme = self.db.get_active_theme()
+        if theme["kind"] == "favorites" or mode == "off" or self.session is None:
+            return 0
+        plan = self._predict_overnight() if mode == "auto" else None
+        budget = plan.to_draw if plan is not None else max(0, int(cfg.overnight_ai_count))
+        if budget <= 0:
+            return 0
+
+        made = 0
+        failures = 0
+        consecutive_failures = 0
+        busy_waits = 0
+        max_failures = max(2, min(6, budget))
+        LOG.info(
+            "Overnight now: starting background pregeneration for %s (%d wallpaper%s)",
+            theme.get("name") or theme.get("slug") or "the theme",
+            budget,
+            "" if budget == 1 else "s",
+        )
+        try:
+            while not self._stop_event.is_set() and made < budget:
+                active = self.db.get_active_theme()
+                if int(active["id"]) != int(theme["id"]) or active["kind"] == "favorites":
+                    LOG.info("Overnight now: stopping because active theme changed")
+                    break
+                if (
+                    not cfg.ai_wallpapers_enabled
+                    or not cfg.local_ai_enabled
+                    or cfg.overnight_ai_mode == "off"
+                ):
+                    break
+                if plan is not None:
+                    queued = self.db.queued_ai_by_phase(int(theme["id"]))
+                    raw_shortfall = sum(
+                        max(0, plan.phase_targets.get(p, 0) - queued.get(p, 0))
+                        for p in plan.phase_targets
+                    )
+                    if raw_shortfall <= 0:
+                        break
+                    phase = pick_phase_for_targets(queued, plan.phase_targets, plan.phase_weights)
+                    if phase is None:
+                        break
+                else:
+                    phase = pick_phase(self.db.queued_ai_by_phase(int(theme["id"])))
+
+                if not is_on_ac_power():
+                    LOG.info("Overnight now: stopping on battery power")
+                    break
+                if not await self._overnight_idle(require_lock=False):
+                    busy_waits += 1
+                    if busy_waits >= 10:
+                        LOG.info("Overnight now: stopping after repeated busy waits")
+                        break
+                    if await self._sleep_until_stopped(30.0):
+                        break
+                    continue
+
+                busy_waits = 0
+                ok = await self._make_overnight_wallpaper(theme, phase)
+                if ok:
+                    made += 1
+                    consecutive_failures = 0
+                else:
+                    failures += 1
+                    consecutive_failures += 1
+                    if failures >= max_failures or consecutive_failures >= 3:
+                        LOG.info(
+                            "Overnight now: stopping after %d failed/skipped attempt(s)",
+                            failures,
+                        )
+                        break
+                    if await self._sleep_until_stopped(15.0):
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Overnight now error: %s", exc)
+        finally:
+            self.cleanup_cache()
+            current_task = asyncio.current_task()
+            if self._overnight_manual_task is current_task:
+                self._overnight_manual_task = None
+            LOG.info("Overnight now: drew %d of %d wallpaper(s)", made, budget)
+        return made
 
     async def _overnight_tick(self, now: float | None = None) -> int:
         """In the overnight window, draw this night's full-size AI wallpapers one at a time while

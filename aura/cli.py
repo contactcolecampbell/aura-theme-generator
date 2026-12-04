@@ -73,6 +73,8 @@ def _overnight_line(night: dict[str, Any]) -> str:
         )
     if "drawn_last_window" in night:
         line += f" (last run: {night['drawn_last_window']} drawn, {night.get('waiting', 0)} not shown yet)"
+    if night.get("running_now"):
+        line += " [drawing now]"
     return line
 
 
@@ -315,8 +317,8 @@ def build_parser() -> argparse.ArgumentParser:
             "aura ai [status|on|off]; aura ai imagination never|sometimes|often; "
             "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo|auto "
             "(auto alternates the heavier models and learns from your votes which one to use); "
-            "aura ai overnight [auto|N|off] [START-END] (full-size wallpapers drawn while the computer "
-            "is locked, plugged in and idle; e.g. 'aura ai overnight auto 1-6')"
+            "aura ai overnight [auto|N|off|now] [START-END] (full-size wallpapers drawn while the computer "
+            "is locked, plugged in and idle; e.g. 'aura ai overnight auto 1-6', or 'aura ai overnight now')"
         ),
     )
     ai_p.add_argument(
@@ -326,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="status",
     )
     ai_p.add_argument(
-        "value", nargs="?", help="Level for imagination, model key for model, or auto / count / off for overnight"
+        "value", nargs="?", help="Level for imagination, model key for model, or auto / count / off / now for overnight"
     )
     ai_p.add_argument("hours", nargs="?", help="Overnight hours as START-END in local time, e.g. 1-6")
 
@@ -516,6 +518,22 @@ def main(argv: list[str] | None = None) -> int:
                     night = ((status or {}).get("image") or {}).get("overnight") or {}
                     print(json.dumps(night, indent=2) if args.json else _overnight_line(night))
                     return 0
+                if args.value == "now":
+                    res = await _call_daemon("run_overnight_now")
+                    if args.json:
+                        print(json.dumps(res, indent=2))
+                        return 0 if res.get("ok") else 1
+                    if not res.get("ok"):
+                        print(res.get("error") or "Could not start overnight generation.", file=sys.stderr)
+                        return 1
+                    if res.get("already_running"):
+                        print("Overnight pregeneration is already running.")
+                    elif res.get("already_stocked"):
+                        print("Queue is already stocked for today.")
+                    else:
+                        print("Started overnight pregeneration in the background.")
+                    print(_overnight_line(res.get("overnight") or {}))
+                    return 0
                 patch: dict[str, Any] = {}
                 if args.value == "auto":
                     patch["overnight_ai_mode"] = "auto"
@@ -530,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
                         patch["overnight_ai_mode"] = "fixed"
                         patch["overnight_ai_count"] = num
                 else:
-                    print("Give 'auto', a number of wallpapers a night (0-24), or 'off'.", file=sys.stderr)
+                    print("Give 'auto', 'now', a number of wallpapers a night (0-24), or 'off'.", file=sys.stderr)
                     return 2
                 if args.hours:
                     m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", args.hours.strip())
