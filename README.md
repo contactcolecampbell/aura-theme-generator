@@ -87,13 +87,12 @@ believable made-up detail, like sky lanterns under an aurora or a stone giant ha
 (Sometimes = about 1 in 3). Every touch shares the scene's age and weather (worn, weathered, dusted with the
 same snow or haze), never clean or brand-new against a rough scene, and has a purpose the frame shows: it is in
 use, moored, tended or part of the place's life, never set down only as decoration. Flying things are a rare extra, never the
-point: after dark, about one touch in seven may be one, and only for themes whose places call for it
-(`TOUCH_FLYING` in `aura/art_director.py`): a few paper lanterns drifting at roof height for town and city
-themes, set in streets, alleys, markets or a harbor; for mountain, country and sea themes, a working
-airship moored by its nose to a rust-streaked mast at a station, village, harbor or rooftop, as a small,
-distant background detail lit only by the scene's own light. A theme that is both or neither gets none, and
-the art director leaves it out when the place it pictures has no natural spot for one. Hot-air balloons,
-tethered lanterns and airships drifting free in the sky were dropped (2026-12-04) as out of place. Flying touches only come when Krea 2 is installed and its RAM is free, and Krea 2 draws
+point: by day or night, about one touch in seven may be one, and only for street and town themes
+(`TOUCH_FLYING` / `TOUCH_FLYING_DAY` in `aura/art_director.py`): a few paper lanterns drifting at roof
+height, glowing after dark and unlit by day, with the scene set in streets, alleys, markets or a harbor.
+Other themes get none, and the art director leaves them out when the place it pictures has no natural spot
+for them. Hot-air balloons, tethered lanterns and airships (drifting free, then moored at a mast) were tried
+and dropped (2026-12-04) as out of place. Flying touches only come when Krea 2 is installed and its RAM is free, and Krea 2 draws
 them, since ERNIE leaves most flying things out. No drones or quadcopters anywhere
 (image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters, so a
 scene that uses one is rewritten), and no air-cars: the local models drew them as floating minivans,

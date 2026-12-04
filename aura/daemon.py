@@ -1357,15 +1357,15 @@ class AuraDaemon:
         flying: str | bool | None = None,
     ) -> Scene | None:
         """Have the curator model write one specific scene; None falls back to the template.
-        `flying`: "lanterns", "airship", True for the one that suits the theme, or False; None
-        rolls FLYING_SHARE of imaginative touches when Krea 2 can draw it. After dark only."""
+        `flying`: "lanterns", True when it suits the theme, or False; None rolls FLYING_SHARE of
+        imaginative touches when Krea 2 can draw it, by day or night (Cole, 2026-12-04)."""
         if self.session is None or self.llm.resolve_backend()[0] == "none":
             return None
         if imaginative is None:
             imaginative = bool(flying) or wants_imaginative_touch(self.config.ai_imagination, self.rng)
         if flying is None:
-            flying = imaginative and is_dark and self._flying_touch_drawable() and wants_flying_touch(self.rng)
-        flying = flying if (flying and imaginative and is_dark) else False
+            flying = imaginative and self._flying_touch_drawable() and wants_flying_touch(self.rng)
+        flying = flying if (flying and imaginative) else False
         favorite_titles = (
             [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
             if theme.get("kind") != "custom"

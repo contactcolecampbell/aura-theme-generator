@@ -16,6 +16,7 @@ from aura.art_director import (
     FLYING_TOUCH_MODEL,
     HOUSE_RULES,
     TOUCH_FLYING,
+    TOUCH_FLYING_DAY,
     TOUCH_GROUNDED,
     TOUCH_OFF,
     TOUCH_ON,
@@ -186,51 +187,41 @@ class TestDirectScene(unittest.TestCase):
             self.assertNotIn(words, system)
 
     def test_flying_touches_are_the_ones_cole_liked(self) -> None:
-        # Verdicts on the 2026-12-04 renders: street lanterns great; hot-air balloons and lantern
-        # balloons in the Alps "too perfect against a very rough and weathering atmosphere"; alpine
-        # airships great but slightly out of place; kites, gliders and aerostats out; air-cars bad.
-        self.assertEqual(set(TOUCH_FLYING), {"lanterns", "airship"})
-        text = " ".join(TOUCH_FLYING.values()).lower()
-        for gone in ("kite", "glider", "aerostat", "air-car", "drone", "craft", "beam", "balloon"):
+        # Verdicts on the 2026-12-04 renders: street lanterns great every time; hot-air balloons and
+        # lantern balloons in the Alps "too perfect against a very rough and weathering atmosphere";
+        # kites, gliders and aerostats out; air-cars bad. Airships drifting far off were "out of
+        # place", and moored at a mast Krea 2 drew them with the wrong perspective, light and scale
+        # (flying-live5, flying-live6: "bad"), so only the lanterns stay.
+        self.assertEqual(set(TOUCH_FLYING), {"lanterns"})
+        self.assertEqual(set(TOUCH_FLYING_DAY), {"lanterns"})
+        text = " ".join([*TOUCH_FLYING.values(), *TOUCH_FLYING_DAY.values()]).lower()
+        for gone in ("kite", "glider", "aerostat", "air-car", "drone", "craft", "beam", "balloon", "airship"):
             self.assertNotIn(gone, text)
-        lanterns, airship = TOUCH_FLYING["lanterns"], TOUCH_FLYING["airship"]
-        self.assertIn("Set the scene down in a town or city's streets, alleys, markets or harbor", lanterns)
-        self.assertIn("never in the mountains or open country", lanterns)
-        self.assertNotIn("airship", lanterns)  # one thing per instruction: given both, it mixed them up
-        self.assertNotIn("lantern", airship)
-        self.assertIn("faded, stained grey canvas", airship)  # "patched" came out as quilt squares (flying-live4)
-        self.assertIn("as long as a row of houses", airship)  # "small" came out toy-sized beside the mast
-        self.assertIn("never down in a narrow street, alley or courtyard", airship)  # it put one at roof height there
-        # flying-live3: drifting far off over the Alps, every airship was "out of place. There needs
-        # to be a purpose for anything being in frame ... docked at a mast or something like that".
-        self.assertIn("moored by its nose to the top of a tall, rust-streaked steel lattice mooring mast", airship)
-        self.assertIn("Never an airship flying free across the sky", airship)
-        # flying-live5: perspective, light and scale were off and the airship had become the subject;
-        # flying things "should be placed only as relevant to the photo and don't need to be in
-        # every render".
-        self.assertIn("The place is the subject and the airship a supporting detail in the background", airship)
-        self.assertIn("lit only by the scene's own light", airship)
-        self.assertIn("same eye level and lens as the rest of the photograph", airship)
-        for touch in (lanterns, airship):
-            self.assertIn("Use it only if the place you picture has a natural spot for it", touch)
+        for lanterns in (TOUCH_FLYING["lanterns"], TOUCH_FLYING_DAY["lanterns"]):
+            self.assertIn("Set the scene down in a town or city's streets, alleys, markets or harbor", lanterns)
+            self.assertIn("never in the mountains or open country", lanterns)
+            # Flying things "should be placed only as relevant to the photo and don't need to be in
+            # every render".
+            self.assertIn("Use it only if the place you picture has a natural spot for it", lanterns)
+        self.assertIn("unlit", TOUCH_FLYING_DAY["lanterns"])
+        self.assertIn("glowing", TOUCH_FLYING["lanterns"])
         self.assertEqual(FLYING_SHARE, 0.15)
-        self.assertNotIn("far off", airship)
         self.assertIn("never clean or brand-new against a rough scene", TOUCH_ON)  # every touch
         self.assertIn("It has a purpose there that the frame shows", TOUCH_ON)
         self.assertIn("Everything in the frame has a reason to be where it is.", HOUSE_RULES)
         self.assertEqual(FLYING_TOUCH_MODEL, "krea2-turbo")
-        self.assertEqual(drawn_flying_touch("Far off, a slender airship drifts over the ridge."), "airship")
+        self.assertEqual(drawn_flying_touch("Far off, a slender airship drifts over the ridge."), "")
         self.assertEqual(drawn_flying_touch("A few paper lanterns drift at roof height."), "lanterns")
         self.assertEqual(drawn_flying_touch("Red paper lanterns hang under the eaves."), "")
 
-    def test_flying_touch_suits_the_theme_and_comes_after_dark(self) -> None:
+    def test_flying_touch_suits_the_theme_by_day_or_night(self) -> None:
         rng = random.Random(3)
         self.assertAlmostEqual(sum(wants_flying_touch(rng) for _ in range(4000)) / 4000, FLYING_SHARE, delta=0.03)
         self.assertEqual(pick_flying_touch("Tokyo Streets tokyo streets"), "lanterns")
-        self.assertEqual(pick_flying_touch("Skiing The Alps skiing the alps"), "airship")
-        # Only where the theme's places call for one: none for a theme that is both or neither.
-        self.assertEqual(pick_flying_touch("Christmas christmas lights, snow and warmth"), "")
-        self.assertEqual(pick_flying_touch("Cyberpunk Landscapes neon city landscapes"), "")
+        # Only where the theme's places call for one.
+        for theme in ("Skiing The Alps skiing the alps", "Christmas christmas lights, snow and warmth",
+                      "Cyberpunk Landscapes neon city landscapes"):
+            self.assertEqual(pick_flying_touch(theme), "")
         args: dict[str, Any] = dict(
             theme_name="Tokyo Streets", theme_prompt="tokyo streets", theme_kind="custom", solar_phase="night",
             is_dark=True, theme_taste={}, global_taste={}, examples=[], recent_scenes=[], favorite_titles=[],
@@ -238,34 +229,27 @@ class TestDirectScene(unittest.TestCase):
         lanterns, _ = build_request(imaginative=True, flying="lanterns", **args)
         grounded, _ = build_request(imaginative=True, flying="", **args)
         plain, _ = build_request(imaginative=False, flying="lanterns", **args)
-        by_day, _ = build_request(imaginative=True, flying="airship", **dict(args, solar_phase="day", is_dark=False))
+        by_day, _ = build_request(imaginative=True, flying="lanterns", **dict(args, solar_phase="day", is_dark=False))
         self.assertIn(TOUCH_FLYING["lanterns"], lanterns)
         self.assertNotIn(TOUCH_GROUNDED, lanterns)
         self.assertIn(TOUCH_GROUNDED, grounded)
         self.assertIn(TOUCH_OFF, plain)
         self.assertNotIn(TOUCH_FLYING["lanterns"], plain)
-        self.assertIn(TOUCH_GROUNDED, by_day)  # by day the airship looked pasted on
-        airship = SCENE + " Far off, a slender airship drifts high over the city in the rain."
-        alps = dict(theme_name="Skiing The Alps", theme_prompt="skiing the alps")
-        llm = FakeLLM({"scene": airship, "title": "x"})
-        self.assertEqual(self._direct(llm, imaginative=True, flying=True, **alps).flying, "airship")
-        self.assertIn(TOUCH_FLYING["airship"], llm.calls[0]["system_prompt"])
-        tokyo = FakeLLM({"scene": SCENE + " A few paper lanterns drift at roof height.", "title": "x"})
+        self.assertIn(TOUCH_FLYING_DAY["lanterns"], by_day)  # Cole: by day too, as rarely
+        self.assertNotIn(TOUCH_FLYING["lanterns"], by_day)
+        drift = {"scene": SCENE + " A few paper lanterns drift at roof height.", "title": "x"}
+        tokyo = FakeLLM(drift)
         self.assertEqual(self._direct(tokyo, imaginative=True, flying=True).flying, "lanterns")
         self.assertIn(TOUCH_FLYING["lanterns"], tokyo.calls[0]["system_prompt"])
-        day = FakeLLM({"scene": airship, "title": "x"})
-        self.assertEqual(self._direct(day, imaginative=True, flying=True, solar_phase="day", is_dark=False).flying, "")
-        self.assertEqual(self._direct(FakeLLM({"scene": airship, "title": "x"}), imaginative=False, flying=True).flying, "")
-        self.assertEqual(self._direct(FakeLLM({"scene": airship, "title": "x"}), imaginative=True, flying="balloons").flying, "")
-        # A moored airship's mast in a narrow alley (flying-live4 #9) is written again.
-        alley = {"scene": SCENE + " A mooring mast rises from the snowy alley, an airship moored to it.", "title": "x"}
-        roof = {"scene": SCENE + " Above the rooftops an airship is moored to a mast.", "title": "x"}
-        llm = FakeLLM(alley, roof)
-        self.assertEqual(self._direct(llm, imaginative=True, flying="airship").scene, roof["scene"])
-        self.assertIn('cannot stand there ("alley")', llm.calls[1]["messages"][-1]["content"])
-        llm = FakeLLM(alley)  # lanterns may drift down any alley
-        self.assertEqual(self._direct(llm, imaginative=True, flying="lanterns").scene, alley["scene"])
-        self.assertEqual(len(llm.calls), 1)
+        day = FakeLLM(drift)
+        self.assertEqual(self._direct(day, imaginative=True, flying=True, solar_phase="day", is_dark=False).flying, "lanterns")
+        self.assertIn(TOUCH_FLYING_DAY["lanterns"], day.calls[0]["system_prompt"])
+        alps = FakeLLM(drift)
+        self.assertEqual(self._direct(alps, imaginative=True, flying=True, theme_name="Skiing The Alps",
+                                      theme_prompt="skiing the alps").flying, "")
+        self.assertIn(TOUCH_GROUNDED, alps.calls[0]["system_prompt"])
+        self.assertEqual(self._direct(FakeLLM(drift), imaginative=False, flying=True).flying, "")
+        self.assertEqual(self._direct(FakeLLM(drift), imaginative=True, flying="airship").flying, "")
 
     def test_daemon_rolls_flying_touches_and_sends_them_to_krea(self) -> None:
         async def go() -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -288,7 +272,7 @@ class TestDirectScene(unittest.TestCase):
                         for phase, dark, touch in (("day", False, True), ("night", True, False), ("night", True, True)):
                             for _ in range(60):
                                 await daemon._direct_ai_scene(theme, solar_phase=phase, is_dark=dark, taste={}, imaginative=touch)
-                        await daemon._direct_ai_scene(theme, solar_phase="night", is_dark=True, taste={}, flying="airship")
+                        await daemon._direct_ai_scene(theme, solar_phase="night", is_dark=True, taste={}, flying="lanterns")
                         await daemon._direct_ai_scene(theme, solar_phase="day", is_dark=False, taste={}, flying=True)
                 daemon.config.local_ai_model = "auto"
                 daemon.config.local_ai_enabled = True
@@ -297,7 +281,7 @@ class TestDirectScene(unittest.TestCase):
                 ):
                     out["plain"] = daemon._resolve_local_model(theme, "night", "a snowy street")
                     # Routed to Krea 2 anyway: the render waits for the RAM, ERNIE would drop it.
-                    out["airship"] = daemon._resolve_local_model(theme, "night", "a snowy ridge", "airship")
+                    out["lanterns"] = daemon._resolve_local_model(theme, "night", "a snowy street", "lanterns")
                     out["drawable_without_room"] = daemon._flying_touch_drawable()
                 with patch("aura.daemon.local_model_status", return_value={"installed": True}), patch(
                     "aura.daemon.free_ram_gb", return_value=30.0
@@ -313,13 +297,13 @@ class TestDirectScene(unittest.TestCase):
         self.assertFalse(any(c["flying"] for c in no_krea))
         day_touch, night_plain, night_touch = calls[:60], calls[60:120], calls[120:180]
         forced_night, forced_day = calls[180], calls[181]
-        self.assertFalse(any(c["flying"] for c in day_touch))  # after dark only
+        self.assertTrue(0 < sum(bool(c["flying"]) for c in day_touch) < 60)  # by day too (Cole, 2026-12-04)
         self.assertFalse(any(c["flying"] for c in night_plain))
-        self.assertTrue(0 < sum(c["flying"] for c in night_touch) < 60)
-        self.assertEqual((forced_night["flying"], forced_night["imaginative"]), ("airship", True))
-        self.assertFalse(forced_day["flying"])
-        self.assertEqual(out["airship"][0], "krea2-turbo")
-        self.assertIn("flying touches (airship)", out["airship"][1])
+        self.assertTrue(0 < sum(bool(c["flying"]) for c in night_touch) < 60)
+        self.assertEqual((forced_night["flying"], forced_night["imaginative"]), ("lanterns", True))
+        self.assertTrue(forced_day["flying"])
+        self.assertEqual(out["lanterns"][0], "krea2-turbo")
+        self.assertIn("flying touches (lanterns)", out["lanterns"][1])
         self.assertNotIn("flying", out["plain"][1])
         self.assertEqual(out["plain"][0], "ernie-image-turbo")  # the chooser's own RAM check still applies
         self.assertEqual((out["drawable"], out["drawable_without_room"], out["drawable_on_ernie"]), (True, False, False))

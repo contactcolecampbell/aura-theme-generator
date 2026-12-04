@@ -98,7 +98,10 @@ real.\
 # (`flying-live3/`): the Tokyo lanterns good; every airship, drifting far off over the Alps, "out of
 # place. There needs to be a purpose for anything being in frame ... an airship over the city needs
 # to be docked at a mast or something like that". So the airship is always moored at a mast, at
-# work, and every touch has to show what it is there for (TOUCH_ON).
+# work, and every touch has to show what it is there for (TOUCH_ON). Krea 2 drew the moored
+# airship with the wrong perspective, light and scale, or as the subject (`flying-live5/`,
+# `flying-live6/`), and Cole called those renders bad: the airship is gone, the street lanterns
+# stay, and they may come by day too, as rarely (2026-12-04).
 # Air-cars and other futuristic craft drew badly before that (craft-test/). What each looks like
 # lives here, not in rule 7: described in the rules, the art director added flying things to
 # scenes that had not asked.
@@ -106,40 +109,28 @@ _LANTERNS = (
     "a few small round paper lanterns drifting on their own at roof height, glowing as warm and "
     "soft as the scene's own lanterns and windows, some near and some far"
 )
-_AIRSHIP = (
-    "one long, cigar-shaped working airship, as long as a row of houses but far enough away to take "
-    "up only a small part of the frame, moored by its nose to the "
-    "top of a tall, rust-streaked steel lattice mooring mast, its envelope of faded, stained grey "
-    "canvas dusted by the same snow, rain or haze as everything around it, mooring lines running "
-    "down to the ground and a row of small warm windows along its gondola. It is seen from the same "
-    "eye level and lens as the rest of the photograph, at the size that distance gives it, and lit "
-    "only by the scene's own light (its windows, the mast's work lamps, the sky) with soft shadows "
-    "that match"
-)
 _ONLY_IF_IT_FITS = (
     "Use it only if the place you picture has a natural spot for it; otherwise leave it out and make "
     "the touch something on the ground instead."
 )
+# By day the lanterns are unlit, like the ones hanging in the street.
+TOUCH_FLYING_DAY = {
+    "lanterns": (
+        "This time the touch is floating lanterns: a few small round paper lanterns, unlit, drifting "
+        "on their own at roof height, their paper faded and weathered in the scene's own muted "
+        "colors like the lanterns hanging in the street, some near and some far. Set the scene down "
+        "in a town or city's streets, alleys, markets or harbor, where people hang lanterns; never in "
+        "the mountains or open country. " + _ONLY_IF_IT_FITS
+    ),
+}
 TOUCH_FLYING = {
     "lanterns": (
         f"This time the touch is floating lanterns: {_LANTERNS}. Set the scene down in a town or "
         "city's streets, alleys, markets or harbor, where people hang lanterns; never in the "
         "mountains or open country, where they look too neat. " + _ONLY_IF_IT_FITS
     ),
-    "airship": (
-        f"This time the touch is {_AIRSHIP}. The mast belongs to the place and the airship is there "
-        "to do a job: it supplies a mountain station or hut, carries passengers from a village or "
-        "harbor, or calls at a mast on a tall building's roof above a city, seen from a rooftop or "
-        "across open ground. The place is the subject and the airship a supporting detail in the "
-        "background; a hint of the work at the mast's foot (crates, a lit gangway, a figure) is "
-        "enough. Never an airship flying free across the sky, and never down in a narrow street, "
-        "alley or courtyard. " + _ONLY_IF_IT_FITS
-    ),
 }
-# The art director still set a moored airship's mast down in a narrow snowy alley once
-# (`flying-live4/` #9), so such a scene is written again.
-_AIRSHIP_CRAMPED = re.compile(r"\b(alley\w*|backstreets?|back streets?|narrow (?:streets?|lanes?)|courtyards?)\b")
-# Which one suits a theme: lanterns for streets and towns, the airship for wild country.
+# Lanterns suit a street or town theme, and not one that is also about wild country.
 _TOWN_THEME = re.compile(
     r"\b(streets?|alley\w*|lanes?|city|cities|towns?|urban|downtown|tokyo|kyoto|osaka|sapporo|"
     r"hokkaido|japan\w*|market\w*|harbou?rs?|neon|izakaya\w*)\b"
@@ -236,7 +227,7 @@ class Scene:
     title: str  # display title
     imaginative: bool
     provider: str
-    flying: str = ""  # the flying touch it drew: "lanterns", "airship" or ""
+    flying: str = ""  # the flying touch it drew: "lanterns" or ""
 
 
 def wants_imaginative_touch(level: str, rng: random.Random | None = None) -> bool:
@@ -251,20 +242,15 @@ def wants_flying_touch(rng: random.Random | None = None) -> bool:
 
 
 def pick_flying_touch(theme_text: str) -> str:
-    """Lanterns for a street or town theme, the airship for wild country, and nothing for a theme
-    that is both or neither: a flying thing only where the theme's places call for one."""
+    """Lanterns for a street or town theme; nothing for any other: a flying thing only where the
+    theme's places call for one."""
     text = theme_text.lower()
-    town, wild = bool(_TOWN_THEME.search(text)), bool(_WILD_THEME.search(text))
-    if town == wild:
-        return ""
-    return "lanterns" if town else "airship"
+    return "lanterns" if _TOWN_THEME.search(text) and not _WILD_THEME.search(text) else ""
 
 
 def drawn_flying_touch(scene: str) -> str:
-    """Which flying touch a scene ended up with: "airship", "lanterns" or ""."""
+    """Which flying touch a scene ended up with: "lanterns" or ""."""
     low = scene.lower()
-    if "airship" in low:
-        return "airship"
     return "lanterns" if re.search(r"\blanterns?\b[^.]*\b(drift|float|hover|ris)", low) else ""
 
 
@@ -366,7 +352,7 @@ def build_request(
     """Return the (system, user) messages for the art director."""
     touch = TOUCH_OFF
     if imaginative:
-        touch = TOUCH_ON + "\n" + ((TOUCH_FLYING.get(flying) if is_dark else None) or TOUCH_GROUNDED)
+        touch = TOUCH_ON + "\n" + ((TOUCH_FLYING if is_dark else TOUCH_FLYING_DAY).get(flying) or TOUCH_GROUNDED)
     system = "\n\n".join([HOUSE_RULES.strip(), touch, OUTPUT_FORMAT])
     if theme_kind == "custom":
         parts = [f'Theme: "{theme_name}" (their words: "{_short(theme_prompt, 200)}").']
@@ -423,12 +409,12 @@ async def direct_scene(
 ) -> Scene | None:
     """Ask the curator model for one scene. Returns None when no usable scene comes back.
     `flying`: a TOUCH_FLYING key, True for the one that suits the theme, False for none; None
-    rolls FLYING_SHARE. Flying touches come after dark only."""
+    rolls FLYING_SHARE, by day or night."""
     if flying is None:
         flying = wants_flying_touch()
     if flying is True:
         flying = pick_flying_touch(f"{theme_name} {theme_prompt}")
-    flying = flying if flying in TOUCH_FLYING and imaginative and is_dark else ""
+    flying = flying if flying in TOUCH_FLYING and imaginative else ""
     system, user = build_request(
         theme_name=theme_name,
         theme_prompt=theme_prompt,
@@ -466,18 +452,6 @@ async def direct_scene(
                 *messages,
                 {"role": "assistant", "content": scene},
                 {"role": "user", "content": f'That breaks rule {rule} ("{word}"). Write a different scene.'},
-            ]
-            continue
-        cramped = _AIRSHIP_CRAMPED.search(scene.lower()) if flying == "airship" else None
-        if cramped:
-            LOG.info("Art director put the airship's mast in %r; asking again", cramped.group(0))
-            messages = [
-                *messages,
-                {"role": "assistant", "content": scene},
-                {"role": "user", "content": (
-                    f'The airship\'s mast cannot stand there ("{cramped.group(0)}"): set the scene where '
-                    "it has room (a rooftop, a station, a harbor or open ground). Write a different scene."
-                )},
             ]
             continue
         title = _short(str(parsed.get("title") or "").strip().strip('"') or theme_name, 48)
