@@ -1403,7 +1403,9 @@ class AuraDaemon:
             return None
         if gen_res.image is None:
             self._last_ai_error = gen_res.error
-            if gen_res.quota_exceeded:
+            # A cloud quota already skips that generator for its cooldown (_ai_cooldowns); pausing all
+            # AI drawing too would also hold back the local model, the main source once quotas run out.
+            if gen_res.quota_exceeded and not use_local:
                 self._ai_backoff_until = time.time() + 900.0
             if gen_res.error:
                 self._last_error = gen_res.error

@@ -11,6 +11,7 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aura.ai_image import GenerationResult
 from aura.config import AuraConfig
 from aura.daemon import AuraDaemon
 from aura.paths import get_paths
@@ -85,6 +86,23 @@ class TestAiBuffer(unittest.TestCase):
             daemon._ai_backoff_until = time.time() + 900.0
             self.assertFalse(self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4)))
             self.assertEqual(len(gen.calls), 1)
+
+    def test_cloud_quota_does_not_hold_back_the_local_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+
+            async def quota_call(session: Any, **kw: Any) -> GenerationResult:
+                return GenerationResult(image=None, quota_exceeded=True,
+                                        error="Gemini: quota · Local model: waiting: the computer is busy")
+
+            daemon.config.local_ai_enabled = True
+            self._run(daemon, quota_call, lambda: daemon._top_up_ai(theme, "day", want=4, target_is_dark=False))
+            self.assertEqual(daemon._ai_backoff_until, 0.0)  # the local model tries again after the gap
+            daemon.config.local_ai_enabled = False
+            daemon._last_ai_gen_at = 0.0
+            self._run(daemon, quota_call, lambda: daemon._top_up_ai(theme, "day", want=4, target_is_dark=False))
+            self.assertGreater(daemon._ai_backoff_until, time.time())  # cloud only: pause everything
 
     def test_one_draw_at_a_time_and_nothing_when_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
