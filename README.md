@@ -9,7 +9,11 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
 - **Built-in Meta-Themes + Custom Prompts:**
   - `favorites` (`★ Favorites`): cycles only wallpapers you have thumbs-upped.
   - `discover` (`✦ Discover`): fetches **all-new** wallpapers inspired by your favorites and written feedback, never replaying previously shown or banned images.
-  - Custom prompts (e.g., `"skiing"`, `"mountains"`, `"cyberpunk"`, `"dogs"`): expanded into phase-aware queries (optionally enhanced via local Ollama `qwen3.5:9b`).
+  - Your own themes (e.g., `"Skiing"`, `"Cyberpunk"`, `"Dogs"`): typing a **name** creates one. Each theme has three parts:
+    - **Name**: only a label. Rename it any time (Controls → the edit button under the theme chips, or `POST /api/theme/edit {"slug", "name"}`); what it shows stays the same, names stay unique.
+    - **Brief** (`themes.prompt`, shown as "Looking for: …"): what the wallpapers should show, used for photo searches, the art director and the vision check. It starts as the name and is rewritten by the curator model (`aura/theme_card.py`) from the theme's chat and steering notes whenever they change its direction, e.g. Tokyo Streets steered north became "snowy Sapporo narrow streets and alleyways with neon". It keeps the theme's kind of scene and leaves out time of day (Aura matches the light to the sun) and occasional variations ("25% military").
+    - **Description**: one or two plain sentences under the theme chips (and as the chip's tooltip), written by the model from the same inputs unless you write your own (`"description"` in the same call). Yours is kept and counts as direction for the brief; empty it to let the model write one again. `themes.description_source` is `ai`, `user` or empty.
+    Searches are expanded into phase-aware queries (optionally enhanced via local Ollama `qwen3.5:9b`).
 - **Feedback Learning & Replay Bounds:**
   - **Save (thumbs up):** Saves wallpaper persistently in `~/.local/share/aura/favorites/`. Multiple upvotes over separate appearances increase replay frequency sublinearly (`1 + 0.8 ln(u)`), bounded by a hard cooldown (`>= 48h` AND `>= 18` other wallpapers) and capped replay probability (`<= 35%`).
   - **Never show (thumbs down):** Permanently bans the source ID and 64-bit `dHash` across all themes and fades to the next wallpaper. For 10 seconds the applet offers **Undo** (`POST /api/undo_ban`); the files wait in `~/.local/share/aura/pending-delete/` and are deleted when that window closes.
