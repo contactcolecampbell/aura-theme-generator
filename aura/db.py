@@ -144,6 +144,8 @@ class AuraDB:
                 skipped_early INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE INDEX IF NOT EXISTS idx_history_shown_at ON history_log(shown_at);
+
             CREATE TABLE IF NOT EXISTS banned_phashes (
                 phash INTEGER PRIMARY KEY,
                 wallpaper_id INTEGER,
@@ -1702,6 +1704,14 @@ class AuraDB:
         ).fetchone()
         return int(row["c"]) if row else 0
 
+    def count_rejected_ai_batch_since(self, batch: str, since: float) -> int:
+        """AI wallpapers drawn by `batch` since `since` that were rejected (status='banned')."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM wallpapers WHERE source = 'ai_gen' AND gen_batch = ? AND created_at >= ? AND status = 'banned'",
+            (batch, float(since)),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
     def count_unseen_ai_batch(self, batch: str) -> int:
         """AI wallpapers drawn by `batch` that are still queued and unseen."""
         row = self.conn.execute(
@@ -1713,14 +1723,35 @@ class AuraDB:
         ).fetchone()
         return int(row["c"]) if row else 0
 
+    def get_cycling_history(self, since: float, before: float) -> list[dict[str, Any]]:
+        """Return historical wallpaper show events in `[since, before)` for overnight prediction."""
+        rows = self.conn.execute(
+            """
+            SELECT h.shown_at, h.solar_phase, h.was_replay, h.skipped_early,
+                   w.source, COALESCE(t.kind, 'custom') AS theme_kind
+            FROM history_log h
+            JOIN wallpapers w ON w.id = h.wallpaper_id
+            LEFT JOIN themes t ON t.id = h.theme_id
+            WHERE h.shown_at >= ? AND h.shown_at < ?
+            ORDER BY h.shown_at ASC
+            """,
+            (float(since), float(before)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def queued_ai_by_phase(self, theme_id: int) -> dict[str, int]:
-        """Unseen queued AI wallpapers for a theme, per solar phase."""
+        """Unseen queued AI wallpapers with cached files for a theme, per solar phase."""
         rows = self.conn.execute(
             """
             SELECT wt.solar_phase AS phase, COUNT(*) AS c
             FROM wallpapers w
             JOIN wallpaper_themes wt ON wt.wallpaper_id = w.id
-            WHERE wt.theme_id = ? AND w.source = 'ai_gen' AND w.status = 'queued' AND w.show_count = 0
+            WHERE wt.theme_id = ?
+              AND w.source = 'ai_gen'
+              AND w.status = 'queued'
+              AND w.show_count = 0
+              AND w.local_path IS NOT NULL
+              AND w.local_path != ''
             GROUP BY wt.solar_phase
             """,
             (int(theme_id),),

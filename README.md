@@ -56,15 +56,20 @@ count toward it. Next never waits for a drawing unless nothing at all is ready.
 
 ### Overnight full-size wallpapers
 Daytime local renders stay at about 2 MP (1792×1120 on a 2560×1600 screen) so they finish in a minute or two.
-**Overnight** (Configure → General → Overnight, or `aura ai overnight 4 1-6`) the local model draws a few
-wallpapers at the screen's full size: by default up to 4 a night between 01:00 and 06:00 local time, one at a
-time, and only while the session is locked, the computer is plugged in and it is otherwise idle (the same
-CPU/GPU/RAM limits as above). Each one is queued for the time of day that has the fewest unseen AI wallpapers
-for its share of the day (day and evening 40 % each, dawn and dusk 10 %), passes the same brightness and vision
-checks as any other, and counts toward that phase's AI share, so the day draws fewer. Cloud generators are
-never used overnight. Wallpapers from the batch are marked `wallpapers.gen_batch = 'overnight'`; unseen AI
-wallpapers are the last to be evicted from the cache. A night stops after twice its count of failed or
-rejected tries.
+**Overnight** (Configure → General → Overnight, or `aura ai overnight auto 1-6`) the local model draws
+wallpapers at the screen's full size between 01:00 and 06:00 local time (configurable), one at a time, and
+only while the session is locked, the computer is plugged in and it is otherwise idle (the same CPU/GPU/RAM
+limits as above).
+
+By default it runs in **Automatic** mode (`overnight_ai_mode = "auto"`): each night it predicts how many fresh
+wallpapers you cycle in a day from the last 28 completed cycle days (70th percentile, 7-day half-life), scales
+by your effective AI share (shrunk toward `ai_wallpaper_ratio`) and learned solar-phase mix, subtracts unseen
+AI wallpapers already queued for each phase, and caps the target cleanly to your overnight window and cache
+budget (falling back to 4 before a full cycle day is logged; you can also switch to a fixed nightly count or
+turn it off). Each render passes the same brightness and vision checks as any other and counts toward that
+phase's AI share, so the day draws fewer. Cloud generators are never used overnight. Wallpapers from the batch
+are marked `wallpapers.gen_batch = 'overnight'`; unseen AI wallpapers are the last to be evicted from the
+cache. A night stops after twice its target of failed or rejected tries.
 
 How big each model draws, measured on the RTX 5070 Laptop (8 GB) with a 2560×1600 screen:
 - Krea 2 draws cleanly at the full 2560×1600: about 186 s, 10.6 GB of RAM in use. This is what the overnight
@@ -130,7 +135,7 @@ aura favorites                 # List favorites
 aura history                   # Recent rotation log
 aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|sometimes|often
 aura ai model auto             # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo|auto
-aura ai overnight 4 1-6        # Up to 4 full-size AI wallpapers a night, 01:00-06:00 (off to stop)
+aura ai overnight auto 1-6     # Auto-predict overnight full-size AI wallpapers (or N / off), 01:00-06:00
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

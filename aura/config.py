@@ -22,6 +22,7 @@ VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
 # "auto" alternates the heavier models and learns from votes which one to use (aura.model_chooser).
 VALID_LOCAL_AI_MODELS = ("z-image-turbo", "krea2-turbo", "ernie-image-turbo", "auto")
 VALID_MUSIC_SENSITIVITIES = ("calm", "smooth", "reactive")
+VALID_OVERNIGHT_MODES = ("off", "auto", "fixed")
 
 
 @dataclass
@@ -100,7 +101,9 @@ class AuraConfig:
     local_ai_model: str = "z-image-turbo"
     ai_imagination: str = "sometimes"
     # Full-size AI wallpapers the local model draws overnight, while the session is locked and the
-    # computer idle on AC power (aura/overnight.py); 0 turns it off. Hours are local time.
+    # computer idle on AC power (aura/overnight.py); 'auto' predicts from history, 'fixed' draws
+    # overnight_ai_count, 'off' disables it. Hours are local time.
+    overnight_ai_mode: str = "auto"
     overnight_ai_count: int = 4
     overnight_start_hour: int = 1
     overnight_end_hour: int = 6
@@ -125,7 +128,12 @@ class AuraConfig:
         self.ai_imagination = str(self.ai_imagination or "").strip().lower()
         if self.ai_imagination not in VALID_IMAGINATION_LEVELS:
             self.ai_imagination = "sometimes"
-        self.overnight_ai_count = max(0, min(12, int(self.overnight_ai_count)))
+        self.overnight_ai_mode = str(self.overnight_ai_mode or "").strip().lower()
+        if self.overnight_ai_mode not in VALID_OVERNIGHT_MODES:
+            self.overnight_ai_mode = "auto"
+        self.overnight_ai_count = max(0, min(24, int(self.overnight_ai_count)))
+        if self.overnight_ai_mode == "fixed" and self.overnight_ai_count <= 0:
+            self.overnight_ai_mode = "off"
         self.overnight_start_hour = int(self.overnight_start_hour) % 24
         self.overnight_end_hour = int(self.overnight_end_hour) % 24
         if self.solar_mode not in VALID_SOLAR_MODES:
@@ -226,6 +234,9 @@ class AuraConfig:
                 self.theme_drift_mode = "off"
             elif self.theme_drift_mode == "off":
                 self.theme_drift_mode = "fast"
+        if "overnight_ai_mode" not in patch and "overnight_ai_count" in patch:
+            # Legacy numeric patch: map 0 to off and >0 to fixed so mode and count never disagree.
+            self.overnight_ai_mode = "off" if int(patch["overnight_ai_count"]) <= 0 else "fixed"
         for key, value in patch.items():
             if key not in valid_fields:
                 continue
@@ -240,6 +251,16 @@ class AuraConfig:
                 setattr(self, key, [str(item) for item in value])
             elif isinstance(current, str):
                 setattr(self, key, str(value))
+        if "overnight_ai_mode" in patch:
+            self.overnight_ai_mode = str(self.overnight_ai_mode or "").strip().lower()
+            if self.overnight_ai_mode not in VALID_OVERNIGHT_MODES:
+                self.overnight_ai_mode = "auto"
+            if (
+                self.overnight_ai_mode == "fixed"
+                and "overnight_ai_count" not in patch
+                and self.overnight_ai_count <= 0
+            ):
+                self.overnight_ai_count = 4
         if "theme_drift_mode" in patch:
             self.theme_drift_mode = str(self.theme_drift_mode or "").strip().lower()
             if self.theme_drift_mode not in VALID_DRIFT_MODES:

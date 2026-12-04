@@ -25,6 +25,7 @@ KCM.SimpleKCM {
     readonly property var driftModeIds: ["off", "fast", "continuous"]
     readonly property var braveSeedIds: ["surface", "accent"]
     readonly property var musicPaceIds: ["calm", "smooth", "reactive"]
+    readonly property var overnightModeIds: ["off", "auto", "fixed"]
     property string ignoreError: ""
     property var auraStateMeta: ({}) // /api/state extras (e.g. brave_policy); not part of currentSettings()
     property var imageStatus: ({}) // local generator status from aurad
@@ -84,6 +85,7 @@ KCM.SimpleKCM {
             ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
             local_ai_enabled: localAiCheck.checked,
             local_ai_model: page.localModelKey,
+            overnight_ai_mode: overnightModeIds[overnightModeCombo.currentIndex] || "auto",
             overnight_ai_count: typedValue(overnightSpin),
             overnight_start_hour: overnightStartCombo.currentIndex,
             overnight_end_hour: overnightEndCombo.currentIndex,
@@ -135,9 +137,12 @@ KCM.SimpleKCM {
         localAiCheck.checked = cfg.local_ai_enabled !== false;
         page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
         imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
-        if (cfg.overnight_ai_count !== undefined) {
-            overnightSpin.value = Number(cfg.overnight_ai_count);
-        }
+        const rawNightMode = String(cfg.overnight_ai_mode || "").toLowerCase();
+        const nightMode = overnightModeIds.indexOf(rawNightMode) >= 0
+            ? rawNightMode
+            : (Number(cfg.overnight_ai_count || 0) <= 0 ? "off" : "fixed");
+        overnightModeCombo.currentIndex = Math.max(0, overnightModeIds.indexOf(nightMode));
+        overnightSpin.value = Math.max(1, Number(cfg.overnight_ai_count) || 4);
         if (cfg.overnight_start_hour !== undefined) {
             overnightStartCombo.currentIndex = Number(cfg.overnight_start_hour) % 24;
         }
@@ -198,6 +203,22 @@ KCM.SimpleKCM {
         xhr.send(JSON.stringify({id: id}));
     }
 
+    function refreshImageStatus() {
+        const status = new XMLHttpRequest();
+        status.open("GET", apiBase + "/api/providers");
+        status.onreadystatechange = function() {
+            if (status.readyState !== XMLHttpRequest.DONE || status.status !== 200) {
+                return;
+            }
+            try {
+                page.imageStatus = (JSON.parse(status.responseText) || {}).image || {};
+            } catch (e) {
+                // ignore malformed response
+            }
+        };
+        status.send();
+    }
+
     function load() {
         const xhr = new XMLHttpRequest();
         xhr.open("GET", apiBase + "/api/config");
@@ -210,14 +231,7 @@ KCM.SimpleKCM {
         };
         xhr.send();
 
-        const status = new XMLHttpRequest();
-        status.open("GET", apiBase + "/api/providers");
-        status.onreadystatechange = function() {
-            if (status.readyState === XMLHttpRequest.DONE && status.status === 200) {
-                page.imageStatus = (JSON.parse(status.responseText) || {}).image || {};
-            }
-        };
-        status.send();
+        refreshImageStatus();
 
         fetchMeta();
     }
@@ -256,6 +270,7 @@ KCM.SimpleKCM {
                     page.applyConfig(res.config);
                     page.savedState = JSON.stringify(page.currentSettings());
                 }
+                page.refreshImageStatus();
             } catch (e) {
                 // the dialog was closed (OK) before aurad answered
             }
@@ -627,21 +642,31 @@ KCM.SimpleKCM {
             Kirigami.FormData.label: "Overnight"
         }
 
-        QQC2.SpinBox {
-            id: overnightSpin
+        QQC2.ComboBox {
+            id: overnightModeCombo
             Kirigami.FormData.label: "Full-size AI wallpapers:"
             enabled: aiWallpapersCheck.checked && localAiCheck.checked
-            from: 0
-            to: 12
+            implicitWidth: Kirigami.Units.gridUnit * 14 // fixed: avoids an implicitWidth binding loop
+            model: ["Off", "Automatic (from daily use)", "Fixed number"]
+            currentIndex: 1
+        }
+
+        QQC2.SpinBox {
+            id: overnightSpin
+            Kirigami.FormData.label: "Per night:"
+            visible: overnightModeCombo.currentIndex === 2
+            enabled: overnightModeCombo.enabled && overnightModeCombo.currentIndex === 2
+            from: 1
+            to: 24
             value: 4
             editable: true
-            textFromValue: (value, locale) => value === 0 ? "Off" : value + " a night"
-            valueFromText: (text, locale) => parseInt(String(text).replace(/[^0-9]/g, ""), 10) || 0
+            textFromValue: (value, locale) => value + " a night"
+            valueFromText: (text, locale) => Math.max(1, parseInt(String(text).replace(/[^0-9]/g, ""), 10) || 4)
         }
 
         RowLayout {
             Kirigami.FormData.label: "Between:"
-            enabled: overnightSpin.enabled && overnightSpin.value > 0
+            enabled: overnightModeCombo.enabled && overnightModeCombo.currentIndex > 0
             QQC2.ComboBox {
                 id: overnightStartCombo
                 model: page.hourNames
@@ -658,14 +683,14 @@ KCM.SimpleKCM {
         }
 
         QQC2.Label {
-            visible: overnightSpin.enabled
+            visible: overnightModeCombo.enabled
             Layout.maximumWidth: Kirigami.Units.gridUnit * 22
             wrapMode: Text.WordWrap
             font: Kirigami.Theme.smallFont
             opacity: 0.75
             text: {
-                if (overnightSpin.value === 0) {
-                    return "Off. When on, the local model draws a few wallpapers at your screen's full size "
+                if (overnightModeCombo.currentIndex === 0) {
+                    return "Off. When on, the local model draws wallpapers at your screen's full size "
                            + "while nobody uses the computer.";
                 }
                 const s = page.imageStatus.overnight || {};
@@ -676,7 +701,26 @@ KCM.SimpleKCM {
                 const screen = s.screen ? s.screen[0] + " × " + s.screen[1] : "";
                 const drawn = models.filter(m => size(m.key)).map(m => m.short + " at " + size(m.key)
                     + (size(m.key) === screen ? " (your screen's full size)" : ""));
-                let text = drawn.length ? "Drawn by " + drawn.join(", ") + ". " : "";
+                let text = "";
+                if (overnightModeCombo.currentIndex === 1) {
+                    const p = s.prediction;
+                    if (p && s.mode === "auto") {
+                        if (p.history_days > 0) {
+                            text += "Predicted for tonight: " + p.target + " ready (about "
+                                    + Math.round(p.predicted_daily_cycles) + " cycled/day over "
+                                    + p.history_days + "d; " + p.already_queued + " queued, "
+                                    + p.to_draw + " to draw). ";
+                        } else {
+                            text += "Predicted for tonight: " + p.target + " ready (using default until a full day is logged; "
+                                    + p.already_queued + " queued, " + p.to_draw + " to draw). ";
+                        }
+                    } else {
+                        text += "Automatically predicts how many wallpapers you cycle each day and tops up the queue overnight. ";
+                    }
+                }
+                if (drawn.length) {
+                    text += "Drawn by " + drawn.join(", ") + ". ";
+                }
                 text += "Only while the screen is locked and the computer is plugged in and otherwise idle; "
                         + "each is queued for a time of day.";
                 if (s.drawn_last_window !== undefined) {

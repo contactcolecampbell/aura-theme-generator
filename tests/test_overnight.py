@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import tempfile
 import time
 import unittest
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,10 +26,22 @@ from aura.ai_image import (
     local_render_mp,
 )
 from aura.art_director import Scene
+from aura.cli import _overnight_line, main as cli_main
 from aura.config import AuraConfig
 from aura.daemon import AuraDaemon
 from aura.db import AuraDB
-from aura.overnight import OVERNIGHT_BATCH, in_window, pick_phase, window_start
+from aura.overnight import (
+    OVERNIGHT_BATCH,
+    allocate_phase_targets,
+    cycle_day_for_timestamp,
+    in_window,
+    pick_phase,
+    pick_phase_for_targets,
+    predict_overnight_plan,
+    weighted_quantile,
+    window_hours,
+    window_start,
+)
 from aura.paths import get_paths
 from tests.test_image_generators import _fake_sd_cli, _install, _power_tree
 
@@ -68,10 +81,15 @@ class TestWindow(unittest.TestCase):
 
     def test_config_bounds(self) -> None:
         cfg = AuraConfig().apply_patch({"overnight_ai_count": 50, "overnight_start_hour": 25, "overnight_end_hour": -1})
-        self.assertEqual((cfg.overnight_ai_count, cfg.overnight_start_hour, cfg.overnight_end_hour), (12, 1, 23))
-        self.assertEqual(AuraConfig().apply_patch({"overnight_ai_count": -3}).overnight_ai_count, 0)
+        self.assertEqual((cfg.overnight_ai_mode, cfg.overnight_ai_count, cfg.overnight_start_hour, cfg.overnight_end_hour), ("fixed", 24, 1, 23))
+        off_cfg = AuraConfig().apply_patch({"overnight_ai_count": -3})
+        self.assertEqual((off_cfg.overnight_ai_mode, off_cfg.overnight_ai_count), ("off", 0))
+        restored = off_cfg.apply_patch({"overnight_ai_mode": "fixed"})
+        self.assertEqual((restored.overnight_ai_mode, restored.overnight_ai_count), ("fixed", 4))
+        auto_cfg = restored.apply_patch({"overnight_ai_mode": "invalid"})
+        self.assertEqual(auto_cfg.overnight_ai_mode, "auto")
         defaults = AuraConfig()
-        self.assertEqual((defaults.overnight_ai_count, defaults.overnight_start_hour, defaults.overnight_end_hour), (4, 1, 6))
+        self.assertEqual((defaults.overnight_ai_mode, defaults.overnight_ai_count, defaults.overnight_start_hour, defaults.overnight_end_hour), ("auto", 4, 1, 6))
 
 
 class TestFullSizeLocalRenders(unittest.TestCase):
@@ -164,6 +182,29 @@ class TestOvernightQueries(unittest.TestCase):
         order = [r["id"] for r in self.db.get_cached_wallpapers_for_eviction()]
         self.assertEqual(order, [stock, shown_ai, unseen_ai])
 
+    def test_cycling_history_rejected_count_and_evicted_queued_exclusion(self) -> None:
+        w1 = self._wp("q1", batch=OVERNIGHT_BATCH, now=1000.0)
+        w2 = self._wp("q2", batch=OVERNIGHT_BATCH, now=1200.0)
+        w3 = self._wp("s1", source="unsplash", now=1300.0)
+        for wp_id, phase in ((w1, "day"), (w2, "night"), (w3, "day")):
+            self.db.link_wallpaper_theme(wp_id, self.theme_id, phase, 1.0)
+        self.db.clear_local_path(w2)  # evicted from disk cache -> no longer queued/ready
+        self.assertEqual(self.db.queued_ai_by_phase(self.theme_id), {"day": 1})
+
+        self.db.set_wallpaper_rejected(w2)
+        self.assertEqual(self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, 900.0), 1)
+        self.assertEqual(self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, 1300.0), 0)
+
+        self.db.record_show(w1, self.theme_id, "day", now=2000.0)
+        self.db.record_show(w3, self.theme_id, "day", was_replay=True, skipped_early=True, now=2500.0)
+        rows = self.db.get_cycling_history(1500.0, 3000.0)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["source"], "ai_gen")
+        self.assertEqual(rows[0]["was_replay"], 0)
+        self.assertEqual(rows[1]["source"], "unsplash")
+        self.assertEqual(rows[1]["was_replay"], 1)
+        self.assertEqual(rows[1]["theme_kind"], "custom")
+
 
 def _scene(theme: dict[str, Any], *, solar_phase: str, is_dark: bool, taste: dict[str, Any]) -> Scene:
     return Scene(prompt=f"phase:{solar_phase}", scene=f"A {solar_phase} valley", title="Valley",
@@ -221,6 +262,7 @@ class TestOvernightBatch(unittest.TestCase):
         cfg.ai_wallpapers_enabled = True
         cfg.local_ai_enabled = True
         cfg.local_ai_model = KREA
+        cfg.overnight_ai_mode = "fixed"
         cfg.overnight_ai_count = count
         now = time.time()
         hour = datetime.fromtimestamp(now).hour
@@ -289,7 +331,7 @@ class TestOvernightBatch(unittest.TestCase):
             cfg.overnight_start_hour, cfg.overnight_end_hour = (start + 2) % 24, (start + 4) % 24
             self.assertEqual(self._run(daemon, gen, tick), 0)
             cfg.overnight_start_hour, cfg.overnight_end_hour = start, end
-            for field, off in (("overnight_ai_count", 0), ("local_ai_enabled", False), ("ai_wallpapers_enabled", False)):
+            for field, off in (("overnight_ai_mode", "off"), ("overnight_ai_count", 0), ("local_ai_enabled", False), ("ai_wallpapers_enabled", False)):
                 saved = getattr(cfg, field)
                 setattr(cfg, field, off)
                 self.assertEqual(self._run(daemon, gen, tick), 0, field)
@@ -334,6 +376,405 @@ class TestOvernightBatch(unittest.TestCase):
             self.assertEqual(daemon.db.queued_ai_by_phase(int(daemon.db.get_active_theme()["id"])), {})
             self.assertEqual(len(gen.calls), 1)
             daemon.db.close()
+
+
+def _make_day_rows(
+    base_win_start: datetime,
+    days_ago: int,
+    total: int,
+    *,
+    ai_count: int = 0,
+    phases: list[str] | None = None,
+    was_replay: bool = False,
+    theme_kind: str = "custom",
+) -> list[dict[str, Any]]:
+    """Build synthetic cycling history rows inside the completed cycle day `days_ago` back."""
+    day_end = base_win_start - timedelta(days=days_ago)
+    day_start = day_end - timedelta(hours=24)
+    rows: list[dict[str, Any]] = []
+    phase_list = phases or ["day", "night"]
+    for idx in range(total):
+        ts = (day_start + timedelta(minutes=20 + idx * 10)).timestamp()
+        rows.append(
+            {
+                "shown_at": ts,
+                "solar_phase": phase_list[idx % len(phase_list)],
+                "was_replay": 1 if was_replay else 0,
+                "skipped_early": 0,
+                "source": "ai_gen" if idx < ai_count else "unsplash",
+                "theme_kind": theme_kind,
+            }
+        )
+    return rows
+
+
+class TestOvernightPrediction(unittest.TestCase):
+    def test_helpers_window_hours_cycle_day_and_weighted_quantile(self) -> None:
+        self.assertEqual(window_hours(1, 6), 5)
+        self.assertEqual(window_hours(22, 6), 8)
+        self.assertEqual(window_hours(4, 4), 0)
+
+        self.assertEqual(cycle_day_for_timestamp(datetime(2026, 12, 4, 0, 30).timestamp(), 1), date(2026, 12, 3))
+        self.assertEqual(cycle_day_for_timestamp(datetime(2026, 12, 4, 1, 30).timestamp(), 1), date(2026, 12, 4))
+        self.assertEqual(cycle_day_for_timestamp(datetime(2026, 12, 4, 21, 30).timestamp(), 22), date(2026, 12, 3))
+        self.assertEqual(cycle_day_for_timestamp(datetime(2026, 12, 4, 22, 30).timestamp(), 22), date(2026, 12, 4))
+
+        self.assertEqual(weighted_quantile([], 0.7), 0.0)
+        self.assertEqual(weighted_quantile([(10.0, 0.0), (20.0, -1.0)], 0.7), 0.0)
+        self.assertEqual(weighted_quantile([(15.0, 2.0)], 0.7), 15.0)
+        self.assertAlmostEqual(weighted_quantile([(10.0, 1.0), (20.0, 1.0)], 0.5), 15.0)
+        self.assertAlmostEqual(weighted_quantile([(10.0, 1.0), (30.0, 3.0)], 0.7), 30.0)
+
+        alloc = allocate_phase_targets(5, {"day": 0.5, "night": 0.5, "dusk": 0.0, "dawn": 0.0})
+        self.assertEqual(sum(alloc.values()), 5)
+        self.assertEqual((alloc["dusk"], alloc["dawn"]), (0, 0))
+        self.assertEqual(
+            pick_phase_for_targets({"day": 2, "night": 2}, {"day": 2, "night": 2, "dusk": 0, "dawn": 0}, {"day": 0.5, "night": 0.5}),
+            None,
+        )
+
+    def test_cold_start_and_zero_ratio_or_window(self) -> None:
+        now = _at(2, 0)
+        plan = predict_overnight_plan([], now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
+        self.assertTrue(plan.used_fallback)
+        self.assertEqual((plan.history_days, plan.target, plan.to_draw), (0, 4, 4))
+
+        off_ratio = predict_overnight_plan([], now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.0)
+        self.assertEqual((off_ratio.target, off_ratio.to_draw), (0, 0))
+
+        off_hours = predict_overnight_plan([], now=now, start_hour=4, end_hour=4, ai_wallpaper_ratio=0.35)
+        self.assertEqual((off_hours.target, off_hours.to_draw), (0, 0))
+
+    def test_steady_history_and_outlier_robustness(self) -> None:
+        now = _at(2, 0)
+        win_start = window_start(now, 1)
+        steady_rows: list[dict[str, Any]] = []
+        for d in range(5):
+            steady_rows.extend(_make_day_rows(win_start, d, 20, ai_count=7))
+        plan = predict_overnight_plan(steady_rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
+        self.assertFalse(plan.used_fallback)
+        self.assertEqual(plan.history_days, 5)
+        self.assertAlmostEqual(plan.predicted_daily_cycles, 20.0, places=2)
+        self.assertEqual(plan.target, 7)
+
+        # Adding one 1-show idle day and one 90-click binge day does not blow up or collapse prediction
+        with_outliers = list(steady_rows)
+        with_outliers.extend(_make_day_rows(win_start, 5, 1, ai_count=0))
+        with_outliers.extend(_make_day_rows(win_start, 6, 90, ai_count=30))
+        out_plan = predict_overnight_plan(with_outliers, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
+        self.assertGreaterEqual(out_plan.target, 6)
+        self.assertLessEqual(out_plan.target, 9)
+
+    def test_empirical_bayes_ai_share_and_pre_ai_exclusion(self) -> None:
+        now = _at(2, 0)
+        win_start = window_start(now, 1)
+        rows: list[dict[str, Any]] = []
+        # Older days before AI existed (0 AI) must NOT dilute observed AI share
+        for d in range(3, 6):
+            rows.extend(_make_day_rows(win_start, d, 30, ai_count=0))
+        # Recent 3 days with ~80% AI shown
+        for d in range(3):
+            rows.extend(_make_day_rows(win_start, d, 30, ai_count=24))
+        plan = predict_overnight_plan(rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
+        self.assertGreater(plan.effective_ai_share, 0.65)
+        self.assertGreater(plan.target, 18)
+
+    def test_excludes_replays_favorites_and_in_progress_cycle_day(self) -> None:
+        now = _at(14, 0)
+        win_start = window_start(now, 1)
+        rows = _make_day_rows(win_start, 0, 20, ai_count=7)
+        # Replays, favorites, and shows after win_start (in-progress cycle day) must be ignored
+        rows.extend(_make_day_rows(win_start, 1, 50, ai_count=25, was_replay=True))
+        rows.extend(_make_day_rows(win_start, 2, 50, ai_count=25, theme_kind="favorites"))
+        for idx in range(40):
+            rows.append(
+                {
+                    "shown_at": (win_start + timedelta(minutes=10 + idx * 5)).timestamp(),
+                    "solar_phase": "day",
+                    "was_replay": 0,
+                    "skipped_early": 0,
+                    "source": "ai_gen",
+                    "theme_kind": "custom",
+                }
+            )
+        plan = predict_overnight_plan(rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
+        self.assertEqual(plan.history_days, 1)
+        self.assertEqual(plan.target, 7)
+
+    def test_solar_mode_phase_deficits_rejections_and_caps(self) -> None:
+        now = _at(2, 0)
+        win_start = window_start(now, 1)
+        rows = _make_day_rows(win_start, 0, 20, ai_count=7, phases=["day", "night"])
+
+        dark_plan = predict_overnight_plan(
+            rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35, solar_mode="dark"
+        )
+        self.assertEqual(dark_plan.phase_targets, {"day": 0, "night": 7, "dusk": 0, "dawn": 0})
+
+        light_plan = predict_overnight_plan(
+            rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35, solar_mode="light"
+        )
+        self.assertEqual(light_plan.phase_targets, {"day": 7, "night": 0, "dusk": 0, "dawn": 0})
+
+        # Surplus queued night wallpapers do NOT satisfy day deficit
+        auto_plan = predict_overnight_plan(
+            rows,
+            now=now,
+            start_hour=1,
+            end_hour=6,
+            ai_wallpaper_ratio=0.35,
+            queued_by_phase={"night": 10},
+        )
+        self.assertGreater(auto_plan.phase_deficits["day"], 0)
+        self.assertEqual(auto_plan.phase_deficits["night"], 0)
+        self.assertEqual(auto_plan.to_draw, sum(auto_plan.phase_deficits.values()))
+
+        # Fully stocked queue yields 0 to draw
+        stocked = predict_overnight_plan(
+            rows,
+            now=now,
+            start_hour=1,
+            end_hour=6,
+            ai_wallpaper_ratio=0.35,
+            queued_by_phase=auto_plan.phase_targets,
+        )
+        self.assertEqual((stocked.to_draw, stocked.already_queued), (0, stocked.target))
+
+        # Rejected count reduces to_draw without going negative
+        rejected_plan = predict_overnight_plan(
+            rows,
+            now=now,
+            start_hour=1,
+            end_hour=6,
+            ai_wallpaper_ratio=0.35,
+            rejected_since=99,
+        )
+        self.assertEqual(rejected_plan.to_draw, 0)
+
+        # Window-hour cap (1h -> 12) and small cache_max_mb cap
+        heavy_rows = _make_day_rows(win_start, 0, 120, ai_count=100)
+        win_capped = predict_overnight_plan(
+            heavy_rows, now=now, start_hour=1, end_hour=2, ai_wallpaper_ratio=0.35, cache_max_mb=5000
+        )
+        self.assertEqual(win_capped.cap, 12)
+        self.assertEqual(win_capped.target, 12)
+
+        cache_capped = predict_overnight_plan(
+            heavy_rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35, cache_max_mb=50
+        )
+        self.assertEqual(cache_capped.cap, 11)
+        self.assertEqual(cache_capped.target, 11)
+
+
+class TestOvernightAutoDaemon(unittest.TestCase):
+    def _daemon(self) -> tuple[AuraDaemon, float, datetime]:
+        daemon = AuraDaemon(get_paths())
+        daemon.session = MagicMock()
+        daemon.display_w, daemon.display_h = 2560, 1600
+        cfg = daemon.config
+        cfg.ai_wallpapers_enabled = True
+        cfg.local_ai_enabled = True
+        cfg.local_ai_model = KREA
+        cfg.overnight_ai_mode = "auto"
+        now = time.time()
+        local_now = datetime.fromtimestamp(now)
+        hour = local_now.hour
+        cfg.overnight_start_hour, cfg.overnight_end_hour = hour, (hour + 2) % 24
+        return daemon, now, window_start(local_now, cfg.overnight_start_hour)
+
+    def _seed_history(
+        self,
+        daemon: AuraDaemon,
+        win_start: datetime,
+        *,
+        days: int = 3,
+        per_day: int = 20,
+        ai_per_day: int = 7,
+    ) -> None:
+        theme_id = int(daemon.db.get_active_theme()["id"])
+        for d in range(days):
+            day_end = win_start - timedelta(days=d)
+            day_start = day_end - timedelta(hours=24)
+            for idx in range(per_day):
+                ts = (day_start + timedelta(minutes=15 + idx * 10)).timestamp()
+                is_ai = idx < ai_per_day
+                wp = daemon.db.upsert_wallpaper(
+                    source="ai_gen" if is_ai else "unsplash",
+                    external_id=f"hist-{d}-{idx}",
+                    url_full="",
+                    local_path=f"/tmp/hist-{d}-{idx}.jpg",
+                    gen_model=KREA if is_ai else "",
+                    now=ts,
+                )
+                phase = "day" if idx % 2 == 0 else "night"
+                daemon.db.record_show(int(wp["id"]), theme_id, phase, now=ts)
+
+    def _run(
+        self,
+        daemon: AuraDaemon,
+        gen: _FakeGenerator,
+        coro_fn: Any,
+        *,
+        vision: bool = False,
+        vet: Any = None,
+    ) -> Any:
+        with patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen), \
+                patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=True)), \
+                patch("aura.daemon.is_on_ac_power", return_value=True), \
+                patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=None)), \
+                patch("aura.daemon.vet_candidates_batch", new=AsyncMock(side_effect=vet or (lambda *a, **k: {}))), \
+                patch.object(daemon, "_has_ai_image_key", return_value=True), \
+                patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)), \
+                patch.object(daemon.llm, "status", return_value={"vision_enabled": vision}), \
+                patch.object(daemon.llm, "_get_key", return_value="cloud-key"), \
+                patch.object(daemon, "_cloudflare_token", return_value="cf-token"):
+            return asyncio.run(coro_fn())
+
+    def test_auto_mode_predicts_draws_shortfall_and_stops_when_stocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, win_start = self._daemon()
+            self._seed_history(daemon, win_start, days=3, per_day=20, ai_per_day=7)
+            status = daemon._overnight_status(now)
+            self.assertEqual(status["mode"], "auto")
+            pred = status["prediction"]
+            self.assertEqual(pred["target"], 7)
+            self.assertEqual(pred["to_draw"], 7)
+
+            gen = _FakeGenerator()
+            made = self._run(daemon, gen, lambda: daemon._overnight_tick(now))
+            self.assertEqual(made, 7)
+            self.assertEqual(len(gen.calls), 7)
+            for kw in gen.calls:
+                self.assertIsNone(kw["gemini_api_key"])
+                self.assertAlmostEqual(kw["local_megapixels"], 4.096)
+
+            after = daemon._overnight_status(now)
+            self.assertEqual((after["drawn_last_window"], after["waiting"], after["prediction"]["to_draw"]), (7, 7, 0))
+            self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now)), 0)
+            self.assertEqual(len(gen.calls), 7)
+            daemon.db.close()
+
+    def test_auto_mode_skips_when_already_stocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, win_start = self._daemon()
+            self._seed_history(daemon, win_start, days=3, per_day=20, ai_per_day=7)
+            theme_id = int(daemon.db.get_active_theme()["id"])
+            plan = daemon._predict_overnight(now)
+            for phase, cnt in plan.phase_targets.items():
+                for i in range(cnt):
+                    p = daemon.paths.wallpapers_cache_dir / f"pre-{phase}-{i}.jpg"
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"img")
+                    wp = daemon.db.upsert_wallpaper(
+                        source="ai_gen", external_id=f"pre-{phase}-{i}", url_full="", local_path=str(p), gen_model=KREA
+                    )
+                    daemon.db.link_wallpaper_theme(int(wp["id"]), theme_id, phase, 1.5)
+
+            gen = _FakeGenerator()
+            self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now)), 0)
+            self.assertEqual(gen.calls, [])
+            daemon.db.close()
+
+    def test_auto_mode_vision_rejections_and_failure_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, _win_start = self._daemon()
+            # Cold start fallback target = 4; vision rejects every render so each counts toward shortfall
+            gen = _FakeGenerator()
+
+            async def reject(_llm: Any, _sess: Any, batch: list[dict[str, Any]], **_kw: Any) -> dict[int, Any]:
+                return {item["id"]: (0.1, True, "off-theme") for item in batch}
+
+            made = self._run(daemon, gen, lambda: daemon._overnight_tick(now), vision=True, vet=reject)
+            self.assertEqual(made, 4)
+            self.assertEqual(daemon._overnight_status(now)["prediction"]["to_draw"], 0)
+            self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now), vision=True, vet=reject), 0)
+            daemon.db.close()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, _win_start = self._daemon()
+            fail_gen = _FakeGenerator(fail="failed: out of memory")
+            for _ in range(8):
+                self.assertEqual(self._run(daemon, fail_gen, lambda: daemon._overnight_tick(now)), 0)
+            # max_attempts = min(2*4, 0 + max(2, min(6, 4))) = 4
+            self.assertEqual(len(fail_gen.calls), 4)
+            daemon.db.close()
+
+    def test_auto_mode_solar_dark_draws_only_night(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now, win_start = self._daemon()
+            daemon.config.solar_mode = "dark"
+            self._seed_history(daemon, win_start, days=2, per_day=12, ai_per_day=4)
+            gen = _FakeGenerator()
+            made = self._run(daemon, gen, lambda: daemon._overnight_tick(now))
+            self.assertGreater(made, 0)
+            theme_id = int(daemon.db.get_active_theme()["id"])
+            queued = daemon.db.queued_ai_by_phase(theme_id)
+            self.assertEqual(set(queued), {"night"})
+            self.assertEqual(queued["night"], made)
+            daemon.db.close()
+
+
+class TestOvernightCli(unittest.TestCase):
+    def test_overnight_line_formats(self) -> None:
+        self.assertEqual(_overnight_line({"mode": "off", "count": 0}), "Overnight: off")
+        fixed = _overnight_line(
+            {"mode": "fixed", "count": 4, "start_hour": 1, "end_hour": 6, "drawn_last_window": 2, "waiting": 1}
+        )
+        self.assertIn("up to 4 full-size wallpapers a night, 01:00-06:00", fixed)
+        self.assertIn("last run: 2 drawn, 1 not shown yet", fixed)
+
+        auto_line = _overnight_line(
+            {
+                "mode": "auto",
+                "count": 8,
+                "start_hour": 1,
+                "end_hour": 6,
+                "drawn_last_window": 3,
+                "waiting": 5,
+                "prediction": {
+                    "target": 8,
+                    "to_draw": 3,
+                    "already_queued": 5,
+                    "history_days": 6,
+                    "predicted_daily_cycles": 24.2,
+                },
+            }
+        )
+        self.assertIn("Overnight: auto — target 8 (~24 cycled/day over 6d; 5 queued, 3 to draw tonight)", auto_line)
+        self.assertIn("01:00-06:00", auto_line)
+
+        cold = _overnight_line(
+            {
+                "mode": "auto",
+                "count": 4,
+                "start_hour": 23,
+                "end_hour": 5,
+                "prediction": {"target": 4, "to_draw": 4, "already_queued": 0, "history_days": 0, "predicted_daily_cycles": 0.0},
+            }
+        )
+        self.assertIn("no full day yet, using default", cold)
+
+    def test_cli_overnight_subcommands_build_expected_patches(self) -> None:
+        calls: list[tuple[str, tuple[Any, ...]]] = []
+
+        async def fake_call(method: str, *args: Any) -> Any:
+            calls.append((method, args))
+            if method == "update_config":
+                patch_dict = json.loads(args[0])
+                return {"ok": True, "config": {"overnight_ai_mode": patch_dict.get("overnight_ai_mode", "auto"), "overnight_ai_count": patch_dict.get("overnight_ai_count", 4), "overnight_start_hour": patch_dict.get("overnight_start_hour", 1), "overnight_end_hour": patch_dict.get("overnight_end_hour", 6)}}
+            if method == "get_provider_status":
+                return {"image": {"overnight": {"mode": "auto", "count": 4, "start_hour": 1, "end_hour": 6}}}
+            return {}
+
+        with patch("aura.cli._call_daemon", side_effect=fake_call):
+            self.assertEqual(cli_main(["ai", "overnight", "auto", "1-6"]), 0)
+            self.assertEqual(cli_main(["ai", "overnight", "off"]), 0)
+            self.assertEqual(cli_main(["ai", "overnight", "6"]), 0)
+
+        patches = [json.loads(args[0]) for m, args in calls if m == "update_config"]
+        self.assertEqual(patches[0], {"overnight_ai_mode": "auto", "overnight_start_hour": 1, "overnight_end_hour": 6})
+        self.assertEqual(patches[1], {"overnight_ai_mode": "off"})
+        self.assertEqual(patches[2], {"overnight_ai_mode": "fixed", "overnight_ai_count": 6})
 
 
 if __name__ == "__main__":

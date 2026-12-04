@@ -105,7 +105,18 @@ from aura.recommender import (
     select_next_wallpaper,
 )
 from aura.secrets import SecretStore
-from aura.overnight import OVERNIGHT_BATCH, PHASE_IS_DARK, in_window, pick_phase, window_start
+from aura.overnight import (
+    AUTO_DEFAULT_COUNT,
+    AUTO_LOOKBACK_DAYS,
+    OVERNIGHT_BATCH,
+    PHASE_IS_DARK,
+    OvernightPrediction,
+    in_window,
+    pick_phase,
+    pick_phase_for_targets,
+    predict_overnight_plan,
+    window_start,
+)
 from aura.solar import PHASE_LUMA_RANGES, SolarState, SolarTracker, luma_matches_solar
 from aura.vision import encode_single_thumbnail, vet_candidates_batch
 
@@ -1326,6 +1337,12 @@ class AuraDaemon:
                 theme = self.db.get_active_theme()
                 solar_state = self._effective_solar_state(theme, now=now)
                 if theme["kind"] != "favorites":
+                    try:
+                        await self._overnight_tick()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - never let it stop the prefetcher
+                        LOG.warning("Overnight batch error: %s", exc)
                     await self.ensure_pool(theme, solar_state.phase, target=self.config.prefetch_target)
                     more_ai = await self._top_up_ai(theme, solar_state.phase, want=self._ai_ready_want())
                     if theme["kind"] == "music" and self.config.music_enabled and self.music.current_mood_dict() is not None:
@@ -1357,12 +1374,6 @@ class AuraDaemon:
                                 more_ai = await self._top_up_ai(
                                     theme, next_phase, want=self._ai_share(2), target_is_dark=next_dark
                                 )
-                try:
-                    await self._overnight_tick()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - never let it stop the prefetcher
-                    LOG.warning("Overnight batch error: %s", exc)
                 self.cleanup_cache()
             except asyncio.CancelledError:
                 raise
@@ -2115,15 +2126,67 @@ class AuraDaemon:
             added += 1
         return added
 
-    # ---- Overnight batch: a few full-size AI wallpapers while nobody uses the computer ----
+    # ---- Overnight batch: full-size AI wallpapers while nobody uses the computer ----
+
+    def _predict_overnight(self, now: float | None = None) -> OvernightPrediction:
+        cfg = self.config
+        local_now = datetime.fromtimestamp(time.time() if now is None else now)
+        since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        history_rows = self.db.get_cycling_history(
+            since - (AUTO_LOOKBACK_DAYS + 2) * 86400.0,
+            since,
+        )
+        theme = self.db.get_active_theme()
+        queued = (
+            {}
+            if theme["kind"] == "favorites"
+            else self.db.queued_ai_by_phase(int(theme["id"]))
+        )
+        rejected_since = self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, since)
+        return predict_overnight_plan(
+            history_rows,
+            now=local_now,
+            start_hour=cfg.overnight_start_hour,
+            end_hour=cfg.overnight_end_hour,
+            ai_wallpaper_ratio=cfg.ai_wallpaper_ratio,
+            solar_mode=cfg.solar_mode,
+            queued_by_phase=queued,
+            rejected_since=rejected_since,
+            cache_max_mb=cfg.cache_max_mb,
+            fallback_count=AUTO_DEFAULT_COUNT,
+        )
 
     def _overnight_status(self, now: float | None = None) -> dict[str, Any]:
         cfg = self.config
         local_now = datetime.fromtimestamp(time.time() if now is None else now)
         since = window_start(local_now, cfg.overnight_start_hour).timestamp()
         w, h = self.display_w, self.display_h
-        return {
-            "count": cfg.overnight_ai_count,
+        mode = cfg.overnight_ai_mode
+        prediction_dict: dict[str, Any] | None = None
+        if mode == "auto":
+            plan = self._predict_overnight(now)
+            count = plan.target
+            prediction_dict = {
+                "target": plan.target,
+                "to_draw": plan.to_draw,
+                "already_queued": plan.already_queued,
+                "phase_targets": plan.phase_targets,
+                "phase_deficits": plan.phase_deficits,
+                "phase_weights": {k: round(v, 3) for k, v in plan.phase_weights.items()},
+                "history_days": plan.history_days,
+                "predicted_daily_cycles": round(plan.predicted_daily_cycles, 1),
+                "effective_ai_share": round(plan.effective_ai_share, 3),
+                "cap": plan.cap,
+                "used_fallback": plan.used_fallback,
+            }
+        elif mode == "fixed":
+            count = cfg.overnight_ai_count
+        else:
+            count = 0
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "count": count,
+            "fixed_count": cfg.overnight_ai_count,
             "start_hour": cfg.overnight_start_hour,
             "end_hour": cfg.overnight_end_hour,
             "drawn_last_window": self.db.count_ai_batch_since(OVERNIGHT_BATCH, since),
@@ -2136,6 +2199,9 @@ class AuraDaemon:
                 for key in LOCAL_MODELS
             },
         }
+        if prediction_dict is not None:
+            payload["prediction"] = prediction_dict
+        return payload
 
     async def _overnight_idle(self) -> bool:
         """Nobody is using the computer: the session is locked, it is plugged in and CPU, GPU and
@@ -2151,8 +2217,10 @@ class AuraDaemon:
         """In the overnight window, draw this night's full-size AI wallpapers one at a time while
         nobody uses the computer (`_overnight_idle`)."""
         cfg = self.config
+        mode = cfg.overnight_ai_mode
         if (
-            cfg.overnight_ai_count <= 0
+            mode == "off"
+            or (mode == "fixed" and cfg.overnight_ai_count <= 0)
             or not cfg.ai_wallpapers_enabled
             or not cfg.local_ai_enabled
             or self.session is None
@@ -2167,6 +2235,51 @@ class AuraDaemon:
             return 0  # cycles saved wallpapers only
         since = window_start(local_now, cfg.overnight_start_hour).timestamp()
         made = 0
+        if mode == "auto":
+            plan = self._predict_overnight(clock())
+            if plan.target <= 0:
+                return 0
+            while not self._stop_event.is_set():
+                drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
+                if drawn >= plan.target:
+                    break
+                queued = self.db.queued_ai_by_phase(int(theme["id"]))
+                rejected_since = self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, since)
+                raw_shortfall = sum(
+                    max(0, plan.phase_targets.get(p, 0) - queued.get(p, 0))
+                    for p in plan.phase_targets
+                )
+                if max(0, raw_shortfall - rejected_since) <= 0:
+                    break
+                attempts = self._overnight_attempts.get(since, 0)
+                max_attempts = min(2 * plan.target, drawn + max(2, min(6, plan.target)))
+                if attempts >= max_attempts:
+                    break
+                if not in_window(
+                    datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour
+                ):
+                    break
+                if not await self._overnight_idle():
+                    break  # in use, on battery or busy: the prefetcher looks again in 15 minutes
+                phase = pick_phase_for_targets(queued, plan.phase_targets, plan.phase_weights)
+                if phase is None:
+                    break
+                self._overnight_attempts = {since: attempts + 1}
+                if not await self._make_overnight_wallpaper(theme, phase):
+                    break
+                made += 1
+            if made > 0:
+                LOG.info(
+                    "Overnight auto: drew %d wallpaper(s) toward target %d "
+                    "(predicted %.1f cycles/day over %dd, AI share %.0f%%)",
+                    made,
+                    plan.target,
+                    plan.predicted_daily_cycles,
+                    plan.history_days,
+                    plan.effective_ai_share * 100.0,
+                )
+            return made
+
         while self.db.count_ai_batch_since(OVERNIGHT_BATCH, since) < cfg.overnight_ai_count:
             attempts = self._overnight_attempts.get(since, 0)
             if attempts >= 2 * cfg.overnight_ai_count or self._stop_event.is_set():
