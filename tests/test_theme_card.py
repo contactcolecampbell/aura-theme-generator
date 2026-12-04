@@ -11,6 +11,7 @@ import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from aura.art_director import _taste_lines
 from aura.daemon import AuraDaemon
 from aura.db import AuraDB
 from aura.paths import get_paths
@@ -108,6 +109,14 @@ class TestCardWriter(unittest.TestCase):
         llm = FakeLLM({"brief": "quiet snowy towns in northern Japan", "description": "x"})
         asyncio.run(write_theme_card(llm, MagicMock(), inputs, rewrite_brief=True))
         self.assertIn("their direction", llm.calls[0]["messages"][0]["content"])
+
+
+class TestDirection(unittest.TestCase):
+    def test_summary_reaches_the_scene_writer(self) -> None:
+        text = "\n".join(_taste_lines({"direction": "Monorails only sometimes.", "steering_notes": ["a1", "b2", "c3"]}, {}))
+        self.assertIn("Monorails only sometimes.", text)
+        self.assertNotIn("a1", text)
+        self.assertIn("c3", text)
 
 
 class TestDaemonCards(unittest.TestCase):

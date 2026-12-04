@@ -438,8 +438,8 @@ async def run_curator_turn(
         "Match lighting strictly by phase: 'day' queries use sunlit/daylight/morning cues, 'twilight' uses sunset/dusk/alpenglow cues, "
         "and 'night' MUST include explicit nighttime lighting words (e.g. 'night', 'moonlight', 'stars', 'floodlit', 'lit chalet night') — "
         "NEVER put un-qualified daytime terms into search_queries.night.\n"
-        "3. Put stylistic/compositional taste rules in aesthetic_rubric (used by vision vetting, not search APIs).\n"
-        "4. Put tangible subjects to encourage/avoid in subject_boosts / avoid_subjects (do NOT trap queries with overly rigid negative filters when the user asks to broaden or reset).\n"
+        "3. Put stylistic/compositional taste rules and coherence/quality checks in aesthetic_rubric (used by vision vetting, not search APIs).\n"
+        "4. Put tangible subjects to encourage/avoid in subject_boosts / avoid_subjects ONLY when the user truly wants or dislikes that subject overall; when the user complains about a broken detail or defect in a single image (e.g. floating lights, mismatched tram wheels, incoherent vehicle hull), record a quality/coherence rule in aesthetic_rubric instead of banning the whole subject or trapping future prompts.\n"
         "5. Choose action:\n"
         '   - "broaden_search": user asks to reset filters, unstick, get variety, or broaden results (set reset_filters=true if clearing old narrow rules).\n'
         '   - "refresh_picks": user asks for new picks, describes a visual change, dislikes/bans the current image, or steers subjects.\n'
@@ -535,7 +535,8 @@ async def run_curator_turn(
         messages=messages,
         image_jpeg_bytes=current_image_jpeg,
         temperature=0.35,
-        timeout_s=24.0,
+        timeout_s=28.0,
+        thinking="low",
     )
     if not parsed:
         return fallback

@@ -382,10 +382,10 @@ async def apply_color_scheme_transition(
 
         is_final = idx == steps
         if total_s > 60.0:
-            # Long (continuous) drifts: stay quiet on battery and while the screen is locked.
+            # Long (continuous) drifts: stay quiet on battery and while locked or display is off.
             if pause_on_battery and not is_on_ac_power():
                 break
-            if not is_final and await is_session_locked():
+            if not is_final and (is_display_off() or await is_session_locked()):
                 continue
         step_palette = (
             end_palette
@@ -536,6 +536,35 @@ async def is_session_locked() -> bool:
     return False
 
 
+def is_display_off(drm_dir: Path = Path("/sys/class/drm")) -> bool:
+    """Return True when connected DRM outputs exist and all of them report DPMS off/sleep."""
+    try:
+        if not drm_dir.is_dir():
+            return False
+        connected_states: list[str] = []
+        for conn in drm_dir.iterdir():
+            if "-" not in conn.name:
+                continue
+            status_path = conn / "status"
+            dpms_path = conn / "dpms"
+            if not status_path.is_file() or not dpms_path.is_file():
+                continue
+            try:
+                status = status_path.read_text(encoding="utf-8").strip().lower()
+                if status != "connected":
+                    continue
+                dpms = dpms_path.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            if dpms:
+                connected_states.append(dpms)
+        if not connected_states:
+            return False
+        return all(state != "on" for state in connected_states)
+    except OSError:
+        return False
+
+
 async def is_fullscreen_or_inhibited() -> bool:
-    """Check if the session lock screen is currently active (defer swaps while locked)."""
-    return await is_session_locked()
+    """Check if the session lock screen or DPMS screen-off is currently active."""
+    return is_display_off() or await is_session_locked()

@@ -31,16 +31,23 @@ from aura.config import AuraConfig
 from aura.daemon import AuraDaemon
 from aura.db import AuraDB
 from aura.overnight import (
+    NIGHTSHIFT_STATE_MAX_AGE_S,
     OVERNIGHT_BATCH,
+    NightshiftSchedule,
     allocate_phase_targets,
     cycle_day_for_timestamp,
+    format_minute_hhmm,
+    in_minute_window,
     in_window,
     pick_phase,
     pick_phase_for_targets,
     predict_overnight_plan,
+    read_nightshift_schedule,
     weighted_quantile,
     window_hours,
+    window_hours_minutes,
     window_start,
+    window_start_minutes,
 )
 from aura.paths import get_paths
 from tests.test_image_generators import _fake_sd_cli, _install, _power_tree
@@ -247,6 +254,7 @@ def _env(tmp: str) -> dict[str, str]:
         "AURA_DATA_DIR": str(Path(tmp) / "data"),
         "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
         "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+        "XDG_RUNTIME_DIR": str(Path(tmp) / "runtime"),
     }
 
 
@@ -833,6 +841,250 @@ class TestOvernightCli(unittest.TestCase):
         self.assertEqual(patches[1], {"overnight_ai_mode": "off"})
         self.assertEqual(patches[2], {"overnight_ai_mode": "fixed", "overnight_ai_count": 6})
         self.assertIn(("run_overnight_now", ()), calls)
+
+
+class TestNightshiftIntegration(unittest.TestCase):
+    def _write_state(
+        self,
+        runtime_dir: Path,
+        *,
+        state: str = "IDLE",
+        updated_at: float,
+        start_min: int = 90,
+        end_min: int = 390,
+        version: Any = 1,
+    ) -> Path:
+        path = runtime_dir / "nightshift" / "state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "version": version,
+                    "state": state,
+                    "updated_at": updated_at,
+                    "window_start_min": start_min,
+                    "window_end_min": end_min,
+                    "in_window": True,
+                    "ac_online": True,
+                    "locked": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_minute_window_helpers(self) -> None:
+        self.assertEqual(format_minute_hhmm(0), "00:00")
+        self.assertEqual(format_minute_hhmm(90), "01:30")
+        self.assertEqual(format_minute_hhmm(1439), "23:59")
+        self.assertTrue(in_minute_window(_at(1, 30), 90, 390))
+        self.assertFalse(in_minute_window(_at(1, 29), 90, 390))
+        self.assertFalse(in_minute_window(_at(6, 30), 90, 390))
+        self.assertTrue(in_minute_window(_at(23, 45), 1410, 330))
+        self.assertTrue(in_minute_window(_at(2, 15), 1410, 330))
+        self.assertFalse(in_minute_window(_at(5, 30), 1410, 330))
+        self.assertFalse(in_minute_window(_at(3, 0), 120, 120))
+        self.assertEqual(window_start_minutes(_at(2, 0), 90), _at(1, 30))
+        self.assertEqual(window_start_minutes(_at(1, 0), 90), _at(1, 30, day=3))
+        self.assertAlmostEqual(window_hours_minutes(90, 390), 5.0)
+        self.assertAlmostEqual(window_hours_minutes(1350, 330), 7.0)
+        self.assertEqual(window_hours_minutes(120, 120), 0.0)
+
+    def test_read_nightshift_schedule_fresh_stale_and_malformed(self) -> None:
+        now = 1_700_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            # Missing file -> None
+            self.assertIsNone(read_nightshift_schedule(rt / "nightshift" / "state.json", now=now))
+
+            # Fresh OVERNIGHT_READY -> managed + overnight_ready=True
+            p = self._write_state(rt, state="OVERNIGHT_READY", updated_at=now - 20.0, start_min=45, end_min=375)
+            sched = read_nightshift_schedule(p, now=now)
+            self.assertEqual(
+                sched,
+                NightshiftSchedule(start_min=45, end_min=375, state="OVERNIGHT_READY", overnight_ready=True, managed=True),
+            )
+
+            # Fresh IDLE -> managed + overnight_ready=False
+            p = self._write_state(rt, state="IDLE", updated_at=now - 5.0, start_min=60, end_min=360)
+            sched_idle = read_nightshift_schedule(p, now=now)
+            self.assertIsNotNone(sched_idle)
+            assert sched_idle is not None
+            self.assertFalse(sched_idle.overnight_ready)
+
+            # Stale (> 600s) -> None
+            p = self._write_state(rt, state="RUNNING", updated_at=now - (NIGHTSHIFT_STATE_MAX_AGE_S + 1.0))
+            self.assertIsNone(read_nightshift_schedule(p, now=now))
+
+            # Wrong version -> None
+            p = self._write_state(rt, state="RUNNING", updated_at=now - 5.0, version=2)
+            self.assertIsNone(read_nightshift_schedule(p, now=now))
+
+            # Out-of-range minutes -> None
+            p = self._write_state(rt, state="RUNNING", updated_at=now - 5.0, start_min=1440)
+            self.assertIsNone(read_nightshift_schedule(p, now=now))
+
+            # Malformed JSON -> None
+            p.write_text("{not-json", encoding="utf-8")
+            self.assertIsNone(read_nightshift_schedule(p, now=now))
+
+    def test_overnight_tick_defers_when_nightshift_fresh_and_falls_back_when_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = AuraDaemon(get_paths())
+            daemon.session = MagicMock()
+            daemon.display_w, daemon.display_h = 2560, 1600
+            cfg = daemon.config
+            cfg.ai_wallpapers_enabled = True
+            cfg.local_ai_enabled = True
+            cfg.local_ai_model = KREA
+            cfg.overnight_ai_mode = "fixed"
+            cfg.overnight_ai_count = 2
+            now = time.time()
+            hour = datetime.fromtimestamp(now).hour
+            cfg.overnight_start_hour, cfg.overnight_end_hour = hour, (hour + 2) % 24
+
+            rt = Path(tmp) / "runtime"
+            self._write_state(rt, state="OVERNIGHT_READY", updated_at=now - 10.0, start_min=75, end_min=405)
+
+            # Status reports nightshift metadata
+            status = daemon._overnight_status(now)
+            self.assertEqual(
+                status["nightshift"],
+                {"managed": True, "start": "01:15", "end": "06:45", "state": "OVERNIGHT_READY", "overnight_ready": True},
+            )
+            self.assertFalse(status["running_managed"])
+
+            gen = _FakeGenerator()
+            with (
+                patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen),
+                patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=True)),
+                patch("aura.daemon.is_on_ac_power", return_value=True),
+                patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=None)),
+                patch("aura.daemon.vet_candidates_batch", new=AsyncMock(return_value={})),
+                patch.object(daemon, "_has_ai_image_key", return_value=True),
+                patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)),
+                patch.object(daemon.llm, "status", return_value={"vision_enabled": False}),
+            ):
+                # Fresh nightshift state -> _overnight_tick defers (returns 0)
+                self.assertEqual(asyncio.run(daemon._overnight_tick(now)), 0)
+                self.assertEqual(gen.calls, [])
+
+                # Stale nightshift state -> standalone fallback runs normally
+                self._write_state(rt, state="OVERNIGHT_READY", updated_at=now - 700.0, start_min=75, end_min=405)
+                self.assertNotIn("nightshift", daemon._overnight_status(now))
+                made = asyncio.run(daemon._overnight_tick(now))
+                self.assertEqual(made, 2)
+                self.assertEqual(len(gen.calls), 2)
+            daemon.db.close()
+
+    def test_trigger_cancel_and_unlock_signal_do_not_burn_attempts_or_fail_streak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = AuraDaemon(get_paths())
+            daemon.session = MagicMock()
+            daemon.display_w, daemon.display_h = 2560, 1600
+            cfg = daemon.config
+            cfg.ai_wallpapers_enabled = True
+            cfg.local_ai_enabled = True
+            cfg.local_ai_model = KREA
+            cfg.overnight_ai_mode = "fixed"
+            cfg.overnight_ai_count = 3
+            now = time.time()
+            hour = datetime.fromtimestamp(now).hour
+            cfg.overnight_start_hour, cfg.overnight_end_hour = hour, (hour + 2) % 24
+
+            async def run_scenarios() -> None:
+                render_started = asyncio.Event()
+
+                async def cancellable_gen(_session: Any, **kw: Any) -> GenerationResult:
+                    cancel_ev: asyncio.Event | None = kw.get("cancel_event")
+                    render_started.set()
+                    assert cancel_ev is not None
+                    await cancel_ev.wait()
+                    return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
+
+                with (
+                    patch("aura.daemon.generate_ai_wallpaper_detailed", new=cancellable_gen),
+                    patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=False)),
+                    patch("aura.daemon.is_on_ac_power", return_value=True),
+                    patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=None)),
+                    patch("aura.daemon.vet_candidates_batch", new=AsyncMock(return_value={})),
+                    patch.object(daemon, "_has_ai_image_key", return_value=True),
+                    patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)),
+                    patch.object(daemon.llm, "status", return_value={"vision_enabled": False}),
+                ):
+                    # 1. Trigger managed batch and cancel via ScreenSaver unlock signal
+                    trig = daemon.handle_trigger_overnight()
+                    self.assertTrue(trig["ok"])
+                    self.assertTrue(trig["started"])
+                    self.assertTrue(trig["overnight"]["running_managed"])
+                    await asyncio.wait_for(render_started.wait(), timeout=5.0)
+                    daemon._on_screensaver_active_changed(False)
+                    self.assertTrue(daemon._overnight_cancel_event.is_set())
+                    task = daemon._overnight_managed_task
+                    assert task is not None
+                    made = int(await asyncio.wait_for(task, timeout=5.0))
+                    self.assertEqual(made, 0)
+                    self.assertEqual(daemon._overnight_attempts, {})
+                    self.assertEqual(daemon._ai_fail_streak, 0)
+
+                    # 2. Explicit handle_cancel_overnight when idle returns cancelled=False
+                    idle_cancel = daemon.handle_cancel_overnight()
+                    self.assertEqual(idle_cancel, {"ok": True, "cancelled": False})
+
+                    # 3. Explicit handle_cancel_overnight during active managed render returns cancelled=True
+                    render_started.clear()
+                    trig2 = daemon.handle_trigger_overnight()
+                    self.assertTrue(trig2["ok"])
+                    self.assertTrue(trig2["started"])
+                    await asyncio.wait_for(render_started.wait(), timeout=5.0)
+                    cancel_res = daemon.handle_cancel_overnight()
+                    self.assertEqual(cancel_res, {"ok": True, "cancelled": True})
+                    task2 = daemon._overnight_managed_task
+                    if task2 is not None:
+                        made2 = int(await asyncio.wait_for(task2, timeout=5.0))
+                        self.assertEqual(made2, 0)
+                    self.assertEqual(daemon._overnight_attempts, {})
+                    self.assertEqual(daemon._ai_fail_streak, 0)
+
+                    # 4. Screen unlock must NOT cancel user-initiated manual `run now` task
+                    daemon._overnight_cancel_event.clear()
+                    fake_manual = MagicMock()
+                    fake_manual.done.return_value = False
+                    daemon._overnight_manual_task = fake_manual
+                    daemon._on_screensaver_active_changed(False)
+                    self.assertFalse(daemon._overnight_cancel_event.is_set())
+                    daemon._overnight_manual_task = None
+
+                    # 5. HTTP endpoints /api/ai/overnight/trigger and /api/ai/overnight/cancel
+                    import aiohttp
+
+                    port = await daemon.start_http_api(host="127.0.0.1", port=0)
+                    try:
+                        render_started.clear()
+                        async with aiohttp.ClientSession() as client:
+                            async with client.post(
+                                f"http://127.0.0.1:{port}/api/ai/overnight/trigger", json={}
+                            ) as resp:
+                                self.assertEqual(resp.status, 200)
+                                data = await resp.json()
+                                self.assertTrue(data["ok"])
+                                self.assertTrue(data["started"])
+                            await asyncio.wait_for(render_started.wait(), timeout=5.0)
+                            async with client.post(
+                                f"http://127.0.0.1:{port}/api/ai/overnight/cancel", json={}
+                            ) as resp:
+                                self.assertEqual(resp.status, 200)
+                                cdata = await resp.json()
+                                self.assertEqual(cdata, {"ok": True, "cancelled": True})
+                            if daemon._overnight_managed_task is not None:
+                                await asyncio.wait_for(daemon._overnight_managed_task, timeout=5.0)
+                    finally:
+                        if daemon._http_runner is not None:
+                            await daemon._http_runner.cleanup()
+                            daemon._http_runner = None
+
+            asyncio.run(run_scenarios())
+            daemon.db.close()
 
 
 if __name__ == "__main__":

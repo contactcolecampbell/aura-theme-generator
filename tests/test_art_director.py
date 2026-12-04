@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from aura.art_director import _taste_lines
+
 import asyncio
 import os
 import random
@@ -429,6 +431,16 @@ class TestNoteWishes(unittest.TestCase):
         self.assertNotIn("alleyways", out["avoid_tags"])
         self.assertIn("panoramic", out["avoid_tags"])
         self.assertIn("tight streets and alleyways", out["likes"])
+
+
+
+
+class TestSteeringNotes(unittest.TestCase):
+    def test_newest_long_note_reaches_the_writer_whole(self) -> None:
+        notes = [f"note {i}" for i in range(8)] + ["x" * 120 + " not every image needs a monorail"]
+        text = "\n".join(_taste_lines({"steering_notes": notes}, {}))
+        self.assertIn("not every image needs a monorail", text)
+        self.assertNotIn("note 0", text)
 
 
 if __name__ == "__main__":

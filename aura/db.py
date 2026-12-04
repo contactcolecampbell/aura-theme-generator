@@ -1439,14 +1439,23 @@ class AuraDB:
             tuple(models),
         ).fetchall()
         return {str(r["gen_model"]): {"made": int(r["made"]), "last": float(r["last"])} for r in rows}
-    def clear_theme_queue(self, theme_id: int) -> int:
-        """Delete unshown queued links for a theme so steered searches fetch fresh results."""
+    def unlink_wallpaper_theme(self, wallpaper_id: int, theme_id: int, solar_phase: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM wallpaper_themes WHERE wallpaper_id = ? AND theme_id = ? AND solar_phase = ?",
+                (wallpaper_id, theme_id, solar_phase),
+            )
+
+    def clear_theme_queue(self, theme_id: int, *, keep_ai: bool = False) -> int:
+        """Delete unshown queued links for a theme so steered searches fetch fresh results.
+        `keep_ai` leaves AI pictures linked: they cost GPU time and are re-checked instead."""
+        ai_clause = "AND source != 'ai_gen'" if keep_ai else ""
         with self.conn:
             cur = self.conn.execute(
-                """
+                f"""
                 DELETE FROM wallpaper_themes
                 WHERE theme_id = ?
-                  AND wallpaper_id IN (SELECT id FROM wallpapers WHERE status = 'queued')
+                  AND wallpaper_id IN (SELECT id FROM wallpapers WHERE status = 'queued' {ai_clause})
                 """,
                 (theme_id,),
             )
@@ -1601,6 +1610,47 @@ class AuraDB:
             "SELECT * FROM history_log ORDER BY seq DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    def get_latest_theme_activity_ts(self, theme_id: int) -> float | None:
+        """Return the latest Unix epoch timestamp across chat messages and feedback for a theme."""
+        chat_row = self.conn.execute(
+            "SELECT MAX(created_at) AS ts FROM chat_messages WHERE theme_id = ?",
+            (theme_id,),
+        ).fetchone()
+        fb_row = self.conn.execute(
+            "SELECT MAX(created_at) AS ts FROM feedback_events WHERE theme_id = ? OR scope = 'global'",
+            (theme_id,),
+        ).fetchone()
+        stamps: list[float] = []
+        for row in (chat_row, fb_row):
+            if row is None or row["ts"] is None:
+                continue
+            try:
+                val = float(row["ts"])
+                if val > 0:
+                    stamps.append(val)
+            except (TypeError, ValueError):
+                continue
+        return max(stamps) if stamps else None
+
+    def get_recent_feedback_with_prompts(
+        self, theme_id: int, limit: int = 24
+    ) -> list[dict[str, Any]]:
+        """Return recent theme/global feedback enriched with wallpaper metadata and AI gen prompts."""
+        rows = self.conn.execute(
+            """
+            SELECT f.id, f.wallpaper_id, f.theme_id, f.vote, f.reason_text,
+                   f.solar_phase, f.created_at, f.scope,
+                   w.source, w.title, w.gen_prompt, w.gen_model
+            FROM feedback_events f
+            LEFT JOIN wallpapers w ON w.id = f.wallpaper_id
+            WHERE f.theme_id = ? OR f.scope = 'global'
+            ORDER BY f.id DESC
+            LIMIT ?
+            """,
+            (theme_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_recent_feedback(
         self, theme_id: int | None = None, limit: int = 40

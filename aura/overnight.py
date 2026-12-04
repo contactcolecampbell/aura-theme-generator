@@ -15,9 +15,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import json
+import math
+import os
+from pathlib import Path
+import time
 from typing import Any
 
 OVERNIGHT_BATCH = "overnight"  # wallpapers.gen_batch for wallpapers drawn by the overnight batch
+NIGHTSHIFT_STATE_MAX_AGE_S = 600.0
 PHASE_ORDER: tuple[str, ...] = ("day", "night", "dusk", "dawn")
 # Share of the night's renders per solar phase: day and night (the evening) are most of what is on
 # screen; dawn and dusk last under an hour each.
@@ -56,6 +62,17 @@ class OvernightPrediction:
     used_fallback: bool
 
 
+@dataclass(frozen=True)
+class NightshiftSchedule:
+    """Dynamic overnight window and readiness reported by nightshiftd."""
+
+    start_min: int
+    end_min: int
+    state: str
+    overnight_ready: bool
+    managed: bool = True
+
+
 def in_window(now: datetime, start_hour: int, end_hour: int) -> bool:
     """True from start_hour:00 up to end_hour:00 local time; the window may wrap past midnight."""
     if start_hour == end_hour:
@@ -78,6 +95,101 @@ def window_hours(start_hour: int, end_hour: int) -> int:
     if s == e:
         return 0
     return (e - s) % 24
+
+
+def in_minute_window(now: datetime, start_min: int, end_min: int) -> bool:
+    """True from start_min up to end_min local minutes-since-midnight; may wrap past midnight."""
+    s = int(start_min) % 1440
+    e = int(end_min) % 1440
+    if s == e:
+        return False
+    cur = now.hour * 60 + now.minute
+    if s < e:
+        return s <= cur < e
+    return cur >= s or cur < e
+
+
+def window_start_minutes(now: datetime, start_min: int) -> datetime:
+    """When the minute-precision overnight window containing (or last containing) `now` began."""
+    m = int(start_min) % 1440
+    start = now.replace(hour=m // 60, minute=m % 60, second=0, microsecond=0)
+    return start if now >= start else start - timedelta(days=1)
+
+
+def window_hours_minutes(start_min: int, end_min: int) -> float:
+    """Length of the minute-precision overnight window in hours (0.0 if equal endpoints)."""
+    s = int(start_min) % 1440
+    e = int(end_min) % 1440
+    if s == e:
+        return 0.0
+    return ((e - s) % 1440) / 60.0
+
+
+def format_minute_hhmm(minute: int) -> str:
+    """Format minutes-since-midnight (0..1439) as HH:MM."""
+    m = int(minute) % 1440
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def _default_nightshift_state_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return Path(runtime_dir) / "nightshift" / "state.json"
+    return Path(f"/run/user/{os.getuid()}/nightshift/state.json")
+
+
+def read_nightshift_schedule(
+    state_path: Path | None = None,
+    window_path: Path | None = None,
+    now: float | None = None,
+) -> NightshiftSchedule | None:
+    """Read fresh nightshiftd runtime state. Returns None when missing, malformed, or stale."""
+    del window_path  # durable cache is owned by nightshiftd; runtime freshness is authoritative
+    path = state_path if state_path is not None else _default_nightshift_state_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    version = raw.get("version")
+    if isinstance(version, bool) or version != 1:
+        return None
+
+    updated_at = raw.get("updated_at")
+    if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+        return None
+    updated_f = float(updated_at)
+    if not math.isfinite(updated_f):
+        return None
+
+    now_ts = time.time() if now is None else float(now)
+    if not math.isfinite(now_ts):
+        return None
+    age = now_ts - updated_f
+    if age < -30.0 or age > NIGHTSHIFT_STATE_MAX_AGE_S:
+        return None
+
+    start_min = raw.get("window_start_min")
+    end_min = raw.get("window_end_min")
+    if isinstance(start_min, bool) or not isinstance(start_min, int) or not (0 <= start_min <= 1439):
+        return None
+    if isinstance(end_min, bool) or not isinstance(end_min, int) or not (0 <= end_min <= 1439):
+        return None
+
+    state = raw.get("state")
+    if not isinstance(state, str) or not state.strip():
+        return None
+
+    overnight_ready = state in ("OVERNIGHT_READY", "RUNNING")
+    return NightshiftSchedule(
+        start_min=start_min,
+        end_min=end_min,
+        state=state,
+        overnight_ready=overnight_ready,
+        managed=True,
+    )
 
 
 def cycle_day_for_timestamp(ts: float, start_hour: int) -> date:
@@ -182,14 +294,18 @@ def predict_overnight_plan(
     rejected_since: int = 0,
     cache_max_mb: int = 500,
     fallback_count: int = AUTO_DEFAULT_COUNT,
+    start_min: int | None = None,
+    end_min: int | None = None,
 ) -> OvernightPrediction:
     """Predict how many AI wallpapers to keep ready overnight and which phases need topping up."""
-    win_start = window_start(now, start_hour)
+    s_min = (int(start_hour) % 24) * 60 if start_min is None else int(start_min) % 1440
+    e_min = (int(end_hour) % 24) * 60 if end_min is None else int(end_min) % 1440
+    win_start = window_start_minutes(now, s_min)
     win_start_ts = win_start.timestamp()
-    current_day = cycle_day_for_timestamp(win_start_ts, start_hour)
-    hours = window_hours(start_hour, end_hour)
+    current_day = (datetime.fromtimestamp(win_start_ts) - timedelta(minutes=s_min)).date()
+    hours = window_hours_minutes(s_min, e_min)
 
-    window_cap = hours * AUTO_MAX_RENDERS_PER_HOUR if hours > 0 else AUTO_MAX_COUNT
+    window_cap = max(1, int(hours * AUTO_MAX_RENDERS_PER_HOUR)) if hours > 0 else AUTO_MAX_COUNT
     cache_cap = max(1, int(max(50, int(cache_max_mb)) * AUTO_CACHE_SHARE / AUTO_EST_WALLPAPER_MB))
     cap = max(1, min(AUTO_MAX_COUNT, window_cap, cache_cap))
 
@@ -224,7 +340,7 @@ def predict_overnight_plan(
             continue
         if ts >= win_start_ts:
             continue
-        cday = cycle_day_for_timestamp(ts, start_hour)
+        cday = (datetime.fromtimestamp(ts) - timedelta(minutes=s_min)).date()
         age_days = (current_day - cday).days - 1
         if age_days < 0 or age_days >= AUTO_LOOKBACK_DAYS:
             continue

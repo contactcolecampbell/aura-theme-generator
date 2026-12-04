@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
+from dbus_fast import Message, MessageType
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
@@ -110,13 +111,18 @@ from aura.overnight import (
     AUTO_LOOKBACK_DAYS,
     OVERNIGHT_BATCH,
     PHASE_IS_DARK,
+    NightshiftSchedule,
     OvernightPrediction,
+    format_minute_hhmm,
     in_window,
     pick_phase,
     pick_phase_for_targets,
     predict_overnight_plan,
+    read_nightshift_schedule,
     window_start,
+    window_start_minutes,
 )
+from aura.reflection import run_reflection
 from aura.solar import PHASE_LUMA_RANGES, SolarState, SolarTracker, luma_matches_solar
 from aura.vision import encode_single_thumbnail, vet_candidates_batch
 
@@ -283,6 +289,19 @@ class AuraDBusInterface(ServiceInterface):
         return json.dumps(self._daemon.handle_run_overnight_now())
 
     @method()
+    async def TriggerOvernight(self) -> "s":
+        return json.dumps(self._daemon.handle_trigger_overnight())
+
+    @method()
+    async def CancelOvernight(self) -> "s":
+        return json.dumps(self._daemon.handle_cancel_overnight())
+
+    @method()
+    async def ReflectNow(self, theme_slug: "s") -> "s":
+        res = await self._daemon.handle_reflect_now(theme_slug=str(theme_slug))
+        return json.dumps(res)
+
+    @method()
     async def Chat(self, message: "s") -> "s":
         return json.dumps(await self._daemon.handle_chat(message))
 
@@ -411,6 +430,7 @@ class AuraDaemon:
         self._next_rotation_at: float = time.time() + self.config.interval_minutes * 60.0
         self._last_solar_phase: str | None = None
         self._last_solar_is_dark: bool | None = None
+        self._solar_deferred: bool = False
         self._last_ai_gen_at: float = 0.0
         self._ai_backoff_until: float = 0.0
         self._last_ai_error: str = ""
@@ -433,6 +453,10 @@ class AuraDaemon:
         # that keeps failing or being rejected stops for the night.
         self._overnight_attempts: dict[float, int] = {}
         self._overnight_manual_task: asyncio.Task[Any] | None = None
+        self._overnight_cancel_event: asyncio.Event = asyncio.Event()
+        self._overnight_managed_task: asyncio.Task[Any] | None = None
+        self._overnight_auto_running: bool = False
+        self._last_ai_gen_cancelled: bool = False
 
     def _clear_ai_error_state(self) -> None:
         # Any banner an AI draw left (e.g. "Gemini: ... · Local model: ...") goes once one works.
@@ -883,6 +907,28 @@ class AuraDaemon:
         async def handle_overnight_run_http(_: web.Request) -> web.Response:
             return web.json_response(self.handle_run_overnight_now())
 
+        async def handle_overnight_trigger_http(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_trigger_overnight())
+
+        async def handle_overnight_cancel_http(_: web.Request) -> web.Response:
+            return web.json_response(self.handle_cancel_overnight())
+
+        async def handle_ai_reflect_http(request: web.Request) -> web.Response:
+            payload: dict[str, Any] = {}
+            if request.can_read_body:
+                raw = (await request.text()).strip()
+                if raw:
+                    try:
+                        loaded = json.loads(raw)
+                    except Exception:
+                        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+                    if not isinstance(loaded, dict):
+                        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+                    payload = loaded
+            slug = str(payload.get("theme") or payload.get("slug") or "").strip()
+            res = await self.handle_reflect_now(theme_slug=slug)
+            return web.json_response(res, status=200 if res.get("ok") else 400)
+
         async def handle_get_config(_: web.Request) -> web.Response:
             return web.json_response(self.config.to_dict())
 
@@ -1120,6 +1166,9 @@ class AuraDaemon:
         app.router.add_post("/api/pause", handle_pause_http)
         app.router.add_post("/api/ai/scenes", handle_ai_scenes_http)
         app.router.add_post("/api/ai/overnight/run", handle_overnight_run_http)
+        app.router.add_post("/api/ai/overnight/trigger", handle_overnight_trigger_http)
+        app.router.add_post("/api/ai/overnight/cancel", handle_overnight_cancel_http)
+        app.router.add_post("/api/ai/reflect", handle_ai_reflect_http)
         app.router.add_get("/api/config", handle_get_config)
         app.router.add_post("/api/config", handle_post_config)
         app.router.add_get("/api/providers", handle_providers)
@@ -1172,6 +1221,7 @@ class AuraDaemon:
         self.dbus_iface = AuraDBusInterface(self)
         self.bus.export(DBUS_PATH, self.dbus_iface)
         await self.bus.request_name(DBUS_NAME)
+        await self._subscribe_screensaver_signals()
 
         try:
             http_port = await self.start_http_api()
@@ -1227,8 +1277,52 @@ class AuraDaemon:
         self._wake_event.set()
         self._prefetch_event.set()
 
+    async def _subscribe_screensaver_signals(self) -> None:
+        """Listen for ScreenSaver ActiveChanged so unlock cancels autonomous/managed overnight renders."""
+        if self.bus is None:
+            return
+        try:
+            def _on_bus_message(message: Any) -> None:
+                if (
+                    message.message_type == MessageType.SIGNAL
+                    and message.interface == "org.freedesktop.ScreenSaver"
+                    and message.member == "ActiveChanged"
+                    and message.body
+                ):
+                    self._on_screensaver_active_changed(bool(message.body[0]))
+
+            self.bus.add_message_handler(_on_bus_message)
+            await self.bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member="AddMatch",
+                    signature="s",
+                    body=[
+                        "type='signal',interface='org.freedesktop.ScreenSaver',"
+                        "member='ActiveChanged'"
+                    ],
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("Could not subscribe to ScreenSaver ActiveChanged: %s", exc)
+
+    def _on_screensaver_active_changed(self, active: bool) -> None:
+        """Cancel autonomous or nightshift-managed overnight renders immediately when unlocked."""
+        if active:
+            return
+        managed_running = (
+            self._overnight_managed_task is not None
+            and not self._overnight_managed_task.done()
+        )
+        if managed_running or self._overnight_auto_running:
+            LOG.info("Screen unlocked during overnight render; cancelling in-flight render")
+            self._overnight_cancel_event.set()
+
     async def stop(self) -> None:
         self._stop_event.set()
+        self._overnight_cancel_event.set()
         self._finalize_pending_ban()
         await self.music.stop()
         for task in list(self._bg_tasks):
@@ -1253,22 +1347,36 @@ class AuraDaemon:
 
     # ---- Background Loops ----
 
-    async def _scheduler_loop(self) -> None:
-        while not self._stop_event.is_set():
-            now = time.time()
-            active_theme = self.db.get_active_theme()
-            solar_state = self._effective_solar_state(active_theme, now=now)
+    async def _scheduler_step(self, now: float | None = None) -> float:
+        """Run one solar-transition and periodic-rotation scheduler pass and return sleep seconds."""
+        now = time.time() if now is None else now
+        active_theme = self.db.get_active_theme()
+        solar_state = self._effective_solar_state(active_theme, now=now)
 
-            # Detect solar phase boundary (night -> dawn -> day -> dusk -> night) or dark/light flip immediately
-            phase_changed = (
-                self._last_solar_phase is not None
-                and solar_state.phase != self._last_solar_phase
-            )
-            dark_changed = (
-                self._last_solar_is_dark is not None
-                and solar_state.is_dark != self._last_solar_is_dark
-            )
-            if phase_changed or dark_changed:
+        # Detect solar phase boundary (night -> dawn -> day -> dusk -> night) or dark/light flip immediately
+        phase_changed = (
+            self._last_solar_phase is not None
+            and solar_state.phase != self._last_solar_phase
+        )
+        dark_changed = (
+            self._last_solar_is_dark is not None
+            and solar_state.is_dark != self._last_solar_is_dark
+        )
+        if phase_changed or dark_changed:
+            if (
+                not self.is_paused(now)
+                and self.config.pause_on_fullscreen
+                and await is_fullscreen_or_inhibited()
+            ):
+                if not self._solar_deferred:
+                    LOG.info(
+                        "Deferring solar transition (%s, %s) while screen is locked/off",
+                        solar_state.phase,
+                        "dark" if solar_state.is_dark else "light",
+                    )
+                self._solar_deferred = True
+            else:
+                self._solar_deferred = False
                 self._last_solar_phase = solar_state.phase
                 self._last_solar_is_dark = solar_state.is_dark
                 LOG.info(
@@ -1299,32 +1407,41 @@ class AuraDaemon:
                         await self._reapply_current_palette()
                 # Re-apply subtle color scheme after 5s in case Plasma's day/night switcher fired
                 self._spawn_bg(self._delayed_color_reapply())
+        else:
+            self._solar_deferred = False
 
-            # Hourly tick due?
-            if now >= self._next_rotation_at:
-                if self.is_paused(now):
-                    self._next_rotation_at = now + 60.0
-                elif self.config.pause_on_low_battery_pct > 0 and is_low_battery(
-                    self.config.pause_on_low_battery_pct
-                ):
-                    LOG.info("Deferring wallpaper swap on low battery")
-                    self._next_rotation_at = now + 300.0
-                elif self.config.pause_on_fullscreen and await is_fullscreen_or_inhibited():
-                    LOG.info("Deferring wallpaper swap during fullscreen/inhibited session")
-                    self._next_rotation_at = now + 120.0
-                else:
-                    await self.rotate_now(skipped_early=False)
+        # Hourly tick due?
+        if now >= self._next_rotation_at:
+            if self.is_paused(now):
+                self._next_rotation_at = now + 60.0
+            elif self.config.pause_on_low_battery_pct > 0 and is_low_battery(
+                self.config.pause_on_low_battery_pct
+            ):
+                LOG.info("Deferring wallpaper swap on low battery")
+                self._next_rotation_at = now + 300.0
+            elif self.config.pause_on_fullscreen and await is_fullscreen_or_inhibited():
+                LOG.info("Deferring wallpaper swap during fullscreen/inhibited session")
+                self._next_rotation_at = now + 120.0
+            else:
+                await self.rotate_now(skipped_early=False)
 
+        if self._stop_event.is_set():
+            return 0.0
+
+        now = time.time()
+        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+        next_wake = self._next_rotation_at
+        for boundary in (solar_state.next_transition_at, solar_state.next_phase_at):
+            if boundary is not None and boundary > now:
+                next_wake = min(next_wake, boundary + 1.0)
+        max_sleep = 30.0 if self._solar_deferred else 300.0
+        return max(1.0, min(max_sleep, next_wake - now))
+
+    async def _scheduler_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sleep_for = await self._scheduler_step()
             if self._stop_event.is_set():
                 break
-
-            now = time.time()
-            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
-            next_wake = self._next_rotation_at
-            for boundary in (solar_state.next_transition_at, solar_state.next_phase_at):
-                if boundary is not None and boundary > now:
-                    next_wake = min(next_wake, boundary + 1.0)
-            sleep_for = max(1.0, min(300.0, next_wake - now))
 
             self._wake_event.clear()
             try:
@@ -1689,8 +1806,8 @@ class AuraDaemon:
         return len(ready) - ai + min(ai, self._ai_share(target))
 
     def _ai_gap(self) -> float:
-        """Seconds from one AI draw to the next: 30, doubling after each failed or rejected draw in a
-        row, up to 15 minutes."""
+        """Seconds from one AI draw to the next: 30, doubling after each draw in a row that produced
+        no picture, up to 15 minutes. A rejected picture or a busy computer does not slow it."""
         return min(900.0, 30.0 * (2 ** min(self._ai_fail_streak, 5)))
 
     def _only_local_can_draw(self) -> bool:
@@ -1782,15 +1899,27 @@ class AuraDaemon:
                     taste=ctx["taste"],
                     vision_on=bool(self.llm.status().get("vision_enabled")),
                 )
-        self._ai_fail_streak = 0 if added else self._ai_fail_streak + 1
-        have = ready_ai()
+        note = ""
+        if not self._last_ai_gen_cancelled:
+            waiting = item is None and "waiting:" in self._last_ai_error
+            if item is not None:  # drawing works, even if the picture was not kept
+                self._ai_fail_streak = 0
+            elif not waiting:
+                self._ai_fail_streak += 1
+            if not added:
+                outcome = (
+                    "that picture was not kept" if item is not None
+                    else "the computer was busy" if waiting
+                    else f"that draw failed ({self._last_ai_error or 'no reason given'})"
+                )
+                note = f"; {outcome}, next try in {self._ai_gap():.0f} s"
         LOG.info(
             "AI wallpapers ready for %s (%s): %d of %d%s",
             theme.get("name") or theme.get("slug") or "the theme",
             solar_phase,
-            have,
+            have := ready_ai(),
             want,
-            "" if added else f"; that draw failed, next try in {self._ai_gap():.0f} s",
+            note,
         )
         return have < want and time.time() >= self._ai_backoff_until
 
@@ -1842,6 +1971,8 @@ class AuraDaemon:
             else []
         )
         try:
+            if theme.get("id") is not None:
+                effective_taste["direction"] = self.db.get_meta(f"theme_direction_{theme['id']}")
             scene = await direct_scene(
                 self.session,
                 self.llm,
@@ -1939,9 +2070,14 @@ class AuraDaemon:
         overnight: bool = False,
         quiet: bool = False,
         mood_target: dict[str, Any] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any] | None:
         """Draw one AI wallpaper and stage it. `overnight`: local model only (cloud allowances are
         for the day), at the screen's full size as far as the model draws it cleanly."""
+        self._last_ai_gen_cancelled = False
+        if cancel_event is not None and cancel_event.is_set():
+            self._last_ai_gen_cancelled = True
+            return None
         if not self.config.ai_wallpapers_enabled or self.session is None:
             return None
         if not self._has_ai_image_key():
@@ -1955,6 +2091,9 @@ class AuraDaemon:
         directed = await self._direct_ai_scene(
             theme, solar_phase=solar_phase, is_dark=effective_is_dark, taste=taste
         )
+        if cancel_event is not None and cancel_event.is_set():
+            self._last_ai_gen_cancelled = True
+            return None
         if directed is not None:
             prompt_text, title, gen_prompt = directed.prompt, directed.title, directed.scene
         else:
@@ -1988,7 +2127,12 @@ class AuraDaemon:
             local_model_key=local_key,
             local_megapixels=self.display_w * self.display_h / 1_000_000 if overnight else None,
             cooldowns=self._ai_cooldowns,
+            cancel_event=cancel_event,
         )
+        if gen_res.cancelled:
+            self._last_ai_gen_cancelled = True
+            LOG.info("AI wallpaper render cancelled: %s", gen_res.error)
+            return None
         if gen_res.image is None and overnight:
             LOG.info("Overnight wallpaper not drawn: %s", gen_res.error)
             return None
@@ -2138,10 +2282,22 @@ class AuraDaemon:
 
     # ---- Overnight batch: full-size AI wallpapers while nobody uses the computer ----
 
+    def _effective_overnight_window(
+        self, now: float | None = None
+    ) -> tuple[int, int, NightshiftSchedule | None]:
+        """Return (start_min, end_min, nightshift_schedule) using nightshiftd when active."""
+        cfg = self.config
+        ns = read_nightshift_schedule(now=now)
+        if ns is not None and ns.managed:
+            return ns.start_min, ns.end_min, ns
+        return cfg.overnight_start_hour * 60, cfg.overnight_end_hour * 60, None
+
     def _predict_overnight(self, now: float | None = None) -> OvernightPrediction:
         cfg = self.config
-        local_now = datetime.fromtimestamp(time.time() if now is None else now)
-        since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        ts_now = time.time() if now is None else now
+        local_now = datetime.fromtimestamp(ts_now)
+        start_min, end_min, _ns = self._effective_overnight_window(ts_now)
+        since = window_start_minutes(local_now, start_min).timestamp()
         history_rows = self.db.get_cycling_history(
             since - (AUTO_LOOKBACK_DAYS + 2) * 86400.0,
             since,
@@ -2156,8 +2312,10 @@ class AuraDaemon:
         return predict_overnight_plan(
             history_rows,
             now=local_now,
-            start_hour=cfg.overnight_start_hour,
-            end_hour=cfg.overnight_end_hour,
+            start_hour=start_min // 60,
+            end_hour=end_min // 60,
+            start_min=start_min,
+            end_min=end_min,
             ai_wallpaper_ratio=cfg.ai_wallpaper_ratio,
             solar_mode=cfg.solar_mode,
             queued_by_phase=queued,
@@ -2168,8 +2326,10 @@ class AuraDaemon:
 
     def _overnight_status(self, now: float | None = None) -> dict[str, Any]:
         cfg = self.config
-        local_now = datetime.fromtimestamp(time.time() if now is None else now)
-        since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        ts_now = time.time() if now is None else now
+        local_now = datetime.fromtimestamp(ts_now)
+        start_min, _end_min, ns = self._effective_overnight_window(ts_now)
+        since = window_start_minutes(local_now, start_min).timestamp()
         w, h = self.display_w, self.display_h
         mode = cfg.overnight_ai_mode
         prediction_dict: dict[str, Any] | None = None
@@ -2204,6 +2364,9 @@ class AuraDaemon:
             "running_now": bool(
                 self._overnight_manual_task is not None and not self._overnight_manual_task.done()
             ),
+            "running_managed": bool(
+                self._overnight_managed_task is not None and not self._overnight_managed_task.done()
+            ),
             "screen": [w, h],
             "daytime_size": list(generation_size(w, h)),
             # What each local model draws overnight: the screen's size, or less where it repeats objects.
@@ -2212,6 +2375,14 @@ class AuraDaemon:
                 for key in LOCAL_MODELS
             },
         }
+        if ns is not None:
+            payload["nightshift"] = {
+                "managed": True,
+                "start": format_minute_hhmm(ns.start_min),
+                "end": format_minute_hhmm(ns.end_min),
+                "state": ns.state,
+                "overnight_ready": ns.overnight_ready,
+            }
         if prediction_dict is not None:
             payload["prediction"] = prediction_dict
         return payload
@@ -2237,6 +2408,131 @@ class AuraDaemon:
             return True
         except asyncio.TimeoutError:
             return self._stop_event.is_set()
+
+    async def _sleep_until_stopped_or_cancelled(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning True if shutdown or overnight cancel was requested."""
+        if self._stop_event.is_set() or self._overnight_cancel_event.is_set():
+            return True
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        cancel_task = asyncio.create_task(self._overnight_cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_task, cancel_task},
+                timeout=max(0.0, float(seconds)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            for t in pending:
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            return bool(done) or self._stop_event.is_set() or self._overnight_cancel_event.is_set()
+        except asyncio.CancelledError:
+            for t in (stop_task, cancel_task):
+                if not t.done():
+                    t.cancel()
+            for t in (stop_task, cancel_task):
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            raise
+
+    async def handle_reflect_now(self, theme_slug: str = "") -> dict[str, Any]:
+        """Run an immediate post-mortem reflection pass for `theme_slug` (or active theme)."""
+        if self.session is None:
+            return {"ok": False, "error": "daemon_not_started"}
+        slug = str(theme_slug or "").strip()
+        if slug:
+            theme = self.db.get_theme(slug)
+            if theme is None:
+                for cand in self.db.list_themes():
+                    if str(cand.get("name") or "").strip().lower() == slug.lower():
+                        theme = cand
+                        break
+            if theme is None:
+                return {"ok": False, "error": f"Unknown theme: {slug}"}
+        else:
+            theme = self.db.get_active_theme()
+        if theme.get("kind") == "favorites":
+            return {"ok": False, "error": "Favorites theme does not use AI reflection."}
+
+        async with self._ai_lock:
+            result = await run_reflection(
+                self.db,
+                self.llm,
+                self.session,
+                theme,
+                ollama_model=self.config.overnight_reflect_model,
+            )
+        if result is None:
+            return {"ok": False, "error": "Reflection LLM request failed."}
+
+        self.db.set_meta(f"reflect_last_ts_{int(theme['id'])}", f"{time.time():.3f}")
+        if result.updated_prompt or result.updated_taste or result.updated_queries:
+            try:
+                self._invalidate_queued_next()
+            except Exception:
+                pass
+        self.emit_state_changed()
+        return {"ok": True, "reflection": result.to_dict()}
+
+    async def _maybe_reflect_overnight(
+        self, theme: dict[str, Any], since: float, *, now: float | None = None
+    ) -> bool:
+        """Run once-per-night holistic reflection when new chat or feedback arrived."""
+        cfg = self.config
+        if not cfg.overnight_reflect_enabled or self.session is None:
+            return False
+        if theme.get("kind") == "favorites":
+            return False
+        theme_id = int(theme["id"])
+        meta_key = f"reflect_last_ts_{theme_id}"
+        try:
+            last_ts = float(self.db.get_meta(meta_key, "0") or 0.0)
+        except (TypeError, ValueError):
+            last_ts = 0.0
+        if last_ts >= since:
+            return False
+        latest_act = self.db.get_latest_theme_activity_ts(theme_id)
+        if latest_act is None:
+            return False
+        if last_ts > 0.0 and latest_act <= last_ts:
+            return False
+        if not await self._overnight_idle():
+            return False
+
+        try:
+            async with self._ai_lock:
+                res = await run_reflection(
+                    self.db,
+                    self.llm,
+                    self.session,
+                    theme,
+                    ollama_model=cfg.overnight_reflect_model,
+                )
+        except Exception as exc:  # noqa: BLE001 - reflection must never block overnight draws
+            LOG.warning("Overnight reflection failed: %s", exc)
+            return False
+
+        if res is None:
+            return False
+        ts = float(time.time() if now is None else now)
+        self.db.set_meta(meta_key, f"{ts:.3f}")
+        if res.updated_prompt or res.updated_taste or res.updated_queries:
+            try:
+                self._invalidate_queued_next()
+            except Exception:
+                pass
+        LOG.info(
+            "Overnight reflection (%s) for %s: %s",
+            res.provider,
+            res.theme_name or res.theme_slug,
+            res.summary,
+        )
+        return True
 
     def handle_run_overnight_now(self) -> dict[str, Any]:
         """Start an immediate background pass for today's remaining overnight AI wallpaper budget."""
@@ -2356,6 +2652,184 @@ class AuraDaemon:
             LOG.info("Overnight now: drew %d of %d wallpaper(s)", made, budget)
         return made
 
+    def handle_trigger_overnight(self) -> dict[str, Any]:
+        """Start a nightshift-managed overnight AI wallpaper batch."""
+        cfg = self.config
+        if not cfg.ai_wallpapers_enabled or not cfg.local_ai_enabled:
+            return {"ok": False, "error": "Local AI wallpapers are currently disabled."}
+        if cfg.overnight_ai_mode == "off" or (
+            cfg.overnight_ai_mode == "fixed" and cfg.overnight_ai_count <= 0
+        ):
+            return {"ok": False, "error": "Overnight generation is off."}
+        if self.session is None:
+            return {"ok": False, "error": "Daemon session is not ready."}
+        theme = self.db.get_active_theme()
+        if theme["kind"] == "favorites":
+            return {"ok": False, "error": "Favorites theme only cycles saved wallpapers."}
+        if not is_on_ac_power():
+            return {"ok": False, "error": "Plug in AC power to run local generation."}
+        if (
+            self._overnight_managed_task is not None and not self._overnight_managed_task.done()
+        ) or (
+            self._overnight_manual_task is not None and not self._overnight_manual_task.done()
+        ):
+            return {
+                "ok": True,
+                "started": False,
+                "already_running": True,
+                "overnight": self._overnight_status(),
+            }
+        ts_now = time.time()
+        start_min, _end_min, _ns = self._effective_overnight_window(ts_now)
+        since = window_start_minutes(datetime.fromtimestamp(ts_now), start_min).timestamp()
+        if cfg.overnight_ai_mode == "auto":
+            if self._predict_overnight(ts_now).to_draw <= 0:
+                return {
+                    "ok": True,
+                    "started": False,
+                    "already_stocked": True,
+                    "overnight": self._overnight_status(ts_now),
+                }
+        else:
+            drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
+            if drawn >= cfg.overnight_ai_count:
+                return {
+                    "ok": True,
+                    "started": False,
+                    "already_stocked": True,
+                    "overnight": self._overnight_status(ts_now),
+                }
+        self._overnight_cancel_event = asyncio.Event()
+        self._overnight_managed_task = self._spawn_bg(self._run_overnight_managed_task())
+        return {"ok": True, "started": True, "overnight": self._overnight_status(ts_now)}
+
+    def handle_cancel_overnight(self) -> dict[str, Any]:
+        """Cancel any active overnight local wallpaper batch immediately."""
+        managed = self._overnight_managed_task
+        manual = self._overnight_manual_task
+        managed_active = managed is not None and not managed.done()
+        manual_active = manual is not None and not manual.done()
+        was_running = managed_active or manual_active or self._overnight_auto_running
+        self._overnight_cancel_event.set()
+        if managed_active and managed is not None:
+            managed.cancel()
+        if manual_active and manual is not None:
+            manual.cancel()
+        return {"ok": True, "cancelled": bool(was_running)}
+
+    async def _run_overnight_managed_task(self) -> int:
+        """Run the nightshift-triggered overnight batch until stocked, cancelled, or capped."""
+        cfg = self.config
+        mode = cfg.overnight_ai_mode
+        theme = self.db.get_active_theme()
+        if theme["kind"] == "favorites" or mode == "off" or self.session is None:
+            return 0
+        ts_now = time.time()
+        start_min, _end_min, _ns = self._effective_overnight_window(ts_now)
+        since = window_start_minutes(datetime.fromtimestamp(ts_now), start_min).timestamp()
+        plan = self._predict_overnight(ts_now) if mode == "auto" else None
+        if plan is not None and (plan.target <= 0 or plan.to_draw <= 0):
+            return 0
+        if plan is None and cfg.overnight_ai_count <= 0:
+            return 0
+
+        made = 0
+        busy_waits = 0
+        consecutive_failures = 0
+        LOG.info(
+            "Overnight managed: starting nightshift-triggered batch for %s",
+            theme.get("name") or theme.get("slug") or "the theme",
+        )
+        try:
+            while not self._stop_event.is_set() and not self._overnight_cancel_event.is_set():
+                active = self.db.get_active_theme()
+                if int(active["id"]) != int(theme["id"]) or active["kind"] == "favorites":
+                    LOG.info("Overnight managed: stopping because active theme changed")
+                    break
+                if (
+                    not cfg.ai_wallpapers_enabled
+                    or not cfg.local_ai_enabled
+                    or cfg.overnight_ai_mode == "off"
+                ):
+                    break
+
+                if plan is not None:
+                    drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
+                    if drawn >= plan.target:
+                        break
+                    queued = self.db.queued_ai_by_phase(int(theme["id"]))
+                    rejected_since = self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, since)
+                    raw_shortfall = sum(
+                        max(0, plan.phase_targets.get(p, 0) - queued.get(p, 0))
+                        for p in plan.phase_targets
+                    )
+                    if max(0, raw_shortfall - rejected_since) <= 0:
+                        break
+                    attempts = self._overnight_attempts.get(since, 0)
+                    max_attempts = min(2 * plan.target, drawn + max(2, min(6, plan.target)))
+                    if attempts >= max_attempts:
+                        break
+                    phase = pick_phase_for_targets(queued, plan.phase_targets, plan.phase_weights)
+                    if phase is None:
+                        break
+                else:
+                    drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
+                    if drawn >= cfg.overnight_ai_count:
+                        break
+                    attempts = self._overnight_attempts.get(since, 0)
+                    if attempts >= 2 * cfg.overnight_ai_count:
+                        break
+                    phase = pick_phase(self.db.queued_ai_by_phase(int(theme["id"])))
+
+                if not is_on_ac_power():
+                    LOG.info("Overnight managed: stopping on battery power")
+                    break
+                if not await self._overnight_idle(require_lock=False):
+                    busy_waits += 1
+                    if busy_waits >= 10:
+                        LOG.info("Overnight managed: stopping after repeated busy waits")
+                        break
+                    if await self._sleep_until_stopped_or_cancelled(30.0):
+                        break
+                    continue
+
+                if self._stop_event.is_set() or self._overnight_cancel_event.is_set():
+                    break
+
+                busy_waits = 0
+                ok = await self._make_overnight_wallpaper(
+                    theme, phase, cancel_event=self._overnight_cancel_event
+                )
+                if not ok and (self._last_ai_gen_cancelled or self._overnight_cancel_event.is_set()):
+                    LOG.info("Overnight managed: render cancelled; stopping immediately")
+                    break
+                self._overnight_attempts = {since: attempts + 1}
+                if ok:
+                    made += 1
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3:
+                        LOG.info(
+                            "Overnight managed: stopping after %d consecutive failures",
+                            consecutive_failures,
+                        )
+                        break
+                    if await self._sleep_until_stopped_or_cancelled(15.0):
+                        break
+        except asyncio.CancelledError:
+            LOG.info("Overnight managed: task cancelled")
+            return made
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Overnight managed error: %s", exc)
+        finally:
+            self.cleanup_cache()
+            current_task = asyncio.current_task()
+            if self._overnight_managed_task is current_task:
+                self._overnight_managed_task = None
+            LOG.info("Overnight managed: drew %d wallpaper(s)", made)
+        return made
+
     async def _overnight_tick(self, now: float | None = None) -> int:
         """In the overnight window, draw this night's full-size AI wallpapers one at a time while
         nobody uses the computer (`_overnight_idle`)."""
@@ -2370,6 +2844,9 @@ class AuraDaemon:
         ):
             return 0
         clock = (lambda: now) if now is not None else time.time
+        ns = read_nightshift_schedule(now=clock())
+        if ns is not None and ns.managed:
+            return 0  # nightshiftd owns scheduling and triggers /api/ai/overnight/trigger
         local_now = datetime.fromtimestamp(clock())
         if not in_window(local_now, cfg.overnight_start_hour, cfg.overnight_end_hour):
             return 0
@@ -2377,70 +2854,100 @@ class AuraDaemon:
         if theme["kind"] == "favorites":
             return 0  # cycles saved wallpapers only
         since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        if await self._maybe_reflect_overnight(theme, since, now=clock()):
+            theme = self.db.get_active_theme()
         made = 0
-        if mode == "auto":
-            plan = self._predict_overnight(clock())
-            if plan.target <= 0:
-                return 0
-            while not self._stop_event.is_set():
-                drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
-                if drawn >= plan.target:
-                    break
-                queued = self.db.queued_ai_by_phase(int(theme["id"]))
-                rejected_since = self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, since)
-                raw_shortfall = sum(
-                    max(0, plan.phase_targets.get(p, 0) - queued.get(p, 0))
-                    for p in plan.phase_targets
-                )
-                if max(0, raw_shortfall - rejected_since) <= 0:
-                    break
+        self._overnight_cancel_event = asyncio.Event()
+        self._overnight_auto_running = True
+        try:
+            if mode == "auto":
+                plan = self._predict_overnight(clock())
+                if plan.target <= 0:
+                    return 0
+                while not self._stop_event.is_set() and not self._overnight_cancel_event.is_set():
+                    drawn = self.db.count_ai_batch_since(OVERNIGHT_BATCH, since)
+                    if drawn >= plan.target:
+                        break
+                    queued = self.db.queued_ai_by_phase(int(theme["id"]))
+                    rejected_since = self.db.count_rejected_ai_batch_since(OVERNIGHT_BATCH, since)
+                    raw_shortfall = sum(
+                        max(0, plan.phase_targets.get(p, 0) - queued.get(p, 0))
+                        for p in plan.phase_targets
+                    )
+                    if max(0, raw_shortfall - rejected_since) <= 0:
+                        break
+                    attempts = self._overnight_attempts.get(since, 0)
+                    max_attempts = min(2 * plan.target, drawn + max(2, min(6, plan.target)))
+                    if attempts >= max_attempts:
+                        break
+                    if not in_window(
+                        datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour
+                    ):
+                        break
+                    if not await self._overnight_idle():
+                        break  # in use, on battery or busy: the prefetcher looks again in 15 minutes
+                    phase = pick_phase_for_targets(queued, plan.phase_targets, plan.phase_weights)
+                    if phase is None:
+                        break
+                    ok = await self._make_overnight_wallpaper(
+                        theme, phase, cancel_event=self._overnight_cancel_event
+                    )
+                    if not ok and (self._last_ai_gen_cancelled or self._overnight_cancel_event.is_set()):
+                        break
+                    self._overnight_attempts = {since: attempts + 1}
+                    if not ok:
+                        break
+                    made += 1
+                if made > 0:
+                    LOG.info(
+                        "Overnight auto: drew %d wallpaper(s) toward target %d "
+                        "(predicted %.1f cycles/day over %dd, AI share %.0f%%)",
+                        made,
+                        plan.target,
+                        plan.predicted_daily_cycles,
+                        plan.history_days,
+                        plan.effective_ai_share * 100.0,
+                    )
+                return made
+
+            while self.db.count_ai_batch_since(OVERNIGHT_BATCH, since) < cfg.overnight_ai_count:
                 attempts = self._overnight_attempts.get(since, 0)
-                max_attempts = min(2 * plan.target, drawn + max(2, min(6, plan.target)))
-                if attempts >= max_attempts:
-                    break
-                if not in_window(
-                    datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour
+                if (
+                    attempts >= 2 * cfg.overnight_ai_count
+                    or self._stop_event.is_set()
+                    or self._overnight_cancel_event.is_set()
                 ):
+                    break  # renders keep failing or being rejected: leave the rest for tomorrow night
+                if not in_window(datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour):
                     break
                 if not await self._overnight_idle():
                     break  # in use, on battery or busy: the prefetcher looks again in 15 minutes
-                phase = pick_phase_for_targets(queued, plan.phase_targets, plan.phase_weights)
-                if phase is None:
+                phase = pick_phase(self.db.queued_ai_by_phase(int(theme["id"])))
+                ok = await self._make_overnight_wallpaper(
+                    theme, phase, cancel_event=self._overnight_cancel_event
+                )
+                if not ok and (self._last_ai_gen_cancelled or self._overnight_cancel_event.is_set()):
                     break
                 self._overnight_attempts = {since: attempts + 1}
-                if not await self._make_overnight_wallpaper(theme, phase):
+                if not ok:
                     break
                 made += 1
-            if made > 0:
-                LOG.info(
-                    "Overnight auto: drew %d wallpaper(s) toward target %d "
-                    "(predicted %.1f cycles/day over %dd, AI share %.0f%%)",
-                    made,
-                    plan.target,
-                    plan.predicted_daily_cycles,
-                    plan.history_days,
-                    plan.effective_ai_share * 100.0,
-                )
             return made
+        finally:
+            self._overnight_auto_running = False
 
-        while self.db.count_ai_batch_since(OVERNIGHT_BATCH, since) < cfg.overnight_ai_count:
-            attempts = self._overnight_attempts.get(since, 0)
-            if attempts >= 2 * cfg.overnight_ai_count or self._stop_event.is_set():
-                break  # renders keep failing or being rejected: leave the rest for tomorrow night
-            if not in_window(datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour):
-                break
-            if not await self._overnight_idle():
-                break  # in use, on battery or busy: the prefetcher looks again in 15 minutes
-            phase = pick_phase(self.db.queued_ai_by_phase(int(theme["id"])))
-            self._overnight_attempts = {since: attempts + 1}
-            if not await self._make_overnight_wallpaper(theme, phase):
-                break
-            made += 1
-        return made
-
-    async def _make_overnight_wallpaper(self, theme: dict[str, Any], phase: str) -> bool:
+    async def _make_overnight_wallpaper(
+        self,
+        theme: dict[str, Any],
+        phase: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> bool:
         """Draw one full-size AI wallpaper for `phase` of the coming day, vet it like any other and
         queue it. False when nothing was drawn."""
+        if cancel_event is not None and cancel_event.is_set():
+            self._last_ai_gen_cancelled = True
+            return False
         is_dark = PHASE_IS_DARK[phase]
         luma = (0.015, 0.17) if is_dark and phase in ("dawn", "dusk") else PHASE_LUMA_RANGES[phase]
         solar_state = dc_replace(
@@ -2458,9 +2965,13 @@ class AuraDaemon:
                 effective_is_dark=is_dark,
                 solar_state=solar_state,
                 overnight=True,
+                cancel_event=cancel_event,
                 **ctx,
             )
         if item is None:
+            return False
+        if cancel_event is not None and cancel_event.is_set():
+            self._last_ai_gen_cancelled = True
             return False
         added = await self._vet_and_queue(
             theme,
@@ -3189,6 +3700,7 @@ class AuraDaemon:
         self._last_error = ""
         self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
+        self._solar_deferred = False
         self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.emit_state_changed()
 
@@ -3627,6 +4139,7 @@ class AuraDaemon:
         )
         self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
+        self._solar_deferred = False
         if wp_mismatch and not self.is_paused(now):
             await self.rotate_now(skipped_early=False)
         else:
@@ -4294,7 +4807,7 @@ class AuraDaemon:
             fav_ctx = None
             fallback_queries = build_deterministic_queries(base_prompt, updated_taste)
 
-        self.db.clear_theme_queue(theme["id"])
+        self.db.clear_theme_queue(theme["id"], keep_ai=theme["kind"] == "custom")
         queries = fallback_queries
         if self.llm.resolve_backend()[0] != "none" and self.session is not None:
             try:
@@ -4346,7 +4859,7 @@ class AuraDaemon:
                 self._spawn_bg(self._async_expand_theme(theme["id"]))
             self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
 
-        self.db.clear_theme_queue(theme["id"])
+        self.db.clear_theme_queue(theme["id"], keep_ai=theme["kind"] == "custom")
         self.db.reset_search_page(theme["id"])
         self.emit_state_changed()
         self._prefetch_event.set()
@@ -4581,7 +5094,7 @@ class AuraDaemon:
                 picks = self._select_chat_picks(luma_matched or pool, limit=4)
             else:
                 explicit_ai_req = bool(_AI_GEN_REQUEST_RE.search(cleaned))
-                self.db.clear_theme_queue(theme["id"])
+                self.db.clear_theme_queue(theme["id"], keep_ai=theme["kind"] == "custom")
                 if curated["action"] == "broaden_search" and not curated.get("reset_filters"):
                     self.db.bump_search_page(theme["id"], solar_state.phase)
                 await self.ensure_pool(
@@ -4700,7 +5213,9 @@ class AuraDaemon:
             theme = self.db.get_theme(int(theme_id))
             if theme is None or theme["kind"] != "custom":
                 return False
-            inputs = card_inputs(theme, self.db.get_chat_messages(theme["id"], limit=40))
+            inputs = card_inputs(theme, self.db.get_chat_messages(theme["id"], limit=100))
+            direction_key = f"theme_direction_{theme['id']}"
+            inputs["direction"] = self.db.get_meta(direction_key)
             try:
                 card = await write_theme_card(self.llm, self.session, inputs, rewrite_brief=rewrite_brief)
             except Exception as exc:  # noqa: BLE001 - a card is never worth failing a request over
@@ -4714,8 +5229,49 @@ class AuraDaemon:
             fresh = self.db.get_theme(theme["id"]) or theme
             if fresh.get("description_source") != "user" and card["description"]:
                 self.db.set_theme_description(theme["id"], card["description"], "ai")
+            if card.get("direction"):
+                self.db.set_meta(direction_key, card["direction"])
             self.emit_state_changed()
+            if rewrite_brief:
+                self._spawn_bg(self._revet_queued_ai(theme["id"]))
             return True
+
+    async def _revet_queued_ai(self, theme_id: int) -> None:
+        """After steering, keep the unshown AI pictures that still fit the new brief. A picture that
+        no longer fits is only taken off this theme's queue; its file stays."""
+        theme = self.db.get_theme(theme_id)
+        if theme is None or self.session is None or not self.llm.status().get("vision_enabled"):
+            return
+        taste = theme.get("taste_profile") or {}
+        kept = dropped = 0
+        for phase in ("dawn", "day", "dusk", "night"):
+            queued = self.db.get_queued_candidates(theme_id, phase, require_unseen=True, limit=80)
+            items = [wp for wp in queued if wp.get("source") == "ai_gen"]
+            for start in range(0, len(items), 4):
+                batch = items[start : start + 4]
+                scores = await vet_candidates_batch(
+                    self.llm,
+                    self.session,
+                    batch,
+                    theme_prompt=theme["prompt"],
+                    aesthetic_rubric=list(taste.get("aesthetic_rubric") or []),
+                    avoid_subjects=list(taste.get("avoid_subjects") or taste.get("avoid_tags") or []),
+                    solar_phase=phase,
+                    is_dark=phase in ("dusk", "night"),
+                )
+                for wp in batch:
+                    _fit, reject, reason = scores.get(wp["id"], (0.5, False, ""))
+                    if reject:
+                        self.db.unlink_wallpaper_theme(wp["id"], theme_id, phase)
+                        LOG.info("Queued AI wallpaper #%d no longer fits: %s", wp["id"], reason)
+                        dropped += 1
+                    else:
+                        kept += 1
+        LOG.info("Re-checked queued AI wallpapers for %s: %d kept, %d dropped", theme["name"], kept, dropped)
+        if dropped:
+            self._invalidate_queued_next()
+            self._prefetch_event.set()
+            self.emit_state_changed()
 
     async def _backfill_theme_cards(self) -> None:
         """Write a card for each custom theme that has no description yet (themes made before
@@ -4724,12 +5280,18 @@ class AuraDaemon:
         for theme in self.db.list_themes():
             if self._stop_event.is_set():
                 return
-            if theme["kind"] != "custom" or theme.get("description_source"):
+            if theme["kind"] != "custom":
                 continue
+            summarized = bool(self.db.get_meta(f"theme_direction_{theme['id']}"))
             has_direction = bool((theme.get("taste_profile") or {}).get("steering_notes")) or bool(
                 self.db.get_chat_messages(theme["id"], limit=1)
             )
-            await self._refresh_theme_card(theme["id"], rewrite_brief=has_direction)
+            if theme.get("description_source") and (summarized or not has_direction):
+                continue
+            # A theme that only lacks the summary keeps its brief and its queue.
+            await self._refresh_theme_card(
+                theme["id"], rewrite_brief=has_direction and not theme.get("description_source")
+            )
 
     async def _async_expand_theme(self, theme_id: int) -> None:
         if self.session is None:
@@ -4776,6 +5338,7 @@ class AuraDaemon:
         solar_state = self._effective_solar_state(self.db.get_active_theme())
         self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
+        self._solar_deferred = False
         current_wp = self.db.get_current_wallpaper()
         wp_mismatch = current_wp is not None and not luma_matches_solar(
             current_wp.get("mean_luma"),

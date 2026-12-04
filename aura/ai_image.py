@@ -17,6 +17,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import time
 import uuid
 from dataclasses import dataclass
@@ -76,6 +77,7 @@ class GenerationResult:
     image: GeneratedImage | None
     error: str = ""
     quota_exceeded: bool = False
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -791,8 +793,35 @@ async def _generate_via_cloudflare(
     return GenerationResult(image=None, error=last_error or "Cloudflare returned no image")
 
 
+def _nvidia_all_suspended(pci_root: Path = Path("/sys/bus/pci/devices")) -> bool:
+    """True when at least one NVIDIA PCI GPU exists and all of them are in RTD3 suspended state."""
+    try:
+        devices = list(pci_root.iterdir())
+    except OSError:
+        return False
+    found_nvidia = False
+    for dev in devices:
+        try:
+            vendor = (dev / "vendor").read_text().strip().lower()
+            pci_class = (dev / "class").read_text().strip().lower()
+        except OSError:
+            continue
+        if vendor != "0x10de" or not pci_class.startswith(("0x0300", "0x0302")):
+            continue
+        found_nvidia = True
+        try:
+            status = (dev / "power" / "runtime_status").read_text().strip().lower()
+        except OSError:
+            return False
+        if status != "suspended":
+            return False
+    return found_nvidia
+
+
 async def _gpu_busy(threshold: int = 40) -> bool:
     """True when the NVIDIA GPU is already working hard (a game, a render): don't pile on."""
+    if _nvidia_all_suspended():
+        return False
     exe = shutil.which("nvidia-smi")
     if not exe:
         return False
@@ -806,6 +835,38 @@ async def _gpu_busy(threshold: int = 40) -> bool:
         return False
     values = [int(v) for v in out.decode().split() if v.strip().isdigit()]
     return any(v >= threshold for v in values)
+
+
+async def _terminate_process_group(
+    proc: asyncio.subprocess.Process, grace_s: float = 5.0
+) -> None:
+    """Gracefully terminate a subprocess's session/process group, escalating to SIGKILL."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=max(0.0, grace_s))
+        return
+    except asyncio.TimeoutError:
+        pass
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
 
 
 def _local_lock() -> asyncio.Lock:
@@ -859,8 +920,11 @@ async def _generate_via_local(
     power_dir: Path = POWER_SUPPLY_DIR,
     model_key: str = DEFAULT_LOCAL_MODEL,
     megapixels: float | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> GenerationResult:
     """Draw with sd-cli at about 2 MP, or up to `megapixels` (capped by the screen and the model)."""
+    if cancel_event is not None and cancel_event.is_set():
+        return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
     if not is_on_ac_power(power_dir):
         return GenerationResult(image=None, error="skipped on battery power")
     status = local_model_status(model_dir, sd_binary, model_key)
@@ -875,6 +939,8 @@ async def _generate_via_local(
     busy = await local_idle_reason(local_model_ram_gb(model.key))
     if busy:
         return GenerationResult(image=None, error=busy)
+    if cancel_event is not None and cancel_event.is_set():
+        return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
     timeout_s = timeout_s or model.timeout_s
 
     width, height = generation_size(
@@ -887,17 +953,75 @@ async def _generate_via_local(
     )
     started = time.monotonic()
     async with _local_lock():
+        if cancel_event is not None and cancel_event.is_set():
+            return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
+        comm_task = asyncio.create_task(proc.communicate())
+        cancel_task = (
+            asyncio.create_task(cancel_event.wait())
+            if cancel_event is not None
+            else None
+        )
         try:
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            if cancel_task is not None:
+                done, _pending = await asyncio.wait(
+                    {comm_task, cancel_task},
+                    timeout=timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_task in done:
+                    if not comm_task.done():
+                        comm_task.cancel()
+                    try:
+                        await comm_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    await _terminate_process_group(proc)
+                    out_png.unlink(missing_ok=True)
+                    return GenerationResult(
+                        image=None, error="cancelled: user returned", cancelled=True
+                    )
+                if comm_task in done:
+                    cancel_task.cancel()
+                    try:
+                        await cancel_task
+                    except asyncio.CancelledError:
+                        pass
+                    output, _ = comm_task.result()
+                else:
+                    comm_task.cancel()
+                    cancel_task.cancel()
+                    for t in (comm_task, cancel_task):
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    await _terminate_process_group(proc)
+                    out_png.unlink(missing_ok=True)
+                    return GenerationResult(image=None, error=f"timed out after {int(timeout_s)} s")
+            else:
+                try:
+                    output, _ = await asyncio.wait_for(comm_task, timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    await _terminate_process_group(proc)
+                    out_png.unlink(missing_ok=True)
+                    return GenerationResult(image=None, error=f"timed out after {int(timeout_s)} s")
+        except asyncio.CancelledError:
+            for t in (comm_task, cancel_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            for t in (comm_task, cancel_task):
+                if t is not None:
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            await _terminate_process_group(proc)
             out_png.unlink(missing_ok=True)
-            return GenerationResult(image=None, error=f"timed out after {int(timeout_s)} s")
+            raise
     if proc.returncode != 0 or not out_png.is_file():
         tail = [ln for ln in (output or b"").decode("utf-8", "replace").splitlines() if ln.strip()][-2:]
         out_png.unlink(missing_ok=True)
@@ -943,12 +1067,15 @@ async def generate_ai_wallpaper_detailed(
     local_megapixels: float | None = None,
     power_dir: Path = POWER_SUPPLY_DIR,
     cooldowns: dict[str, float] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> GenerationResult:
     """Try each configured generator in turn: Gemini, OpenAI, Cloudflare, then the local model.
 
     On failure the error lists what each provider said, e.g.
     "Gemini: quota … · Cloudflare: … · Local model: skipped on battery power".
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     aspect_ratio = choose_aspect_ratio(display_w, display_h)
     failures: list[str] = []
@@ -957,7 +1084,7 @@ async def generate_ai_wallpaper_detailed(
     async def attempt(name: str, label: str, coro: Any, cooldown_s: float = _QUOTA_COOLDOWN_S) -> GenerationResult | None:
         nonlocal saw_quota
         res: GenerationResult = await coro
-        if res.image is not None:
+        if res.image is not None or res.cancelled:
             return res
         failures.append(f"{label}: {res.error or 'no image'}")
         if res.quota_exceeded:
@@ -998,7 +1125,7 @@ async def generate_ai_wallpaper_detailed(
             sd_binary=local_sd_binary, model_dir=local_model_dir, prompt=prompt,
             cache_dir=cache_dir, display_w=display_w, display_h=display_h,
             timeout_s=local_timeout_s, power_dir=power_dir, model_key=local_model_key,
-            megapixels=local_megapixels,
+            megapixels=local_megapixels, cancel_event=cancel_event,
         ))
         if got:
             return got

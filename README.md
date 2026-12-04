@@ -50,9 +50,11 @@ A generator that hits its quota is skipped until its cooldown ends (Cloudflare: 
 
 **Ready to flip through:** Aura keeps at least 4 unseen AI wallpapers ready for the active theme's current
 time of day (`ai_ready_min`, 0-12), so pressing Next quickly never runs out. They are drawn one at a time,
-30 s apart (doubling after each failed or rejected draw, up to 15 minutes), separately from photo fetching:
+30 s apart (doubling only after draws that produce no picture, up to 15 minutes), separately from photo fetching:
 photos keep coming as before, and AI wallpapers beyond their share of the pool (`ai_wallpaper_ratio`) don't
-count toward it. Next never waits for a drawing unless nothing at all is ready.
+count toward it. Next never waits for a drawing unless nothing at all is ready. Steering a custom theme keeps its unshown AI
+pictures and re-checks them against the new brief (when vision checks are on), dropping only those that no
+longer fit.
 
 ### Overnight full-size wallpapers
 Daytime local renders stay at about 2 MP (1792×1120 on a 2560×1600 screen) so they finish in a minute or two.
@@ -137,6 +139,7 @@ aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|som
 aura ai model auto             # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo|auto
 aura ai overnight auto 1-6     # Auto-predict overnight full-size AI wallpapers (or N / off), 01:00-06:00
 aura ai overnight now          # Start drawing today's remaining predicted supply right now
+aura ai reflect [theme]        # Run overnight post-mortem reflection immediately (heal prompt/taste drift)
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

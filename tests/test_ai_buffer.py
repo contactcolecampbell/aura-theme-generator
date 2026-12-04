@@ -65,6 +65,43 @@ class TestAiBuffer(unittest.TestCase):
             daemon._clear_ai_error_state()  # what a successful draw does
             self.assertEqual(daemon._last_error, "")
 
+    def test_rejected_pictures_and_busy_waits_do_not_back_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+
+            async def once() -> bool:
+                daemon._last_ai_gen_at = 0.0
+                return await daemon._top_up_ai(theme, "day", want=4, target_is_dark=False)
+
+            daemon._ai_fail_streak = 3
+            with patch.object(daemon, "_vet_and_queue", new=AsyncMock(return_value=0)):
+                self._run(daemon, _FakeGenerator(), once)
+            self.assertEqual(daemon._ai_gap(), 30.0)
+
+            self._run(daemon, _FakeGenerator(fail="Local model: waiting: the GPU is busy"), once)
+            self.assertEqual(daemon._ai_gap(), 30.0)
+
+    def test_steering_keeps_ai_pictures_that_still_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+
+            async def draw_two() -> None:
+                for _ in range(2):
+                    daemon._last_ai_gen_at = 0.0
+                    await daemon._top_up_ai(theme, "day", want=4, target_is_dark=False)
+
+            self._run(daemon, _FakeGenerator(), draw_two)
+            daemon.db.clear_theme_queue(theme["id"], keep_ai=True)
+            self.assertEqual(self._ready_ai(daemon, theme), 2)
+            first = daemon.db.get_queued_candidates(theme["id"], "day")[0]["id"]
+            verdicts = AsyncMock(return_value={first: (0.1, True, "a train")})
+            with patch("aura.daemon.vet_candidates_batch", new=verdicts), \
+                    patch.object(daemon.llm, "status", return_value={"vision_enabled": True}):
+                asyncio.run(daemon._revet_queued_ai(theme["id"]))
+            self.assertEqual(self._ready_ai(daemon, theme), 1)
+
     def test_waits_between_draws_and_backs_off_after_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
             daemon = self._daemon()

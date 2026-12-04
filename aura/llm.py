@@ -47,6 +47,37 @@ def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+DEFAULT_GEMINI_TEXT_FALLBACKS: tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+)
+_VALID_THINKING_LEVELS = ("none", "minimal", "low", "medium", "high")
+_GEMINI_25_THINKING_BUDGET = {
+    "none": 0,
+    "minimal": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+}
+
+
+def _normalize_thinking(thinking: str | None) -> str:
+    level = str(thinking or "low").strip().lower()
+    return level if level in _VALID_THINKING_LEVELS else "low"
+
+
+def _gemini_thinking_config(model: str, thinking: str) -> dict[str, Any] | None:
+    level = _normalize_thinking(thinking)
+    low_model = model.lower()
+    if "gemini-3" in low_model or "3." in low_model:
+        gemini_level = "minimal" if level == "none" else level
+        return {"thinkingLevel": gemini_level}
+    if "2.5" in low_model and "flash" in low_model:
+        return {"thinkingBudget": _GEMINI_25_THINKING_BUDGET[level]}
+    return None
+
+
 class LLMClient:
     """Routes structured JSON and multimodal vision prompts across web APIs and local Ollama."""
 
@@ -74,7 +105,7 @@ class LLMClient:
 
     def _model_for(self, provider: str) -> str:
         if provider == "gemini":
-            return self.config.llm_gemini_model or "gemini-3.5-flash-lite"
+            return self.config.llm_gemini_model or "gemini-3-flash-preview"
         if provider == "anthropic":
             return self.config.llm_anthropic_model or "claude-haiku-4-5"
         if provider == "openai":
@@ -136,6 +167,29 @@ class LLMClient:
             "llm_keys": keys,
         }
 
+    def _expand_attempts(
+        self,
+        candidates: list[tuple[str, str, str | None]],
+        *,
+        ollama_model_override: str | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        """Expand provider candidates into ordered (provider, model, api_key) attempts."""
+        attempts: list[tuple[str, str, str | None]] = []
+        seen: set[tuple[str, str]] = set()
+        override = (ollama_model_override or "").strip()
+        for provider, model, api_key in candidates:
+            if provider == "gemini" and api_key:
+                models = [model, *(fb for fb in DEFAULT_GEMINI_TEXT_FALLBACKS if fb != model)]
+            elif provider == "ollama" and override and override != model:
+                models = [override, model]
+            else:
+                models = [model]
+            for m in models:
+                if m and (provider, m) not in seen:
+                    seen.add((provider, m))
+                    attempts.append((provider, m, api_key))
+        return attempts
+
     async def chat_json(
         self,
         session: aiohttp.ClientSession,
@@ -146,14 +200,18 @@ class LLMClient:
         temperature: float = 0.3,
         timeout_s: float = 20.0,
         keep_alive: str | None = None,
+        thinking: str = "low",
+        ollama_model_override: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Execute a structured JSON LLM call, falling back to local Ollama on web failure."""
+        """Execute a structured JSON LLM call, cascading Gemini fallbacks and local Ollama."""
         candidates = self.resolve_candidates()
         if not candidates:
             return None, "none"
 
+        norm_thinking = _normalize_thinking(thinking)
         norm_messages = _normalize_messages(messages)
-        for provider, model, api_key in candidates:
+        attempts = self._expand_attempts(candidates, ollama_model_override=ollama_model_override)
+        for provider, model, api_key in attempts:
             try:
                 if provider == "gemini" and api_key:
                     raw = await self._call_gemini(
@@ -165,6 +223,7 @@ class LLMClient:
                         image_jpeg_bytes=image_jpeg_bytes,
                         temperature=temperature,
                         timeout_s=timeout_s,
+                        thinking=norm_thinking,
                     )
                 elif provider == "anthropic" and api_key:
                     raw = await self._call_anthropic(
@@ -198,6 +257,7 @@ class LLMClient:
                         temperature=temperature,
                         timeout_s=timeout_s,
                         keep_alive=keep_alive,
+                        think=norm_thinking in ("medium", "high"),
                     )
                 else:
                     continue
@@ -205,9 +265,9 @@ class LLMClient:
                 parsed = _extract_json_dict(raw)
                 if parsed is not None:
                     return parsed, provider
-                LOG.warning("LLM %s returned non-JSON payload; trying fallback", provider)
+                LOG.warning("LLM %s (%s) returned non-JSON payload; trying fallback", provider, model)
             except Exception as exc:
-                LOG.warning("LLM %s request failed (%s); trying fallback", provider, exc)
+                LOG.warning("LLM %s (%s) request failed (%s); trying fallback", provider, model, exc)
 
         return None, "none"
 
@@ -222,6 +282,7 @@ class LLMClient:
         image_jpeg_bytes: bytes | None,
         temperature: float,
         timeout_s: float,
+        thinking: str = "low",
     ) -> str:
         last_user_idx = _last_user_index(messages)
         contents: list[dict[str, Any]] = []
@@ -243,11 +304,9 @@ class LLMClient:
             "temperature": temperature,
             "responseMimeType": "application/json",
         }
-        low_model = model.lower()
-        if "gemini-3" in low_model or "3." in low_model:
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
-        elif "2.5" in low_model and "flash" in low_model:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        thinking_cfg = _gemini_thinking_config(model, thinking)
+        if thinking_cfg is not None:
+            gen_cfg["thinkingConfig"] = thinking_cfg
 
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -450,6 +509,7 @@ class LLMClient:
         temperature: float,
         timeout_s: float,
         keep_alive: str | None,
+        think: bool = False,
     ) -> str:
         last_user_idx = _last_user_index(messages)
         formatted: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -463,7 +523,7 @@ class LLMClient:
         payload = {
             "model": model,
             "stream": False,
-            "think": False,
+            "think": bool(think),
             "format": "json",
             "keep_alive": keep_alive or self.config.ollama_keep_alive,
             "options": {"temperature": temperature},

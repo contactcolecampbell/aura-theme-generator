@@ -323,12 +323,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ai_p.add_argument(
         "action",
-        choices=["status", "on", "off", "imagination", "model", "overnight"],
+        choices=["status", "on", "off", "imagination", "model", "overnight", "reflect"],
         nargs="?",
         default="status",
     )
     ai_p.add_argument(
-        "value", nargs="?", help="Level for imagination, model key for model, or auto / count / off / now for overnight"
+        "value",
+        nargs="?",
+        help=(
+            "Level for imagination, model key for model, auto/count/off/now for overnight, "
+            "or theme slug for reflect"
+        ),
     )
     ai_p.add_argument("hours", nargs="?", help="Overnight hours as START-END in local time, e.g. 1-6")
 
@@ -571,6 +576,25 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         night = night_fallback
                     print(_overnight_line(night))
+                    return 0
+            elif args.action == "reflect":
+                res = await _call_daemon("reflect_now", str(args.value or "").strip())
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        err = res.get("error") if isinstance(res, dict) else "Reflection failed."
+                        print(err or "Reflection failed.", file=sys.stderr)
+                        return 1
+                    ref = res.get("reflection") or {}
+                    title = ref.get("theme_name") or ref.get("theme_slug") or "active theme"
+                    print(
+                        f"Reflected on {title} ({ref.get('provider', 'llm')}): "
+                        f"{ref.get('summary', 'Done.')}"
+                    )
+                    if ref.get("updated_prompt"):
+                        print(f"Prompt: {ref.get('prompt_before')!r} -> {ref.get('prompt_after')!r}")
+                    notes = ref.get("notes") or []
+                    if notes:
+                        print("Changes: " + "; ".join(str(n) for n in notes))
                     return 0
             elif args.action in ("imagination", "model"):
                 key = "ai_imagination" if args.action == "imagination" else "local_ai_model"

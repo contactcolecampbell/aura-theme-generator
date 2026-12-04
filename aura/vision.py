@@ -79,8 +79,10 @@ def build_contact_sheet(
     return _build_contact_sheet_sync(image_paths, cell_w=cell_w, cell_h=cell_h)
 
 
-def encode_single_thumbnail(image_path: Path, *, max_dim: int = 512) -> bytes | None:
-    """Encode a single wallpaper file as a compact RGB JPEG for curator inspection."""
+def encode_single_thumbnail(
+    image_path: Path, *, max_dim: int = 512, quality: int = 82
+) -> bytes | None:
+    """Encode a single wallpaper file as an RGB JPEG for vision or curator inspection."""
     try:
         if not image_path.exists():
             return None
@@ -88,11 +90,104 @@ def encode_single_thumbnail(image_path: Path, *, max_dim: int = 512) -> bytes | 
             img = ImageOps.exif_transpose(opened).convert("RGB")
             img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=82)
+            img.save(buf, format="JPEG", quality=quality)
             return buf.getvalue()
     except Exception as exc:
         LOG.debug("Thumbnail encode failed for %s: %s", image_path, exc)
         return None
+
+
+def _lighting_rule(solar_phase: str, is_dark: bool) -> str:
+    if solar_phase in ("dawn", "dusk"):
+        return (
+            "TIME-OF-DAY PREFERENCE (SUNRISE/SUNSET): Strongly prefer sunrise, sunset, golden hour, "
+            "alpenglow, or twilight scenes (fit 0.8-1.0). Do NOT reject clean, atmospheric scenes "
+            "that fit adjacent lighting (soft morning/day or moody evening/night) if true sunrise/sunset "
+            "shots are scarce — simply score them moderately (fit 0.45-0.65) so the theme never runs out of variety. "
+        )
+    if solar_phase == "night" or is_dark:
+        return (
+            "CRITICAL TIME-OF-DAY RULE: It is NIGHT / DARK MODE. You MUST set reject=true "
+            "for bright sunny daytime scenes, bright blue skies, or sunlit bright snowfields! "
+            "Only accept genuine nighttime, moonlit, starry, floodlit night, or dark twilight/blue-hour scenes. "
+        )
+    if solar_phase == "day":
+        return (
+            "CRITICAL TIME-OF-DAY RULE: It is DAYTIME / LIGHT MODE. You MUST set reject=true "
+            "for dark nighttime, pitch-black, starry night, or midnight scenes! "
+            "Only accept genuine well-lit daytime, morning, or bright sunlit scenes. "
+        )
+    return ""
+
+
+def _parse_verdict(entry: dict[str, Any]) -> tuple[float, bool, str]:
+    try:
+        fit = float(entry.get("fit") if entry.get("fit") is not None else 0.5)
+    except (TypeError, ValueError):
+        fit = 0.5
+    fit = max(0.0, min(1.0, fit))
+    reject = bool(entry.get("reject", False))
+    reason = str(entry.get("reason") or "").strip()[:120]
+    return (fit, reject, reason)
+
+
+async def _vet_single_ai_candidate(
+    llm: LLMClient,
+    session: aiohttp.ClientSession,
+    item: dict[str, Any],
+    path: Path,
+    *,
+    theme_prompt: str,
+    aesthetic_rubric: list[str],
+    avoid_subjects: list[str],
+    solar_phase: str,
+    is_dark: bool,
+) -> tuple[float, bool, str] | None:
+    """Inspect one AI-generated wallpaper at 1024px for photorealism and physical coherence."""
+    try:
+        img_bytes = await asyncio.to_thread(
+            encode_single_thumbnail, path, max_dim=1024, quality=88
+        )
+    except Exception as exc:
+        LOG.debug("AI thumbnail encode failed for %s: %s", path, exc)
+        return None
+    if not img_bytes:
+        return None
+
+    lighting_rule = _lighting_rule(solar_phase, is_dark)
+    system_prompt = (
+        "You are a strict desktop wallpaper quality curator closely inspecting a single AI-generated "
+        "image at high resolution. "
+        + lighting_rule
+        + "Examine mechanical, structural, and physical coherence carefully: reject (reject=true) any "
+        "image with impossible engineering or broken details — e.g. trains/trams not sitting on "
+        "continuous rails or cable trams without cables, boat/ship hulls used on land or buildings, "
+        "floating/unmoored fixtures or bridge decks, warped geometry, CGI/video-game/toy-like plastic "
+        "look instead of real photography, text/watermarks, or glaring artifacts. "
+        "Check alignment with theme_prompt, aesthetic_rubric, and avoid_subjects without inventing "
+        "unrequested mandatory objects. "
+        'Return strict JSON only: {"fit": 0.0, "reject": false, "reason": "short phrase"}.'
+    )
+    user_payload = {
+        "theme_prompt": theme_prompt,
+        "title": str(item.get("title") or "")[:80],
+        "solar_phase": solar_phase,
+        "prefer_dark": bool(is_dark),
+        "aesthetic_rubric": [str(x) for x in aesthetic_rubric[:8]],
+        "avoid_subjects": [str(x) for x in avoid_subjects[:10]],
+    }
+    parsed, _provider = await llm.chat_json(
+        session,
+        system_prompt=system_prompt,
+        messages=[{"role": "user", "content": json.dumps(user_payload, ensure_ascii=True)}],
+        image_jpeg_bytes=img_bytes,
+        temperature=0.15,
+        timeout_s=28.0,
+        thinking="low",
+    )
+    if not isinstance(parsed, dict):
+        return None
+    return _parse_verdict(parsed)
 
 
 async def vet_candidates_batch(
@@ -128,15 +223,37 @@ async def vet_candidates_batch(
     if not valid_items:
         return {}
 
-    paths = [pair[1] for pair in valid_items]
+    ai_items = [(item, p) for item, p in valid_items if str(item.get("source") or "") == "ai_gen"]
+    photo_items = [(item, p) for item, p in valid_items if str(item.get("source") or "") != "ai_gen"]
+    results: dict[int, tuple[float, bool, str]] = {}
+
+    for item, path in ai_items:
+        verdict = await _vet_single_ai_candidate(
+            llm,
+            session,
+            item,
+            path,
+            theme_prompt=theme_prompt,
+            aesthetic_rubric=aesthetic_rubric,
+            avoid_subjects=avoid_subjects,
+            solar_phase=solar_phase,
+            is_dark=is_dark,
+        )
+        if verdict is not None:
+            results[int(item["id"])] = verdict
+
+    if not photo_items:
+        return results
+
+    paths = [pair[1] for pair in photo_items]
     try:
         sheet_bytes = await asyncio.to_thread(build_contact_sheet, paths)
     except Exception as exc:
         LOG.debug("Contact sheet creation failed: %s", exc)
-        return {}
+        return results
 
     slot_meta = []
-    for idx, (item, _) in enumerate(valid_items, start=1):
+    for idx, (item, _) in enumerate(photo_items, start=1):
         slot_meta.append(
             {
                 "slot": idx,
@@ -145,27 +262,7 @@ async def vet_candidates_batch(
             }
         )
 
-    if solar_phase in ("dawn", "dusk"):
-        lighting_rule = (
-            "TIME-OF-DAY PREFERENCE (SUNRISE/SUNSET): Strongly prefer sunrise, sunset, golden hour, "
-            "alpenglow, or twilight photos (fit 0.8-1.0). Do NOT reject clean, atmospheric photos "
-            "that fit adjacent lighting (soft morning/day or moody evening/night) if true sunrise/sunset "
-            "shots are scarce — simply score them moderately (fit 0.45-0.65) so the theme never runs out of variety. "
-        )
-    elif solar_phase == "night" or is_dark:
-        lighting_rule = (
-            "CRITICAL TIME-OF-DAY RULE: It is NIGHT / DARK MODE. You MUST set reject=true "
-            "for bright sunny daytime photos, bright blue skies, or sunlit bright snowfields! "
-            "Only accept genuine nighttime, moonlit, starry, floodlit night, or dark twilight/blue-hour scenes. "
-        )
-    elif solar_phase == "day":
-        lighting_rule = (
-            "CRITICAL TIME-OF-DAY RULE: It is DAYTIME / LIGHT MODE. You MUST set reject=true "
-            "for dark nighttime, pitch-black, starry night, or midnight scenes! "
-            "Only accept genuine well-lit daytime, morning, or bright sunlit scenes. "
-        )
-    else:
-        lighting_rule = ""
+    lighting_rule = _lighting_rule(solar_phase, is_dark)
 
     system_prompt = (
         "You are a desktop wallpaper quality curator inspecting a numbered 2x2 contact sheet "
@@ -196,12 +293,11 @@ async def vet_candidates_batch(
         timeout_s=22.0,
     )
     if not parsed:
-        return {}
+        return results
 
-    results: dict[int, tuple[float, bool, str]] = {}
     items_raw = parsed.get("items")
     if not isinstance(items_raw, list):
-        return {}
+        return results
 
     for entry in items_raw:
         if not isinstance(entry, dict):
@@ -210,16 +306,9 @@ async def vet_candidates_batch(
             slot = int(entry.get("slot") or 0)
         except (TypeError, ValueError):
             continue
-        if not (1 <= slot <= len(valid_items)):
+        if not (1 <= slot <= len(photo_items)):
             continue
-        cand_id = int(valid_items[slot - 1][0]["id"])
-        try:
-            fit = float(entry.get("fit") if entry.get("fit") is not None else 0.5)
-        except (TypeError, ValueError):
-            fit = 0.5
-        fit = max(0.0, min(1.0, fit))
-        reject = bool(entry.get("reject", False))
-        reason = str(entry.get("reason") or "").strip()[:120]
-        results[cand_id] = (fit, reject, reason)
+        cand_id = int(photo_items[slot - 1][0]["id"])
+        results[cand_id] = _parse_verdict(entry)
 
     return results

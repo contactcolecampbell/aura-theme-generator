@@ -82,7 +82,7 @@ class AuraConfig:
         ]
     )
     llm_provider: str = "gemini"
-    llm_gemini_model: str = "gemini-3.5-flash-lite"
+    llm_gemini_model: str = "gemini-3-flash-preview"
     llm_anthropic_model: str = "claude-haiku-4-5"
     llm_openai_model: str = "gpt-4.1-mini"
     llm_openai_base_url: str = "https://api.openai.com/v1"
@@ -107,6 +107,8 @@ class AuraConfig:
     overnight_ai_count: int = 4
     overnight_start_hour: int = 1
     overnight_end_hour: int = 6
+    overnight_reflect_enabled: bool = True
+    overnight_reflect_model: str = "gemma4:26b"
     music_enabled: bool = True
     music_sources_apps: bool = True
     music_sources_web_music: bool = True
@@ -136,13 +138,18 @@ class AuraConfig:
             self.overnight_ai_mode = "off"
         self.overnight_start_hour = int(self.overnight_start_hour) % 24
         self.overnight_end_hour = int(self.overnight_end_hour) % 24
+        self.overnight_reflect_enabled = bool(self.overnight_reflect_enabled)
+        if not isinstance(self.overnight_reflect_model, str) or not self.overnight_reflect_model.strip():
+            self.overnight_reflect_model = "gemma4:26b"
+        else:
+            self.overnight_reflect_model = self.overnight_reflect_model.strip()
         if self.solar_mode not in VALID_SOLAR_MODES:
             self.solar_mode = "auto"
         valid_llm_providers = ("auto", "gemini", "anthropic", "openai", "ollama")
         if self.llm_provider not in valid_llm_providers:
             self.llm_provider = "gemini"
         if not isinstance(self.llm_gemini_model, str) or not self.llm_gemini_model.strip():
-            self.llm_gemini_model = "gemini-3.5-flash-lite"
+            self.llm_gemini_model = "gemini-3-flash-preview"
         else:
             self.llm_gemini_model = self.llm_gemini_model.strip()
         if not isinstance(self.llm_anthropic_model, str) or not self.llm_anthropic_model.strip():

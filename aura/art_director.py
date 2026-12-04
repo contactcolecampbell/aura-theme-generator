@@ -64,6 +64,12 @@ physics or light (floating rocks, upward rain or waterfalls, house-sized snowfla
 as a lighthouse beam); sheer cliff faces as the main subject; distant city skylines in \
 telephoto (they render fake); stacked cliches (a lone rider on an empty road under \
 searchlights).
+9. Mechanical and structural realism: every vehicle, craft, or machine must use real-world \
+engineering that matches its environment. Rail vehicles stay solidly bogied on continuous rails \
+with overhead wires or realistic propulsion; cable trams show visible hauling cables and pylons; \
+aircraft have complete wings and believable aerodynamic surfaces; land and river vehicles never \
+wear impossible ship hulls or unmoored glowing panels. Keep structural lines aligned and grounded \
+under realistic perspective.
 """
 
 TOUCH_ON = """\
@@ -314,20 +320,31 @@ def format_examples(examples: list[dict[str, Any]]) -> str:
 def _taste_lines(theme_taste: dict[str, Any], global_taste: dict[str, Any]) -> list[str]:
     def terms(profile: dict[str, Any], key: str, limit: int) -> list[str]:
         raw = profile.get(key) or []
-        return [_short(str(t), 80) for t in raw if str(t).strip()][:limit] if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            return []
+        clean = [str(t) for t in raw if str(t).strip()]
+        if key == "steering_notes":  # their own words, oldest first: keep the newest, nearly whole
+            return [_short(t, 300) for t in clean[-limit:]]
+        return [_short(t, 80) for t in clean][:limit]
 
     lines = []
+    direction = str(theme_taste.get("direction") or "").strip()
+    if direction:  # the summary of all their notes; the latest two follow in case it lags
+        theme_taste = {**theme_taste, "steering_notes": list(theme_taste.get("steering_notes") or [])[-2:]}
     for label, key in (
         ("They like", "likes"),
         ("They dislike", "dislikes"),
         ("Favour these subjects", "subject_boosts"),
         ("Avoid these subjects", "avoid_subjects"),
         ("Style rules", "aesthetic_rubric"),
-        ("Their direction for this theme", "steering_notes"),
+        ("Prompt rules", "prompt_rules"),
+        ("Their direction for this theme (oldest first; the newest wins)", "steering_notes"),
     ):
         vals = terms(theme_taste, key, 6)
         if vals:
             lines.append(f"{label}: {'; '.join(vals)}.")
+    if direction:
+        lines.append(f"Everything they have asked of this theme (follow it over the lists above): {_short(direction, 1200)}")
     general = terms(global_taste, "aesthetic_rubric", 4) + terms(global_taste, "dislikes", 4)
     if general:
         lines.append(f"General taste across all themes (the theme's own taste wins): {'; '.join(general)}.")
@@ -436,8 +453,9 @@ async def direct_scene(
             system_prompt=system,
             messages=messages,
             temperature=0.9,
-            timeout_s=timeout_s,
+            timeout_s=max(timeout_s, 30.0),
             keep_alive="0s",  # free the GPU for a local image job that may follow
+            thinking="medium",
         )
         if not isinstance(parsed, dict):
             return None

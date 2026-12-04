@@ -54,7 +54,7 @@ class _RecordingSession:
 class TestLLMClientVisionCurator(unittest.TestCase):
     def test_gemini_request_multimodal_and_ollama_fallback(self) -> None:
         cfg = AuraConfig(llm_provider="gemini", ollama_enabled=True)
-        self.assertEqual(cfg.llm_gemini_model, "gemini-3.5-flash-lite")
+        self.assertEqual(cfg.llm_gemini_model, "gemini-3-flash-preview")
         secrets = SecretStore(allow_keyring=False)
 
         with patch.dict(os.environ, {"AURA_GEMINI_API_KEY": "gem-test-key"}, clear=False):
@@ -94,9 +94,9 @@ class TestLLMClientVisionCurator(unittest.TestCase):
             self.assertEqual(parsed, {"hello": "world"})
             self.assertEqual(len(sess.calls), 1)
             url, hdrs, body = sess.calls[0]
-            self.assertIn("gemini-3.5-flash-lite:generateContent", url)
+            self.assertIn("gemini-3-flash-preview:generateContent", url)
             self.assertEqual(hdrs.get("x-goog-api-key"), "gem-test-key")
-            self.assertEqual(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "minimal")
+            self.assertEqual(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low")
             parts = body["contents"][-1]["parts"]
             self.assertEqual(parts[-1]["inline_data"]["mime_type"], "image/jpeg")
 
@@ -260,6 +260,134 @@ class TestLLMClientVisionCurator(unittest.TestCase):
         self.assertNotIn("reset", joined_q)
         self.assertNotIn("modern", joined_q)
         self.assertTrue("skiing" in joined_q or "chalet" in joined_q)
+
+    def test_gemini_fallback_chain_thinking_and_ollama_override(self) -> None:
+        cfg = AuraConfig(llm_provider="gemini", ollama_enabled=True, ollama_model="qwen3.5:9b")
+        secrets = SecretStore(allow_keyring=False)
+        llm = LLMClient(cfg, secrets)
+
+        def _cascade_handler(url: str, hdrs: dict, payload: dict):
+            if "gemini-3-flash-preview" in url:
+                return _FakeHttpResp(503, "busy")
+            if "gemini-2.5-flash" in url:
+                return _FakeHttpResp(
+                    200,
+                    {"candidates": [{"content": {"parts": [{"text": '{"winner": "2.5-flash"}'}]}}]},
+                )
+            return _FakeHttpResp(500, "unexpected")
+
+        with patch.object(llm, "_get_key", side_effect=lambda p: "gem-k" if p == "gemini" else None):
+            sess = _RecordingSession(_cascade_handler)
+            out, provider = asyncio.run(
+                llm.chat_json(
+                    sess,  # type: ignore[arg-type]
+                    system_prompt="sys",
+                    messages=[{"role": "user", "content": "hi"}],
+                    thinking="medium",
+                )
+            )
+            self.assertEqual(provider, "gemini")
+            self.assertEqual(out, {"winner": "2.5-flash"})
+            self.assertEqual(len(sess.calls), 2)
+            self.assertEqual(
+                sess.calls[0][2]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "medium"
+            )
+            self.assertEqual(
+                sess.calls[1][2]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096
+            )
+
+        # Full Gemini exhaustion cascades cleanly to ollama_model_override then configured ollama_model
+        cfg_ol = AuraConfig(llm_provider="gemini", ollama_enabled=True, ollama_model="qwen3.5:9b")
+        llm_ol = LLMClient(cfg_ol, secrets)
+
+        def _ollama_fallback_handler(url: str, hdrs: dict, payload: dict):
+            if "generativelanguage.googleapis.com" in url:
+                return _FakeHttpResp(503, "down")
+            if payload.get("model") == "gemma4:26b":
+                return _FakeHttpResp(500, "override failed")
+            return _FakeHttpResp(200, {"message": {"content": '{"ok": "qwen-fallback"}'}})
+
+        with patch.object(llm_ol, "_get_key", side_effect=lambda p: "gem-k" if p == "gemini" else None):
+            sess2 = _RecordingSession(_ollama_fallback_handler)
+            out2, provider2 = asyncio.run(
+                llm_ol.chat_json(
+                    sess2,  # type: ignore[arg-type]
+                    system_prompt="sys",
+                    messages=[{"role": "user", "content": "hi"}],
+                    thinking="medium",
+                    keep_alive="0s",
+                    ollama_model_override="gemma4:26b",
+                )
+            )
+            self.assertEqual(provider2, "ollama")
+            self.assertEqual(out2, {"ok": "qwen-fallback"})
+            gemini_urls = [c[0] for c in sess2.calls if "googleapis" in c[0]]
+            self.assertEqual(len(gemini_urls), 3)
+            self.assertIn("gemini-3.5-flash-lite", gemini_urls[2])
+            ollama_payloads = [c[2] for c in sess2.calls if "/api/chat" in c[0]]
+            self.assertEqual([p["model"] for p in ollama_payloads], ["gemma4:26b", "qwen3.5:9b"])
+            self.assertTrue(all(p["think"] is True and p["keep_alive"] == "0s" for p in ollama_payloads))
+
+    def test_vision_vets_ai_gen_individually_at_1024px(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ai_img = Path(tmp) / "ai.jpg"
+            photo_img = Path(tmp) / "photo.jpg"
+            Image.new("RGB", (2560, 1600), (20, 40, 80)).save(ai_img, quality=92)
+            Image.new("RGB", (2000, 1250), (30, 60, 90)).save(photo_img, quality=92)
+
+            class _FakeVisionLLM:
+                def __init__(self) -> None:
+                    self.calls: list[dict] = []
+
+                def status(self) -> dict:
+                    return {"vision_enabled": True}
+
+                async def chat_json(self, session, **kwargs):
+                    self.calls.append(kwargs)
+                    prompt = kwargs.get("system_prompt", "")
+                    if "2x2 contact sheet" in prompt:
+                        return {"items": [{"slot": 1, "fit": 0.85, "reject": False, "reason": "clean photo"}]}, "gemini"
+                    return {"fit": 0.15, "reject": True, "reason": "tram wheels disconnected"}, "gemini"
+
+            vllm = _FakeVisionLLM()
+            batch = [
+                {"id": 101, "source": "ai_gen", "title": "Cliff tram", "local_path": str(ai_img)},
+                {"id": 102, "source": "unsplash", "title": "Neon rain", "local_path": str(photo_img)},
+            ]
+            verdicts = asyncio.run(
+                vet_candidates_batch(
+                    vllm,  # type: ignore[arg-type]
+                    None,  # type: ignore[arg-type]
+                    batch,
+                    theme_prompt="cyberpunk landscapes",
+                    aesthetic_rubric=["no floating fixtures"],
+                    avoid_subjects=[],
+                    solar_phase="night",
+                    is_dark=True,
+                )
+            )
+            self.assertEqual(verdicts[101], (0.15, True, "tram wheels disconnected"))
+            self.assertEqual(verdicts[102], (0.85, False, "clean photo"))
+            self.assertEqual(len(vllm.calls), 2)
+            ai_img_bytes = vllm.calls[0]["image_jpeg_bytes"]
+            with Image.open(io.BytesIO(ai_img_bytes)) as opened:
+                self.assertEqual(max(opened.size), 1024)
+            # AI-only batch must never build a 2x2 contact sheet
+            vllm_ai_only = _FakeVisionLLM()
+            with patch("aura.vision.build_contact_sheet") as mock_sheet:
+                asyncio.run(
+                    vet_candidates_batch(
+                        vllm_ai_only,  # type: ignore[arg-type]
+                        None,  # type: ignore[arg-type]
+                        [batch[0]],
+                        theme_prompt="cyberpunk landscapes",
+                        aesthetic_rubric=[],
+                        avoid_subjects=[],
+                        solar_phase="night",
+                        is_dark=True,
+                    )
+                )
+                mock_sheet.assert_not_called()
 
 
 if __name__ == "__main__":

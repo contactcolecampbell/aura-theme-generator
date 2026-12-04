@@ -23,12 +23,13 @@ LOG = logging.getLogger(__name__)
 NAME_MAX = 40
 BRIEF_MAX = 140
 DESCRIPTION_MAX = 240
+DIRECTION_MAX = 1200
 
 _SYSTEM = (
     "You keep the card of a desktop wallpaper theme in Aura, an app that shows real photos and "
     "AI-drawn wallpapers for a theme. The theme's name is only a label the user chose; what the "
     "theme shows comes from what they asked for in its chat and notes.\n"
-    "Write two things:\n"
+    "Write three things:\n"
     "1. brief: what the wallpapers should show, as one short phrase of 3 to 14 words: the theme's "
     "subject and setting, the most important first, in plain words a photo search understands. "
     "Start from the current brief and keep its kind of scene (for example 'cyberpunk landscapes', "
@@ -37,14 +38,22 @@ _SYSTEM = (
     "Fold in what they changed; where they changed their mind, the newer request wins. Never mention "
     "time of day or light ('day and night', 'at night', 'sunset'): Aura matches the light to the sun. "
     "Also leave out occasional variations ('some', 'a few', '25%'), things to avoid, names of games "
-    "or films, camera framing, and style or quality words like 'photorealistic'. Examples: brief "
-    "'tokyo streets' + 'shift it toward snowy Sapporo' -> 'snowy Sapporo streets and alleys'; brief "
-    "'cyberpunk landscapes' + 'a military spin on 25% of them' + 'less brutalism, more varied "
-    "architecture' -> 'cyberpunk landscapes with varied futuristic architecture' (the 25% stays "
-    "out).\n"
+    "or films, camera framing, and style or quality words like 'photorealistic'. Also ignore "
+    "one-off engineering, anatomy, or defect complaints about a single bad render (e.g. broken "
+    "tram rails, glitched hulls, floating lights) — never let a single bad image hijack the long-term "
+    "brief. Examples: brief 'tokyo streets' + 'shift it toward snowy Sapporo' -> 'snowy Sapporo streets "
+    "and alleys'; brief 'cyberpunk landscapes' + 'a military spin on 25% of them' + 'less brutalism, "
+    "more varied architecture' -> 'cyberpunk landscapes with varied futuristic architecture' (the 25% "
+    "stays out); brief 'cyberpunk landscapes' + 'the cable tram has broken rails' -> 'cyberpunk landscapes' "
+    "(the defect stays out).\n"
     "2. description: one or two plain sentences, at most 200 characters, telling the user what the "
     "theme shows now. No marketing words, no 'this theme', no quotes.\n"
-    'Return strict JSON: {"brief": "...", "description": "..."}'
+    "3. direction: notes for the artist who writes each new AI picture, at most 1000 characters of "
+    "plain sentences, summarizing every lasting wish in their notes, chat and previous direction: "
+    "subjects and how often (keep shares such as '25%' or 'not every picture'), style, things to "
+    "avoid, and what to learn from defects they reported. Where wishes conflict the newer one wins. "
+    "Add nothing they did not ask for or praise.\n"
+    'Return strict JSON: {"brief": "...", "description": "...", "direction": "..."}'
 )
 
 
@@ -77,10 +86,10 @@ def card_inputs(theme: dict[str, Any], chat_messages: list[dict[str, Any]]) -> d
         ),
         "steering_notes": [str(n) for n in (taste.get("steering_notes") or []) if str(n).strip()][-6:],
         "chat": [
-            str(m.get("text") or "")[:300]
+            str(m.get("text") or "")[:600]
             for m in chat_messages
             if m.get("role") == "user" and str(m.get("text") or "").strip()
-        ][-12:],
+        ][-50:],
     }
 
 
@@ -102,6 +111,8 @@ async def write_theme_card(
         lines.append("Their standing notes: " + "; ".join(inputs["steering_notes"]))
     if inputs.get("chat"):
         lines.append("Their chat messages, oldest first:\n" + "\n".join(f"- {c}" for c in inputs["chat"]))
+    if inputs.get("direction"):
+        lines.append(f'Previous direction (older than the notes above): "{inputs["direction"]}"')
     if not rewrite_brief:
         lines.append("Keep the current brief as it is; only write the description.")
     parsed, provider = await llm.chat_json(
@@ -110,6 +121,7 @@ async def write_theme_card(
         messages=[{"role": "user", "content": "\n".join(lines)}],
         temperature=0.3,
         timeout_s=30.0,
+        thinking="medium",
     )
     if not isinstance(parsed, dict):
         return None
@@ -122,4 +134,5 @@ async def write_theme_card(
     if not brief and not description:
         return None
     LOG.info("Theme card for %s via %s: brief %r", inputs["name"], provider, brief)
-    return {"brief": brief, "description": description}
+    direction = _clean_line(parsed.get("direction"), DIRECTION_MAX)
+    return {"brief": brief, "description": description, "direction": direction}

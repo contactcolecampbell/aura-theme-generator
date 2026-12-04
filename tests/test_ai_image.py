@@ -6,20 +6,28 @@ import asyncio
 import base64
 import io
 import json
+import os
 import random
+import stat
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
 from aura.ai_image import (
+    _generate_via_local,
+    _gpu_busy,
+    _nvidia_all_suspended,
     build_wallpaper_prompt,
     choose_aspect_ratio,
     generate_ai_wallpaper,
     generate_ai_wallpaper_detailed,
 )
+from tests.test_image_generators import _install, _power_tree
 from aura.config import AuraConfig, load_config, save_config
 from aura.db import AuraDB
 from aura.llm import LLMClient
@@ -359,6 +367,131 @@ class TestAIWallpaperGeneration(unittest.TestCase):
                 self.assertEqual(dec_fav.wallpaper["id"], ai_wp["id"])
             finally:
                 db.close()
+
+
+class TestNvidiaRtd3AndLocalCancel(unittest.TestCase):
+    def _pci_dev(
+        self, root: Path, addr: str, vendor: str, pci_class: str, runtime_status: str
+    ) -> None:
+        dev = root / addr
+        (dev / "power").mkdir(parents=True)
+        (dev / "vendor").write_text(vendor + "\n")
+        (dev / "class").write_text(pci_class + "\n")
+        (dev / "power" / "runtime_status").write_text(runtime_status + "\n")
+
+    def test_nvidia_all_suspended_and_gpu_busy_skips_nvidia_smi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = Path(tmp) / "pci"
+            # Suspended NVIDIA 3D controller + active Intel iGPU + active NVIDIA HDA audio
+            self._pci_dev(pci, "0000:01:00.0", "0x10de", "0x030200", "suspended")
+            self._pci_dev(pci, "0000:01:00.1", "0x10de", "0x040300", "active")
+            self._pci_dev(pci, "0000:00:02.0", "0x8086", "0x030000", "active")
+            self.assertTrue(_nvidia_all_suspended(pci))
+
+            with (
+                patch("aura.ai_image._nvidia_all_suspended", return_value=True),
+                patch("aura.ai_image.shutil.which", side_effect=AssertionError("must not call nvidia-smi")),
+                patch(
+                    "aura.ai_image.asyncio.create_subprocess_exec",
+                    side_effect=AssertionError("must not spawn nvidia-smi"),
+                ),
+            ):
+                self.assertFalse(asyncio.run(_gpu_busy(40)))
+
+    def test_nvidia_all_suspended_false_when_active_or_no_nvidia_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            active_pci = Path(tmp) / "active"
+            self._pci_dev(active_pci, "0000:01:00.0", "0x10de", "0x030000", "active")
+            self.assertFalse(_nvidia_all_suspended(active_pci))
+
+            non_nv_pci = Path(tmp) / "intel_only"
+            self._pci_dev(non_nv_pci, "0000:00:02.0", "0x8086", "0x030000", "suspended")
+            self.assertFalse(_nvidia_all_suspended(non_nv_pci))
+
+            self.assertFalse(_nvidia_all_suspended(Path(tmp) / "missing"))
+
+    def test_generate_via_local_cancel_event_sends_sigterm_and_cleans_temp_png(self) -> None:
+        async def go() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                models = root / "models"
+                _install(models, "z-image-turbo")
+                cache = root / "cache"
+                cache.mkdir()
+                marker = root / "sigterm_received.txt"
+                started = root / "started.txt"
+                sd_cli = root / "bin" / "sd-cli"
+                sd_cli.parent.mkdir(parents=True)
+                sd_cli.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        #!/usr/bin/env python3
+                        import pathlib, signal, sys, time
+                        args = sys.argv[1:]
+                        out_path = pathlib.Path(args[args.index("-o") + 1])
+                        out_path.write_bytes(b"partial-png")
+                        def on_term(signum, _frame):
+                            pathlib.Path({str(marker)!r}).write_text(str(signum))
+                            sys.exit(0)
+                        signal.signal(signal.SIGTERM, on_term)
+                        pathlib.Path({str(started)!r}).write_text("ready")
+                        time.sleep(30)
+                        """
+                    )
+                )
+                sd_cli.chmod(sd_cli.stat().st_mode | stat.S_IXUSR)
+
+                cancel_event = asyncio.Event()
+
+                async def trigger_cancel() -> None:
+                    deadline = asyncio.get_running_loop().time() + 5.0
+                    while not started.exists() and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.02)
+                    cancel_event.set()
+
+                with patch("aura.ai_image.local_idle_reason", new=AsyncMock(return_value=None)):
+                    canceller = asyncio.create_task(trigger_cancel())
+                    res = await _generate_via_local(
+                        sd_binary=sd_cli,
+                        model_dir=models,
+                        prompt="alpine sunrise",
+                        cache_dir=cache,
+                        display_w=2560,
+                        display_h=1600,
+                        power_dir=_power_tree(root / "ps", "1"),
+                        model_key="z-image-turbo",
+                        cancel_event=cancel_event,
+                    )
+                    await canceller
+
+                self.assertIsNone(res.image)
+                self.assertTrue(res.cancelled)
+                self.assertIn("cancelled", res.error)
+                self.assertTrue(marker.exists(), "sd-cli process group did not receive SIGTERM")
+                self.assertEqual(list(cache.glob("ai_local_*.png")), [])
+
+                # Pre-set cancel_event exits immediately without launching subprocess
+                pre_set = asyncio.Event()
+                pre_set.set()
+                with patch(
+                    "aura.ai_image.asyncio.create_subprocess_exec",
+                    side_effect=AssertionError("must not spawn when already cancelled"),
+                ):
+                    pre_res = await _generate_via_local(
+                        sd_binary=sd_cli,
+                        model_dir=models,
+                        prompt="alpine sunrise",
+                        cache_dir=cache,
+                        display_w=2560,
+                        display_h=1600,
+                        power_dir=_power_tree(root / "ps2", "1"),
+                        model_key="z-image-turbo",
+                        cancel_event=pre_set,
+                    )
+                self.assertTrue(pre_res.cancelled)
+                self.assertIsNone(pre_res.image)
+
+        asyncio.run(go())
 
 
 if __name__ == "__main__":
