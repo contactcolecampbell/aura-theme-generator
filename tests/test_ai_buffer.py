@@ -61,6 +61,9 @@ class TestAiBuffer(unittest.TestCase):
             self.assertEqual(self._ready_ai(daemon, theme), 4)
             self.assertEqual(gen.calls[0]["gemini_api_key"], "cloud-key")  # daytime draws may use the cloud
             self.assertEqual(daemon._ai_fail_streak, 0)
+            daemon._last_error = daemon._last_ai_error = "Gemini: quota · Local model: waiting"
+            daemon._clear_ai_error_state()  # what a successful draw does
+            self.assertEqual(daemon._last_error, "")
 
     def test_waits_between_draws_and_backs_off_after_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
@@ -78,6 +81,8 @@ class TestAiBuffer(unittest.TestCase):
             self.assertEqual(len(gen.calls), 1)  # the second call waits out the gap instead of drawing
             self.assertEqual(daemon._ai_fail_streak, 1)
             self.assertEqual(daemon._ai_gap(), 60.0)
+            self.assertEqual(daemon._last_error, "")  # a background top-up puts up no banner
+            self.assertIn("battery", daemon._last_ai_error)
             daemon._ai_fail_streak = 9
             self.assertEqual(daemon._ai_gap(), 900.0)
 

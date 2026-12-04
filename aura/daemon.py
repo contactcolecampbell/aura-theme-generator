@@ -332,10 +332,14 @@ class AuraDaemon:
         self._overnight_attempts: dict[float, int] = {}
 
     def _clear_ai_error_state(self) -> None:
+        # Any banner an AI draw left (e.g. "Gemini: ... · Local model: ...") goes once one works.
+        if self._last_error and (
+            self._last_error == self._last_ai_error
+            or self._last_error.startswith(("Gemini image", "OpenAI image"))
+        ):
+            self._last_error = ""
         self._ai_backoff_until = 0.0
         self._last_ai_error = ""
-        if self._last_error.startswith(("Gemini image", "OpenAI image")):
-            self._last_error = ""
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -1244,6 +1248,7 @@ class AuraDaemon:
                 solar_phase=solar_phase,
                 effective_is_dark=is_dark,
                 solar_state=solar_state,
+                quiet=True,
                 **ctx,
             )
             added = 0
@@ -1389,6 +1394,7 @@ class AuraDaemon:
         recent_sources: list[str],
         allow_relaxed_luma: bool = False,
         overnight: bool = False,
+        quiet: bool = False,
     ) -> dict[str, Any] | None:
         """Draw one AI wallpaper and stage it. `overnight`: local model only (cloud allowances are
         for the day), at the screen's full size as far as the model draws it cleanly."""
@@ -1448,7 +1454,7 @@ class AuraDaemon:
             # AI drawing too would also hold back the local model, the main source once quotas run out.
             if gen_res.quota_exceeded and not use_local:
                 self._ai_backoff_until = time.time() + 900.0
-            if gen_res.error:
+            if gen_res.error and not quiet:  # background top-ups don't put up a banner
                 self._last_error = gen_res.error
                 self.emit_state_changed()
             return None
