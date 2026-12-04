@@ -1,0 +1,333 @@
+"""Tests for the overnight batch: full-size AI wallpapers drawn while nobody uses the computer."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import tempfile
+import time
+import unittest
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from PIL import Image
+
+from aura.ai_image import (
+    GeneratedImage,
+    GenerationResult,
+    _generate_via_local,
+    generation_size,
+    local_render_mp,
+)
+from aura.art_director import Scene
+from aura.config import AuraConfig
+from aura.daemon import AuraDaemon
+from aura.db import AuraDB
+from aura.overnight import OVERNIGHT_BATCH, in_window, pick_phase, window_start
+from aura.paths import get_paths
+from tests.test_image_generators import _fake_sd_cli, _install, _power_tree
+
+KREA, ERNIE, ZIMAGE = "krea2-turbo", "ernie-image-turbo", "z-image-turbo"
+# sRGB channel range per phase, so a fake render passes that phase's brightness check.
+_PHASE_SRGB = {"day": (150, 230), "night": (4, 40), "dawn": (60, 120), "dusk": (60, 120)}
+
+
+def _at(hour: int, minute: int = 0, day: int = 4) -> datetime:
+    return datetime(2026, 12, day, hour, minute)
+
+
+class TestWindow(unittest.TestCase):
+    def test_window_with_and_without_midnight(self) -> None:
+        self.assertFalse(in_window(_at(0, 59), 1, 6))
+        self.assertTrue(in_window(_at(1), 1, 6))
+        self.assertTrue(in_window(_at(5, 59), 1, 6))
+        self.assertFalse(in_window(_at(6), 1, 6))
+        self.assertTrue(in_window(_at(22), 22, 6))
+        self.assertTrue(in_window(_at(3), 22, 6))
+        self.assertFalse(in_window(_at(12), 22, 6))
+        self.assertFalse(in_window(_at(6), 22, 6))
+        self.assertFalse(in_window(_at(3), 4, 4))  # same hour: off
+
+    def test_window_start_is_the_last_one_that_began(self) -> None:
+        self.assertEqual(window_start(_at(3), 1), _at(1))
+        self.assertEqual(window_start(_at(14), 1), _at(1))  # the afternoon looks back at last night
+        self.assertEqual(window_start(_at(0, 30), 22), _at(22, day=3))
+        self.assertEqual(window_start(_at(23), 22), _at(22))
+
+    def test_phases_fill_in_proportion_to_screen_time(self) -> None:
+        self.assertEqual(pick_phase({}), "day")
+        self.assertEqual(pick_phase({"day": 1}), "night")
+        self.assertEqual(pick_phase({"day": 1, "night": 1}), "day")
+        self.assertEqual(pick_phase({"day": 4, "night": 4}), "dusk")
+        self.assertEqual(pick_phase({"day": 4, "night": 4, "dusk": 1}), "dawn")
+
+    def test_config_bounds(self) -> None:
+        cfg = AuraConfig().apply_patch({"overnight_ai_count": 50, "overnight_start_hour": 25, "overnight_end_hour": -1})
+        self.assertEqual((cfg.overnight_ai_count, cfg.overnight_start_hour, cfg.overnight_end_hour), (12, 1, 23))
+        self.assertEqual(AuraConfig().apply_patch({"overnight_ai_count": -3}).overnight_ai_count, 0)
+        defaults = AuraConfig()
+        self.assertEqual((defaults.overnight_ai_count, defaults.overnight_start_hour, defaults.overnight_end_hour), (4, 1, 6))
+
+
+class TestFullSizeLocalRenders(unittest.TestCase):
+    def test_render_size_per_model(self) -> None:
+        screen = 2560 * 1600 / 1_000_000
+        self.assertEqual(generation_size(2560, 1600, megapixels=local_render_mp(KREA, 2560, 1600, screen)), (2560, 1600))
+        for key in (ERNIE, ZIMAGE):  # they repeat objects above 2 MP
+            self.assertEqual(generation_size(2560, 1600, megapixels=local_render_mp(key, 2560, 1600, screen)), (1792, 1120))
+        self.assertEqual(local_render_mp(KREA, 2560, 1600), 2.0)  # daytime renders stay quick
+        w, h = generation_size(1920, 1080, megapixels=local_render_mp(KREA, 1920, 1080, 8.0))
+        self.assertLessEqual(abs(w - 1920), 16)  # never more than the screen shows
+        self.assertLessEqual(abs(h - 1080), 16)
+        self.assertEqual(local_render_mp(KREA, 1280, 720, 0.9), 1.0)
+
+    def test_sd_cli_gets_the_full_size(self) -> None:
+        async def go() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                models = root / "models"
+                _install(models, KREA)
+                _install(models, ERNIE)
+                binary = _fake_sd_cli(root / "bin" / "sd-cli")
+                (root / "cache").mkdir()
+                kwargs: dict[str, Any] = dict(
+                    sd_binary=binary, model_dir=models, prompt="a valley", cache_dir=root / "cache",
+                    display_w=2560, display_h=1600, power_dir=_power_tree(root / "ps", "1"),
+                    megapixels=4.096,
+                )
+                with patch("aura.ai_image.local_idle_reason", new=AsyncMock(return_value=None)):
+                    krea = await _generate_via_local(model_key=KREA, **kwargs)
+                    ernie = await _generate_via_local(model_key=ERNIE, **kwargs)
+                    quick = await _generate_via_local(model_key=KREA, **{**kwargs, "megapixels": None})
+                self.assertEqual((krea.image.width, krea.image.height), (2560, 1600), krea.error)
+                self.assertEqual((ernie.image.width, ernie.image.height), (1792, 1120), ernie.error)
+                self.assertEqual((quick.image.width, quick.image.height), (1792, 1120), quick.error)
+
+        asyncio.run(go())
+
+
+class TestOvernightQueries(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = AuraDB(Path(self.tmp.name) / "state.db")
+        self.theme_id = int(self.db.get_active_theme()["id"])
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _wp(self, ext: str, *, source: str = "ai_gen", batch: str = "", now: float = 100.0) -> int:
+        path = Path(self.tmp.name) / f"{ext}.jpg"
+        path.write_bytes(b"x")
+        wp = self.db.upsert_wallpaper(
+            source=source, external_id=ext, url_full="", local_path=str(path),
+            gen_model=KREA if source == "ai_gen" else "", gen_batch=batch, now=now,
+        )
+        return int(wp["id"])
+
+    def test_batch_counts_and_queue_per_phase(self) -> None:
+        a = self._wp("a", batch=OVERNIGHT_BATCH, now=1000.0)
+        b = self._wp("b", batch=OVERNIGHT_BATCH, now=2000.0)
+        c = self._wp("c", batch=OVERNIGHT_BATCH, now=3000.0)
+        d = self._wp("d", now=3000.0)  # drawn in the day
+        self._wp("e", source="unsplash", now=3000.0)
+        self.assertEqual(self.db.get_wallpaper(a)["gen_batch"], OVERNIGHT_BATCH)
+        self.db.upsert_wallpaper(source="ai_gen", external_id="a", url_full="")  # a re-stage keeps the batch
+        self.assertEqual(self.db.get_wallpaper(a)["gen_batch"], OVERNIGHT_BATCH)
+        for wp_id, phase in ((a, "day"), (b, "night"), (c, "night"), (d, "night")):
+            self.db.link_wallpaper_theme(wp_id, self.theme_id, phase, 1.0)
+        self.assertEqual(self.db.count_ai_batch_since(OVERNIGHT_BATCH, 1500.0), 2)
+        self.assertEqual(self.db.queued_ai_by_phase(self.theme_id), {"day": 1, "night": 3})
+
+        self.db.record_show(b, self.theme_id, "night")
+        self.db.set_wallpaper_rejected(c)
+        self.assertEqual(self.db.count_unseen_ai_batch(OVERNIGHT_BATCH), 1)
+        self.assertEqual(self.db.count_ai_batch_since(OVERNIGHT_BATCH, 1500.0), 2)  # shown or not
+        self.assertEqual(self.db.queued_ai_by_phase(self.theme_id), {"day": 1, "night": 1})
+
+    def test_unseen_ai_wallpapers_are_evicted_last(self) -> None:
+        unseen_ai = self._wp("old-ai", now=100.0)
+        stock = self._wp("stock", source="unsplash", now=200.0)
+        shown_ai = self._wp("shown-ai", now=150.0)
+        self.db.record_show(shown_ai, self.theme_id, "day", now=300.0)
+        order = [r["id"] for r in self.db.get_cached_wallpapers_for_eviction()]
+        self.assertEqual(order, [stock, shown_ai, unseen_ai])
+
+
+def _scene(theme: dict[str, Any], *, solar_phase: str, is_dark: bool, taste: dict[str, Any]) -> Scene:
+    return Scene(prompt=f"phase:{solar_phase}", scene=f"A {solar_phase} valley", title="Valley",
+                 imaginative=False, provider="test")
+
+
+class _FakeGenerator:
+    """Stands in for generate_ai_wallpaper_detailed: draws a phase-appropriate image at the size
+    the local model would."""
+
+    def __init__(self, *, fail: str = "", wrong_light: bool = False) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.fail = fail
+        self.wrong_light = wrong_light
+        self.rng = random.Random(5)
+
+    async def __call__(self, session: Any, **kw: Any) -> GenerationResult:
+        self.calls.append(kw)
+        if self.fail:
+            return GenerationResult(image=None, error=self.fail)
+        phase = kw["prompt"].split(":", 1)[1]
+        if self.wrong_light:
+            phase = "day" if phase == "night" else "night"
+        lo, hi = _PHASE_SRGB[phase]
+        key = kw["local_model_key"]
+        w, h = generation_size(kw["display_w"], kw["display_h"],
+                               megapixels=local_render_mp(key, kw["display_w"], kw["display_h"], kw["local_megapixels"]))
+        blocks = Image.new("RGB", (8, 5))
+        blocks.putdata([tuple(self.rng.randint(lo, hi) for _ in range(3)) for _ in range(40)])
+        uid = uuid.uuid4().hex[:12]
+        path = kw["cache_dir"] / f"ai_gen_{uid}.jpg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        blocks.resize((w, h), Image.Resampling.BICUBIC).save(path, quality=90)
+        return GenerationResult(image=GeneratedImage(path, "local", key, uid, w, h))
+
+
+def _env(tmp: str) -> dict[str, str]:
+    return {
+        "AURA_CONFIG_DIR": str(Path(tmp) / "cfg"),
+        "AURA_DATA_DIR": str(Path(tmp) / "data"),
+        "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
+        "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+    }
+
+
+class TestOvernightBatch(unittest.TestCase):
+    """The daemon side, with the clock inside a window that starts this hour (rows get real
+    created_at times, so the window has to contain the real now)."""
+
+    def _daemon(self, count: int = 3) -> tuple[AuraDaemon, float]:
+        daemon = AuraDaemon(get_paths())
+        daemon.session = MagicMock()
+        daemon.display_w, daemon.display_h = 2560, 1600
+        cfg = daemon.config
+        cfg.ai_wallpapers_enabled = True
+        cfg.local_ai_enabled = True
+        cfg.local_ai_model = KREA
+        cfg.overnight_ai_count = count
+        now = time.time()
+        hour = datetime.fromtimestamp(now).hour
+        cfg.overnight_start_hour, cfg.overnight_end_hour = hour, (hour + 2) % 24
+        return daemon, now
+
+    def _run(self, daemon: AuraDaemon, gen: _FakeGenerator, coro_fn: Any, *, locked: bool = True,
+             plugged: bool = True, busy: str | None = None, vision: bool = False,
+             vet: Any = None) -> Any:
+        with patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen), \
+                patch("aura.daemon.is_session_locked", new=AsyncMock(return_value=locked)), \
+                patch("aura.daemon.is_on_ac_power", return_value=plugged), \
+                patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value=busy)), \
+                patch("aura.daemon.vet_candidates_batch", new=AsyncMock(side_effect=vet or (lambda *a, **k: {}))), \
+                patch.object(daemon, "_has_ai_image_key", return_value=True), \
+                patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)), \
+                patch.object(daemon.llm, "status", return_value={"vision_enabled": vision}), \
+                patch.object(daemon.llm, "_get_key", return_value="cloud-key"), \
+                patch.object(daemon, "_cloudflare_token", return_value="cf-token"):
+            return asyncio.run(coro_fn())
+
+    def test_draws_the_nights_count_full_size_and_local_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon(count=3)
+            daemon.config.cloudflare_account_id = "acct"
+            gen = _FakeGenerator()
+            made = self._run(daemon, gen, lambda: daemon._overnight_tick(now))
+            self.assertEqual(made, 3)
+            for kw in gen.calls:  # cloud allowances are left for the day
+                self.assertIsNone(kw["gemini_api_key"])
+                self.assertIsNone(kw["openai_api_key"])
+                self.assertIsNone(kw["cloudflare_account_id"])
+                self.assertIsNone(kw["cloudflare_api_token"])
+                self.assertAlmostEqual(kw["local_megapixels"], 4.096)
+            theme_id = int(daemon.db.get_active_theme()["id"])
+            self.assertEqual(daemon.db.queued_ai_by_phase(theme_id), {"day": 2, "night": 1})
+            rows = daemon.db.conn.execute(
+                "SELECT width, height, gen_batch, gen_model FROM wallpapers WHERE source = 'ai_gen'"
+            ).fetchall()
+            self.assertEqual([tuple(r) for r in rows], [(2560, 1600, OVERNIGHT_BATCH, KREA)] * 3)
+            status = daemon._overnight_status(now)
+            self.assertEqual((status["drawn_last_window"], status["waiting"], status["count"]), (3, 3, 3))
+            self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now)), 0)  # done for the night
+            self.assertEqual(len(gen.calls), 3)
+            daemon.db.close()
+
+    def test_waits_while_the_computer_is_in_use_on_battery_or_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon()
+            gen = _FakeGenerator()
+            tick = lambda: daemon._overnight_tick(now)  # noqa: E731
+            self.assertEqual(self._run(daemon, gen, tick, locked=False), 0)
+            self.assertEqual(self._run(daemon, gen, tick, plugged=False), 0)
+            self.assertEqual(self._run(daemon, gen, tick, busy="waiting: the GPU is busy"), 0)
+            self.assertEqual(gen.calls, [])
+            self.assertEqual(daemon._overnight_attempts, {})  # waiting costs no tries
+            daemon.db.close()
+
+    def test_only_in_the_window_and_when_turned_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon()
+            gen = _FakeGenerator()
+            tick = lambda: daemon._overnight_tick(now)  # noqa: E731
+            cfg = daemon.config
+            start, end = cfg.overnight_start_hour, cfg.overnight_end_hour
+            cfg.overnight_start_hour, cfg.overnight_end_hour = (start + 2) % 24, (start + 4) % 24
+            self.assertEqual(self._run(daemon, gen, tick), 0)
+            cfg.overnight_start_hour, cfg.overnight_end_hour = start, end
+            for field, off in (("overnight_ai_count", 0), ("local_ai_enabled", False), ("ai_wallpapers_enabled", False)):
+                saved = getattr(cfg, field)
+                setattr(cfg, field, off)
+                self.assertEqual(self._run(daemon, gen, tick), 0, field)
+                setattr(cfg, field, saved)
+            daemon.db.activate_theme_by_slug_or_id("favorites")
+            self.assertEqual(self._run(daemon, gen, tick), 0)
+            self.assertEqual(gen.calls, [])
+            daemon.db.close()
+
+    def test_failed_renders_stop_after_two_tries_per_wallpaper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon(count=1)
+            gen = _FakeGenerator(fail="failed: CUDA error: out of memory")
+            for _ in range(4):  # the prefetcher comes back every 15 minutes
+                self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now)), 0)
+            self.assertEqual(len(gen.calls), 2)
+            self.assertEqual(daemon._last_ai_error, "")  # a night-time failure is not a daytime error
+            daemon.db.close()
+
+    def test_wrong_light_for_its_phase_is_discarded_as_a_try(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon(count=1)
+            gen = _FakeGenerator(wrong_light=True)  # draws night when asked for day
+            self.assertEqual(self._run(daemon, gen, lambda: daemon._overnight_tick(now)), 0)
+            self.assertEqual(daemon._overnight_status(now)["drawn_last_window"], 0)
+            self.assertEqual(list(daemon.paths.wallpapers_cache_dir.glob("ai_gen_*")), [])
+            self.assertEqual(list(daemon._overnight_attempts.values()), [1])
+            daemon.db.close()
+
+    def test_vision_rejected_counts_toward_the_night(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon, now = self._daemon(count=1)
+            gen = _FakeGenerator()
+
+            async def reject(_llm: Any, _sess: Any, batch: list[dict[str, Any]], **_kw: Any) -> dict[int, Any]:
+                return {item["id"]: (0.1, True, "off-theme") for item in batch}
+
+            made = self._run(daemon, gen, lambda: daemon._overnight_tick(now), vision=True, vet=reject)
+            self.assertEqual(made, 1)
+            status = daemon._overnight_status(now)
+            self.assertEqual((status["drawn_last_window"], status["waiting"]), (1, 0))
+            self.assertEqual(daemon.db.queued_ai_by_phase(int(daemon.db.get_active_theme()["id"])), {})
+            self.assertEqual(len(gen.calls), 1)
+            daemon.db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

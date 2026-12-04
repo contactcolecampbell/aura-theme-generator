@@ -81,6 +81,11 @@ class AuraConfig:
     local_ai_dir: str = "~/.local/share/aura/local-model"
     local_ai_model: str = "z-image-turbo"
     ai_imagination: str = "sometimes"
+    # Full-size AI wallpapers the local model draws overnight, while the session is locked and the
+    # computer idle on AC power (aura/overnight.py); 0 turns it off. Hours are local time.
+    overnight_ai_count: int = 4
+    overnight_start_hour: int = 1
+    overnight_end_hour: int = 6
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
@@ -92,6 +97,9 @@ class AuraConfig:
         self.ai_imagination = str(self.ai_imagination or "").strip().lower()
         if self.ai_imagination not in VALID_IMAGINATION_LEVELS:
             self.ai_imagination = "sometimes"
+        self.overnight_ai_count = max(0, min(12, int(self.overnight_ai_count)))
+        self.overnight_start_hour = int(self.overnight_start_hour) % 24
+        self.overnight_end_hour = int(self.overnight_end_hour) % 24
         if self.solar_mode not in VALID_SOLAR_MODES:
             self.solar_mode = "auto"
         valid_llm_providers = ("auto", "gemini", "anthropic", "openai", "ollama")

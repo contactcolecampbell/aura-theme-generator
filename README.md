@@ -44,6 +44,29 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
    Z-Image Turbo.
 A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
 
+### Overnight full-size wallpapers
+Daytime local renders stay at about 2 MP (1792×1120 on a 2560×1600 screen) so they finish in a minute or two.
+**Overnight** (Configure → General → Overnight, or `aura ai overnight 4 1-6`) the local model draws a few
+wallpapers at the screen's full size: by default up to 4 a night between 01:00 and 06:00 local time, one at a
+time, and only while the session is locked, the computer is plugged in and it is otherwise idle (the same
+CPU/GPU/RAM limits as above). Each one is queued for the time of day that has the fewest unseen AI wallpapers
+for its share of the day (day and evening 40 % each, dawn and dusk 10 %), passes the same brightness and vision
+checks as any other, and counts toward that phase's AI share, so the day draws fewer. Cloud generators are
+never used overnight. Wallpapers from the batch are marked `wallpapers.gen_batch = 'overnight'`; unseen AI
+wallpapers are the last to be evicted from the cache. A night stops after twice its count of failed or
+rejected tries.
+
+How big each model draws, measured on the RTX 5070 Laptop (8 GB) with a 2560×1600 screen:
+- Krea 2 draws cleanly at the full 2560×1600: about 186 s, 10.6 GB of RAM in use. This is what the overnight
+  batch uses it for.
+- ERNIE and Z-Image start repeating objects above about 2 MP (ERNIE drew the same chalet several times at
+  2560×1600), so they stay at 1792×1120 overnight too.
+- 4K (3840×2400) does not run on this GPU: one Krea 2 sampling step needs about 12.4 GB of GPU memory, more
+  than the card has, and `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` does not help because stable-diffusion.cpp
+  still caps its memory plan at the card's size. On the CPU alone (`--backend diffusion=cpu`, 24 cores) a step
+  takes about 83 s at 1024×640, which puts a 4K wallpaper at roughly 6-7 hours. A 4K wallpaper would need
+  a tiled upscale-and-refine pass instead, which only pays off on a 4K screen.
+
 ## Art Direction for AI Wallpapers
 Before each AI wallpaper the curator model writes one specific, photographable scene (place, weather,
 foreground to background detail, lens or film) instead of a generic template. Its house rules come from a
@@ -85,6 +108,7 @@ aura favorites                 # List favorites
 aura history                   # Recent rotation log
 aura ai imagination sometimes  # Imaginative touches in AI wallpapers: never|sometimes|often
 aura ai model auto             # Local model: z-image-turbo|krea2-turbo|ernie-image-turbo|auto
+aura ai overnight 4 1-6        # Up to 4 full-size AI wallpapers a night, 01:00-06:00 (off to stop)
 aura keys list                 # Check provider API key status
 aura keys set unsplash         # Store optional key securely in KWallet
 aura restore                   # Restore original desktop wallpaper & color scheme

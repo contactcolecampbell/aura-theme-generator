@@ -196,6 +196,11 @@ class AuraDB:
             self.conn.execute(
                 "ALTER TABLE wallpapers ADD COLUMN gen_model TEXT NOT NULL DEFAULT ''"
             )
+        # 'overnight' for AI wallpapers drawn by the overnight batch (aura/overnight.py), else ''.
+        if "gen_batch" not in wp_columns:
+            self.conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN gen_batch TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -590,6 +595,7 @@ class AuraDB:
         tags: list[str] | None = None,
         gen_prompt: str = "",
         gen_model: str = "",
+        gen_batch: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         """Insert or update a wallpaper without overwriting existing status/upvotes/bans."""
@@ -610,8 +616,8 @@ class AuraDB:
                         source, external_id, phash, title, author, author_url, source_url,
                         license, url_full, url_thumb, width, height, local_path,
                         mean_luma, saturation, busyness, dominant_hue,
-                        palette_json, tags_json, gen_prompt, gen_model, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+                        palette_json, tags_json, gen_prompt, gen_model, gen_batch, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
                     """,
                     (
                         source,
@@ -635,6 +641,7 @@ class AuraDB:
                         tags_json,
                         gen_prompt,
                         gen_model,
+                        gen_batch,
                         ts,
                     ),
                 )
@@ -662,7 +669,8 @@ class AuraDB:
                         palette_json = CASE WHEN ? != '{}' THEN ? ELSE palette_json END,
                         tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END,
                         gen_prompt = CASE WHEN ? != '' THEN ? ELSE gen_prompt END,
-                        gen_model = CASE WHEN ? != '' THEN ? ELSE gen_model END
+                        gen_model = CASE WHEN ? != '' THEN ? ELSE gen_model END,
+                        gen_batch = CASE WHEN ? != '' THEN ? ELSE gen_batch END
                     WHERE id = ?
                     """,
                     (
@@ -685,6 +693,7 @@ class AuraDB:
                         tags_json, tags_json,
                         gen_prompt, gen_prompt,
                         gen_model, gen_model,
+                        gen_batch, gen_batch,
                         wp_id,
                     ),
                 )
@@ -1413,11 +1422,45 @@ class AuraDB:
             WHERE local_path IS NOT NULL
               AND status != 'favorite'
               AND (? IS NULL OR id != ?)
-            ORDER BY COALESCE(last_shown_at, created_at) ASC
+            ORDER BY (source = 'ai_gen' AND status = 'queued' AND show_count = 0) ASC,
+                     COALESCE(last_shown_at, created_at) ASC
             """,
             (exclude_id, exclude_id),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def count_ai_batch_since(self, batch: str, since: float) -> int:
+        """AI wallpapers drawn by `batch` (e.g. 'overnight') since `since`, kept or not."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM wallpapers WHERE source = 'ai_gen' AND gen_batch = ? AND created_at >= ?",
+            (batch, float(since)),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def count_unseen_ai_batch(self, batch: str) -> int:
+        """AI wallpapers drawn by `batch` that are still queued and unseen."""
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM wallpapers
+            WHERE source = 'ai_gen' AND gen_batch = ? AND status = 'queued' AND show_count = 0
+            """,
+            (batch,),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def queued_ai_by_phase(self, theme_id: int) -> dict[str, int]:
+        """Unseen queued AI wallpapers for a theme, per solar phase."""
+        rows = self.conn.execute(
+            """
+            SELECT wt.solar_phase AS phase, COUNT(*) AS c
+            FROM wallpapers w
+            JOIN wallpaper_themes wt ON wt.wallpaper_id = w.id
+            WHERE wt.theme_id = ? AND w.source = 'ai_gen' AND w.status = 'queued' AND w.show_count = 0
+            GROUP BY wt.solar_phase
+            """,
+            (int(theme_id),),
+        ).fetchall()
+        return {str(r["phase"]): int(r["c"]) for r in rows}
 
     def count_favorites(self) -> int:
         row = self.conn.execute(

@@ -391,8 +391,8 @@ def is_low_battery(threshold_pct: int = 20) -> bool:
     return False
 
 
-async def is_fullscreen_or_inhibited() -> bool:
-    """Check if the session lock screen is currently active (defer swaps while locked)."""
+async def is_session_locked() -> bool:
+    """True while the lock screen is active (org.freedesktop.ScreenSaver); False if unknown."""
     try:
         from dbus_fast.aio import MessageBus
 
@@ -412,3 +412,8 @@ async def is_fullscreen_or_inhibited() -> bool:
     except Exception:
         pass
     return False
+
+
+async def is_fullscreen_or_inhibited() -> bool:
+    """Check if the session lock screen is currently active (defer swaps while locked)."""
+    return await is_session_locked()

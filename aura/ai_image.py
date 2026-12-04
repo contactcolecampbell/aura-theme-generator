@@ -92,7 +92,10 @@ class LocalModel:
     ram_gb: float
     steps: int = 8
     cfg_scale: float = 1.0
-    timeout_s: float = 900.0  # measured renders take 42-85 s
+    timeout_s: float = 900.0  # measured renders take 42-85 s at 1792x1120, 186 s at 2560x1600
+    # Largest size in megapixels the model still draws cleanly. Above it, models repeat objects
+    # and oversharpen (ERNIE at 2560x1600 multiplied a chalet; Krea 2 stayed clean, 2026-12-03).
+    max_mp: float = 2.0
 
 
 # Local fallback models (scripts/setup-local-model.sh downloads them). Z-Image Turbo is the light
@@ -120,7 +123,8 @@ LOCAL_MODELS: dict[str, LocalModel] = {
             "llm": "Qwen3VL-4B-Instruct-Q8_0.gguf",
             "vae": "wan_2.1_vae.safetensors",
         },
-        ram_gb=12.5,  # measured 12.4 GB, 84 s
+        ram_gb=12.5,  # measured 12.4 GB, 84 s (2560x1600: 10.6 GB RSS, 186 s)
+        max_mp=4.1,  # clean at 2560x1600
     ),
     "ernie-image-turbo": LocalModel(
         key="ernie-image-turbo",
@@ -169,6 +173,15 @@ def is_on_ac_power(power_dir: Path = POWER_SUPPLY_DIR) -> bool:
         except OSError:
             continue
     return not saw_mains
+
+
+def local_render_mp(model_key: str, display_w: int, display_h: int, wanted: float | None = None) -> float:
+    """Megapixels for a local render: 2 MP by default, or up to `wanted`, but never more than the
+    screen shows or the model draws cleanly (`LocalModel.max_mp`)."""
+    if not wanted:
+        return 2.0
+    screen = display_w * display_h / 1_000_000
+    return max(1.0, min(wanted, screen, local_model(model_key).max_mp))
 
 
 def generation_size(display_w: int, display_h: int, *, megapixels: float = 2.0) -> tuple[int, int]:
@@ -840,7 +853,9 @@ async def _generate_via_local(
     timeout_s: float | None = None,
     power_dir: Path = POWER_SUPPLY_DIR,
     model_key: str = DEFAULT_LOCAL_MODEL,
+    megapixels: float | None = None,
 ) -> GenerationResult:
+    """Draw with sd-cli at about 2 MP, or up to `megapixels` (capped by the screen and the model)."""
     if not is_on_ac_power(power_dir):
         return GenerationResult(image=None, error="skipped on battery power")
     status = local_model_status(model_dir, sd_binary, model_key)
@@ -857,7 +872,9 @@ async def _generate_via_local(
         return GenerationResult(image=None, error=busy)
     timeout_s = timeout_s or model.timeout_s
 
-    width, height = generation_size(display_w, display_h)
+    width, height = generation_size(
+        display_w, display_h, megapixels=local_render_mp(model.key, display_w, display_h, megapixels)
+    )
     uid = uuid.uuid4().hex[:12]
     out_png = cache_dir / f"ai_local_{uid}.png"
     cmd = local_generation_command(
@@ -918,6 +935,7 @@ async def generate_ai_wallpaper_detailed(
     local_model_dir: Path | None = None,
     local_timeout_s: float | None = None,
     local_model_key: str = DEFAULT_LOCAL_MODEL,
+    local_megapixels: float | None = None,
     power_dir: Path = POWER_SUPPLY_DIR,
     cooldowns: dict[str, float] | None = None,
 ) -> GenerationResult:
@@ -975,6 +993,7 @@ async def generate_ai_wallpaper_detailed(
             sd_binary=local_sd_binary, model_dir=local_model_dir, prompt=prompt,
             cache_dir=cache_dir, display_w=display_w, display_h=display_h,
             timeout_s=local_timeout_s, power_dir=power_dir, model_key=local_model_key,
+            megapixels=local_megapixels,
         ))
         if got:
             return got

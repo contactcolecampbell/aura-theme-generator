@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import re
 import sys
 from datetime import datetime
 from typing import Any
@@ -33,6 +34,21 @@ async def _call_daemon(method_name: str, *args: Any) -> Any:
         return raw
     finally:
         bus.disconnect()
+
+
+def _overnight_line(night: dict[str, Any]) -> str:
+    """One line about the overnight batch, from its status or the config."""
+    count = int(night.get("count") or 0)
+    if count <= 0:
+        return "Overnight: off"
+    line = (
+        f"Overnight: up to {count} full-size wallpaper{'s' if count != 1 else ''} a night, "
+        f"{int(night.get('start_hour', 1)):02d}:00-{int(night.get('end_hour', 6)):02d}:00, "
+        "while the computer is locked, plugged in and idle"
+    )
+    if "drawn_last_window" in night:
+        line += f" (last run: {night['drawn_last_window']} drawn, {night.get('waiting', 0)} not shown yet)"
+    return line
 
 
 def _to_snake(name: str) -> str:
@@ -141,13 +157,21 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "aura ai [status|on|off]; aura ai imagination never|sometimes|often; "
             "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo|auto "
-            "(auto alternates the heavier models and learns from your votes which one to use)"
+            "(auto alternates the heavier models and learns from your votes which one to use); "
+            "aura ai overnight [N|off] [START-END] (full-size wallpapers drawn while the computer "
+            "is locked, plugged in and idle; e.g. 'aura ai overnight 4 1-6')"
         ),
     )
     ai_p.add_argument(
-        "action", choices=["status", "on", "off", "imagination", "model"], nargs="?", default="status"
+        "action",
+        choices=["status", "on", "off", "imagination", "model", "overnight"],
+        nargs="?",
+        default="status",
     )
-    ai_p.add_argument("value", nargs="?", help="Level for imagination, or model key for model")
+    ai_p.add_argument(
+        "value", nargs="?", help="Level for imagination, model key for model, or a count / off for overnight"
+    )
+    ai_p.add_argument("hours", nargs="?", help="Overnight hours as START-END in local time, e.g. 1-6")
 
     sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
     return p
@@ -279,8 +303,42 @@ def main(argv: list[str] | None = None) -> int:
                     if local == "auto":
                         local += " (alternates Krea 2 and ERNIE, learns from your votes)"
                     print(f"Local model: {local}")
+                    print(_overnight_line({
+                        "count": cfg.get("overnight_ai_count", 0),
+                        "start_hour": cfg.get("overnight_start_hour", 1),
+                        "end_hour": cfg.get("overnight_end_hour", 6),
+                    }))
                 return 0
-            if args.action in ("imagination", "model"):
+            if args.action == "overnight":
+                if args.value is None:
+                    status = await _call_daemon("get_provider_status")
+                    night = ((status or {}).get("image") or {}).get("overnight") or {}
+                    print(json.dumps(night, indent=2) if args.json else _overnight_line(night))
+                    return 0
+                patch: dict[str, Any] = {}
+                if args.value == "off":
+                    patch["overnight_ai_count"] = 0
+                elif args.value.isdigit():
+                    patch["overnight_ai_count"] = int(args.value)
+                else:
+                    print("Give a number of wallpapers a night (0-12) or 'off'.", file=sys.stderr)
+                    return 2
+                if args.hours:
+                    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", args.hours.strip())
+                    if not m or int(m[1]) > 23 or int(m[2]) > 23 or m[1] == m[2]:
+                        print("Give the hours as START-END in local time, e.g. 1-6 or 23-5.", file=sys.stderr)
+                        return 2
+                    patch["overnight_start_hour"], patch["overnight_end_hour"] = int(m[1]), int(m[2])
+                res = await _call_daemon("update_config", json.dumps(patch))
+                if not args.json and res.get("ok"):
+                    cfg = res.get("config") or {}
+                    print(_overnight_line({
+                        "count": cfg.get("overnight_ai_count", 0),
+                        "start_hour": cfg.get("overnight_start_hour", 1),
+                        "end_hour": cfg.get("overnight_end_hour", 6),
+                    }))
+                    return 0
+            elif args.action in ("imagination", "model"):
                 key = "ai_imagination" if args.action == "imagination" else "local_ai_model"
                 choices = (
                     ("never", "sometimes", "often")

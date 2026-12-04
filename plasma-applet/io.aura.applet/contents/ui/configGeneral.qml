@@ -24,6 +24,14 @@ KCM.SimpleKCM {
     readonly property var imaginationIds: ["never", "sometimes", "often"]
     property var imageStatus: ({}) // local generator status from aurad
     property string localModelKey: "z-image-turbo"
+    // "1:00 AM" or "01:00", as the locale writes the hours of the day.
+    readonly property var hourNames: {
+        const names = [];
+        for (let h = 0; h < 24; h++) {
+            names.push(Qt.formatTime(new Date(2000, 0, 1, h, 0), Qt.locale().timeFormat(Locale.ShortFormat)));
+        }
+        return names;
+    }
     readonly property var localModels: {
         const list = page.imageStatus.local_models || [];
         if (list.length === 0) {
@@ -64,7 +72,10 @@ KCM.SimpleKCM {
             ai_wallpapers_enabled: aiWallpapersCheck.checked,
             ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
             local_ai_enabled: localAiCheck.checked,
-            local_ai_model: page.localModelKey
+            local_ai_model: page.localModelKey,
+            overnight_ai_count: typedValue(overnightSpin),
+            overnight_start_hour: overnightStartCombo.currentIndex,
+            overnight_end_hour: overnightEndCombo.currentIndex
         };
     }
 
@@ -101,6 +112,15 @@ KCM.SimpleKCM {
         localAiCheck.checked = cfg.local_ai_enabled !== false;
         page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
         imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
+        if (cfg.overnight_ai_count !== undefined) {
+            overnightSpin.value = Number(cfg.overnight_ai_count);
+        }
+        if (cfg.overnight_start_hour !== undefined) {
+            overnightStartCombo.currentIndex = Number(cfg.overnight_start_hour) % 24;
+        }
+        if (cfg.overnight_end_hour !== undefined) {
+            overnightEndCombo.currentIndex = Number(cfg.overnight_end_hour) % 24;
+        }
     }
 
     function load() {
@@ -131,6 +151,7 @@ KCM.SimpleKCM {
         const settings = currentSettings();
         intervalSpin.value = settings.interval_minutes; // commit numbers still being typed
         fadeSpin.value = settings.fade_duration_ms;
+        overnightSpin.value = settings.overnight_ai_count;
         const previous = page.savedState;
         page.savedState = JSON.stringify(settings);
         page.saveError = "";
@@ -350,6 +371,70 @@ KCM.SimpleKCM {
                 }
                 return learned + "Runs only while plugged in (" + power + ") with the CPU and GPU mostly idle"
                        + ram + ". Tried after Gemini, OpenAI and Cloudflare.";
+            }
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: "Overnight"
+        }
+
+        QQC2.SpinBox {
+            id: overnightSpin
+            Kirigami.FormData.label: "Full-size AI wallpapers:"
+            enabled: aiWallpapersCheck.checked && localAiCheck.checked
+            from: 0
+            to: 12
+            value: 4
+            editable: true
+            textFromValue: (value, locale) => value === 0 ? "Off" : value + " a night"
+            valueFromText: (text, locale) => parseInt(String(text).replace(/[^0-9]/g, ""), 10) || 0
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: "Between:"
+            enabled: overnightSpin.enabled && overnightSpin.value > 0
+            QQC2.ComboBox {
+                id: overnightStartCombo
+                model: page.hourNames
+                currentIndex: 1
+            }
+            QQC2.Label {
+                text: "and"
+            }
+            QQC2.ComboBox {
+                id: overnightEndCombo
+                model: page.hourNames
+                currentIndex: 6
+            }
+        }
+
+        QQC2.Label {
+            visible: overnightSpin.enabled
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: {
+                if (overnightSpin.value === 0) {
+                    return "Off. When on, the local model draws a few wallpapers at your screen's full size "
+                           + "while nobody uses the computer.";
+                }
+                const s = page.imageStatus.overnight || {};
+                const sizes = s.sizes || {};
+                const size = key => sizes[key] ? sizes[key][0] + " × " + sizes[key][1] : "";
+                const models = (page.imageStatus.local_models || []).filter(m => m.weight !== "auto" && m.installed
+                    && (page.localModelKey === "auto" ? m.weight === "heavy" : m.key === page.localModelKey));
+                const screen = s.screen ? s.screen[0] + " × " + s.screen[1] : "";
+                const drawn = models.filter(m => size(m.key)).map(m => m.short + " at " + size(m.key)
+                    + (size(m.key) === screen ? " (your screen's full size)" : ""));
+                let text = drawn.length ? "Drawn by " + drawn.join(", ") + ". " : "";
+                text += "Only while the screen is locked and the computer is plugged in and otherwise idle; "
+                        + "each is queued for a time of day.";
+                if (s.drawn_last_window !== undefined) {
+                    text += " Last run: " + s.drawn_last_window + " drawn, " + s.waiting + " not shown yet.";
+                }
+                return text;
             }
         }
 

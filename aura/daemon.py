@@ -12,6 +12,8 @@ import shutil
 import signal as posix_signal
 import sys
 import time
+from dataclasses import replace as dc_replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -29,9 +31,12 @@ from aura.ai_image import (
     build_wallpaper_prompt,
     free_ram_gb,
     generate_ai_wallpaper_detailed,
+    generation_size,
     is_on_ac_power,
+    local_idle_reason,
     local_model_ram_gb,
     local_model_status,
+    local_render_mp,
 )
 from aura.art_director import Scene, direct_scene, wants_imaginative_touch
 from aura.config import AuraConfig, load_config, save_config
@@ -62,6 +67,7 @@ from aura.plasma import (
     detect_display_resolution,
     is_fullscreen_or_inhibited,
     is_low_battery,
+    is_session_locked,
     restore_original_desktop,
     snapshot_original_desktop_if_needed,
 )
@@ -73,7 +79,8 @@ from aura.recommender import (
     select_next_wallpaper,
 )
 from aura.secrets import SecretStore
-from aura.solar import SolarState, SolarTracker, luma_matches_solar
+from aura.overnight import OVERNIGHT_BATCH, PHASE_IS_DARK, in_window, pick_phase, window_start
+from aura.solar import PHASE_LUMA_RANGES, SolarState, SolarTracker, luma_matches_solar
 from aura.vision import encode_single_thumbnail, vet_candidates_batch
 
 LOG = logging.getLogger("aurad")
@@ -225,6 +232,7 @@ class AuraDBusInterface(ServiceInterface):
             {
                 "providers": self._daemon.providers.provider_status(),
                 "llm": self._daemon.llm.status(),
+                "image": self._daemon.image_generation_status(),
             }
         )
 
@@ -305,6 +313,9 @@ class AuraDaemon:
         self._ai_cooldowns: dict[str, float] = {}
         # Where the latest "Why?" note was learned, for the popup's confirmation.
         self._last_note: dict[str, Any] | None = None
+        # Overnight renders tried in the current window ({window start: attempts}), so a render
+        # that keeps failing or being rejected stops for the night.
+        self._overnight_attempts: dict[float, int] = {}
 
     def _clear_ai_error_state(self) -> None:
         self._ai_backoff_until = 0.0
@@ -887,6 +898,12 @@ class AuraDaemon:
                                 target=2,
                                 target_is_dark=next_dark,
                             )
+                try:
+                    await self._overnight_tick()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - never let it stop the prefetcher
+                    LOG.warning("Overnight batch error: %s", exc)
                 self.cleanup_cache()
             except asyncio.CancelledError:
                 raise
@@ -1017,6 +1034,7 @@ class AuraDaemon:
             "local_models": models,
             "model_votes": model_votes,
             "on_ac_power": is_on_ac_power(),
+            "overnight": self._overnight_status(),
         }
 
     def _resolve_local_model(
@@ -1196,13 +1214,16 @@ class AuraDaemon:
         vis_pref: Any,
         recent_sources: list[str],
         allow_relaxed_luma: bool = False,
+        overnight: bool = False,
     ) -> dict[str, Any] | None:
+        """Draw one AI wallpaper and stage it. `overnight`: local model only (cloud allowances are
+        for the day), at the screen's full size as far as the model draws it cleanly."""
         if not self.config.ai_wallpapers_enabled or self.session is None:
             return None
         if not self._has_ai_image_key():
             return None
-        gemini_key = self.llm._get_key("gemini")
-        openai_key = self.llm._get_key("openai")
+        gemini_key = None if overnight else self.llm._get_key("gemini")
+        openai_key = None if overnight else self.llm._get_key("openai")
         sd_binary, model_dir = self._local_ai_paths()
         use_local = self.config.local_ai_enabled
 
@@ -1236,13 +1257,17 @@ class AuraDaemon:
             cache_dir=self.paths.wallpapers_cache_dir,
             display_w=self.display_w,
             display_h=self.display_h,
-            cloudflare_account_id=self.config.cloudflare_account_id,
-            cloudflare_api_token=self._cloudflare_token(),
+            cloudflare_account_id=None if overnight else self.config.cloudflare_account_id,
+            cloudflare_api_token=None if overnight else self._cloudflare_token(),
             local_sd_binary=sd_binary if use_local else None,
             local_model_dir=model_dir if use_local else None,
             local_model_key=local_key,
+            local_megapixels=self.display_w * self.display_h / 1_000_000 if overnight else None,
             cooldowns=self._ai_cooldowns,
         )
+        if gen_res.image is None and overnight:
+            LOG.info("Overnight wallpaper not drawn: %s", gen_res.error)
+            return None
         if gen_res.image is None:
             self._last_ai_error = gen_res.error
             if gen_res.quota_exceeded:
@@ -1328,6 +1353,7 @@ class AuraDaemon:
             tags=tags,
             gen_prompt=gen_prompt,
             gen_model=gen.model,
+            gen_batch=OVERNIGHT_BATCH if overnight else "",
         )
         return {
             "id": int(wp["id"]),
@@ -1337,6 +1363,164 @@ class AuraDaemon:
             "source": "ai_gen",
             "base_score": base_score,
         }
+
+    async def _vet_and_queue(
+        self,
+        theme: dict[str, Any],
+        staged: list[dict[str, Any]],
+        *,
+        solar_phase: str,
+        effective_is_dark: bool,
+        taste: dict[str, Any],
+        vision_on: bool,
+    ) -> int:
+        """Vision-check staged wallpapers (when on), drop rejects, queue the rest; returns how many."""
+        vet_scores: dict[int, tuple[float, bool, str]] = {}
+        if staged and vision_on and self.session is not None:
+            rubric = list(taste.get("aesthetic_rubric") or [])
+            avoid_subj = list(taste.get("avoid_subjects") or taste.get("avoid_tags") or [])
+            for start in range(0, len(staged), 4):
+                batch = staged[start : start + 4]
+                batch_scores = await vet_candidates_batch(
+                    self.llm,
+                    self.session,
+                    batch,
+                    theme_prompt=theme["prompt"],
+                    aesthetic_rubric=rubric,
+                    avoid_subjects=avoid_subj,
+                    solar_phase=solar_phase,
+                    is_dark=effective_is_dark,
+                )
+                vet_scores.update(batch_scores)
+
+        added = 0
+        for item in staged:
+            wp_id = item["id"]
+            final_score = item["base_score"]
+            if wp_id in vet_scores:
+                fit, reject, reason = vet_scores[wp_id]
+                if reject:
+                    LOG.info("Vision rejected candidate #%d (%s): %s", wp_id, item["source"], reason)
+                    self.db.set_wallpaper_rejected(wp_id)
+                    Path(item["local_path"]).unlink(missing_ok=True)
+                    continue
+                final_score = float(final_score) + (fit - 0.5) * 4.0
+            self.db.link_wallpaper_theme(wp_id, theme["id"], solar_phase, final_score)
+            added += 1
+        return added
+
+    # ---- Overnight batch: a few full-size AI wallpapers while nobody uses the computer ----
+
+    def _overnight_status(self, now: float | None = None) -> dict[str, Any]:
+        cfg = self.config
+        local_now = datetime.fromtimestamp(time.time() if now is None else now)
+        since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        w, h = self.display_w, self.display_h
+        return {
+            "count": cfg.overnight_ai_count,
+            "start_hour": cfg.overnight_start_hour,
+            "end_hour": cfg.overnight_end_hour,
+            "drawn_last_window": self.db.count_ai_batch_since(OVERNIGHT_BATCH, since),
+            "waiting": self.db.count_unseen_ai_batch(OVERNIGHT_BATCH),
+            "screen": [w, h],
+            "daytime_size": list(generation_size(w, h)),
+            # What each local model draws overnight: the screen's size, or less where it repeats objects.
+            "sizes": {
+                key: list(generation_size(w, h, megapixels=local_render_mp(key, w, h, w * h / 1_000_000)))
+                for key in LOCAL_MODELS
+            },
+        }
+
+    async def _overnight_idle(self) -> bool:
+        """Nobody is using the computer: the session is locked, it is plugged in and CPU, GPU and
+        RAM are free (the generator checks the chosen model's exact RAM need again)."""
+        if not await is_session_locked() or not is_on_ac_power():
+            return False
+        busy = await local_idle_reason(local_model_ram_gb(DEFAULT_LOCAL_MODEL))
+        if busy:
+            LOG.debug("Overnight batch %s", busy)
+        return busy is None
+
+    async def _overnight_tick(self, now: float | None = None) -> int:
+        """In the overnight window, draw this night's full-size AI wallpapers one at a time while
+        nobody uses the computer (`_overnight_idle`)."""
+        cfg = self.config
+        if (
+            cfg.overnight_ai_count <= 0
+            or not cfg.ai_wallpapers_enabled
+            or not cfg.local_ai_enabled
+            or self.session is None
+        ):
+            return 0
+        clock = (lambda: now) if now is not None else time.time
+        local_now = datetime.fromtimestamp(clock())
+        if not in_window(local_now, cfg.overnight_start_hour, cfg.overnight_end_hour):
+            return 0
+        theme = self.db.get_active_theme()
+        if theme["kind"] == "favorites":
+            return 0  # cycles saved wallpapers only
+        since = window_start(local_now, cfg.overnight_start_hour).timestamp()
+        made = 0
+        while self.db.count_ai_batch_since(OVERNIGHT_BATCH, since) < cfg.overnight_ai_count:
+            attempts = self._overnight_attempts.get(since, 0)
+            if attempts >= 2 * cfg.overnight_ai_count or self._stop_event.is_set():
+                break  # renders keep failing or being rejected: leave the rest for tomorrow night
+            if not in_window(datetime.fromtimestamp(clock()), cfg.overnight_start_hour, cfg.overnight_end_hour):
+                break
+            if not await self._overnight_idle():
+                break  # in use, on battery or busy: the prefetcher looks again in 15 minutes
+            phase = pick_phase(self.db.queued_ai_by_phase(int(theme["id"])))
+            self._overnight_attempts = {since: attempts + 1}
+            if not await self._make_overnight_wallpaper(theme, phase):
+                break
+            made += 1
+        return made
+
+    async def _make_overnight_wallpaper(self, theme: dict[str, Any], phase: str) -> bool:
+        """Draw one full-size AI wallpaper for `phase` of the coming day, vet it like any other and
+        queue it. False when nothing was drawn."""
+        is_dark = PHASE_IS_DARK[phase]
+        luma = (0.015, 0.17) if is_dark and phase in ("dawn", "dusk") else PHASE_LUMA_RANGES[phase]
+        solar_state = dc_replace(
+            self.solar.current_state(solar_mode=self.config.solar_mode),
+            phase=phase,
+            is_dark=is_dark,
+            target_luma_range=luma,
+        )
+        discover = theme["kind"] == "discover"
+        taste = self.db.get_global_taste() if discover else (theme.get("taste_profile") or {})
+        item = await self._generate_and_stage_ai_wallpaper(
+            theme,
+            solar_phase=phase,
+            effective_is_dark=is_dark,
+            solar_state=solar_state,
+            taste=taste,
+            prompt_terms=extract_keywords(theme["prompt"], limit=8),
+            boost_tags=list(taste.get("boost_tags") or []),
+            avoid_tags=list(taste.get("avoid_tags") or []),
+            vis_pref=build_visual_preference(
+                self.db.get_feedback_visual_samples(None if discover else theme["id"])
+            ),
+            recent_sources=[str(h.get("source") or "") for h in self.db.get_recent_history(5)],
+            overnight=True,
+        )
+        if item is None:
+            return False
+        added = await self._vet_and_queue(
+            theme,
+            [item],
+            solar_phase=phase,
+            effective_is_dark=is_dark,
+            taste=taste,
+            vision_on=bool(self.llm.status().get("vision_enabled")),
+        )
+        LOG.info(
+            "Overnight: drew a %s wallpaper for %s (%s)",
+            phase,
+            theme.get("name") or theme.get("slug") or "the theme",
+            "queued for the day" if added else "the vision check rejected it",
+        )
+        return True
 
     async def ensure_pool(
         self,
@@ -1529,38 +1713,14 @@ class AuraDaemon:
                 if ai_item is not None:
                     staged.append(ai_item)
 
-            vet_scores: dict[int, tuple[float, bool, str]] = {}
-            if staged and vision_on and self.session is not None:
-                rubric = list(taste.get("aesthetic_rubric") or [])
-                avoid_subj = list(taste.get("avoid_subjects") or avoid_tags)
-                for start in range(0, len(staged), 4):
-                    batch = staged[start : start + 4]
-                    batch_scores = await vet_candidates_batch(
-                        self.llm,
-                        self.session,
-                        batch,
-                        theme_prompt=theme["prompt"],
-                        aesthetic_rubric=rubric,
-                        avoid_subjects=avoid_subj,
-                        solar_phase=solar_phase,
-                        is_dark=effective_is_dark,
-                    )
-                    vet_scores.update(batch_scores)
-
-            added = 0
-            for item in staged:
-                wp_id = item["id"]
-                final_score = item["base_score"]
-                if wp_id in vet_scores:
-                    fit, reject, reason = vet_scores[wp_id]
-                    if reject:
-                        LOG.info("Vision rejected candidate #%d (%s): %s", wp_id, item["source"], reason)
-                        self.db.set_wallpaper_rejected(wp_id)
-                        Path(item["local_path"]).unlink(missing_ok=True)
-                        continue
-                    final_score = float(final_score) + (fit - 0.5) * 4.0
-                self.db.link_wallpaper_theme(wp_id, theme["id"], solar_phase, final_score)
-                added += 1
+            added = await self._vet_and_queue(
+                theme,
+                staged,
+                solar_phase=solar_phase,
+                effective_is_dark=effective_is_dark,
+                taste=taste,
+                vision_on=vision_on,
+            )
 
             # Tier 2 graceful fallback: never paint a theme or twilight window into an empty corner
             if added == 0 and len(ready_existing) == 0:
