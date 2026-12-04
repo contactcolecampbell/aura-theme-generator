@@ -38,7 +38,14 @@ from aura.ai_image import (
     local_model_status,
     local_render_mp,
 )
-from aura.art_director import Scene, direct_scene, wants_flying_craft, wants_imaginative_touch
+from aura.art_director import (
+    FLYING_TOUCH_MODEL,
+    Scene,
+    direct_scene,
+    pick_flying_touch,
+    wants_flying_touch,
+    wants_imaginative_touch,
+)
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
@@ -552,14 +559,14 @@ class AuraDaemon:
         async def handle_ai_scenes_http(request: web.Request) -> web.Response:
             data = await request.json() if request.can_read_body else {}
             raw_touch = data.get("imaginative")
-            raw_craft = data.get("craft")
+            raw_flying = data.get("flying")
             return web.json_response(
                 await self.handle_preview_ai_scenes(
                     str(data.get("theme") or ""),
                     int(data.get("count") or 3),
                     None if raw_touch is None else bool(raw_touch),
                     str(data.get("phase") or ""),
-                    None if raw_craft is None else bool(raw_craft),
+                    raw_flying if isinstance(raw_flying, (str, bool)) else None,
                 )
             )
 
@@ -1040,9 +1047,10 @@ class AuraDaemon:
         }
 
     def _resolve_local_model(
-        self, theme: dict[str, Any], solar_phase: str, scene: str
+        self, theme: dict[str, Any], solar_phase: str, scene: str, flying: str = ""
     ) -> tuple[str, str]:
-        """The local model to draw this scene with, and why (local_ai_model = "auto" chooses)."""
+        """The local model to draw this scene with, and why (local_ai_model = "auto" chooses).
+        A scene with a flying touch goes to the one model that draws them (FLYING_TOUCH_MODEL)."""
         key = self.config.local_ai_model
         if key != AUTO_LOCAL_MODEL:
             return key, ""
@@ -1050,6 +1058,10 @@ class AuraDaemon:
         heavy = [k for k in HEAVY_LOCAL_MODELS if local_model_status(model_dir, sd_binary, k)["installed"]]
         if not heavy:
             return DEFAULT_LOCAL_MODEL, "no heavier model is downloaded"
+        if flying and FLYING_TOUCH_MODEL in heavy:
+            free = free_ram_gb()
+            if free is None or local_model_ram_gb(FLYING_TOUCH_MODEL) <= free:
+                return FLYING_TOUCH_MODEL, f"{LOCAL_MODELS[FLYING_TOUCH_MODEL].short} draws flying touches ({flying})"
         choice = choose_model(
             heavy,
             theme_id=theme.get("id"),
@@ -1115,17 +1127,20 @@ class AuraDaemon:
         is_dark: bool,
         taste: dict[str, Any],
         imaginative: bool | None = None,
-        craft: bool | None = None,
+        flying: str | bool | None = None,
     ) -> Scene | None:
         """Have the curator model write one specific scene; None falls back to the template.
-        `craft`: whether an imaginative touch is a flying craft (None rolls CRAFT_SHARE for light
-        wallpapers; dark ones never get one)."""
+        `flying`: a FLYING_TOUCHES key, True for any that suits the light, False for none; None
+        rolls FLYING_SHARE of imaginative touches."""
         if self.session is None or self.llm.resolve_backend()[0] == "none":
             return None
         if imaginative is None:
-            imaginative = wants_imaginative_touch(self.config.ai_imagination, self.rng)
-        if craft is None:
-            craft = imaginative and not is_dark and wants_flying_craft(self.rng)
+            imaginative = bool(flying) or wants_imaginative_touch(self.config.ai_imagination, self.rng)
+        if flying is None:
+            flying = imaginative and wants_flying_touch(self.rng)
+        if flying is True:
+            flying = pick_flying_touch(is_dark, self.rng)
+        flying = str(flying or "") if imaginative else ""
         favorite_titles = (
             [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
             if theme.get("kind") != "custom"
@@ -1147,7 +1162,7 @@ class AuraDaemon:
                 recent_scenes=self.db.get_recent_ai_scenes(int(theme["id"]), 4),
                 favorite_titles=favorite_titles,
                 imaginative=imaginative,
-                craft=craft,
+                flying=flying,
             )
         except Exception as exc:  # the template prompt still works
             LOG.warning("Art direction failed, using the template prompt: %s", exc)
@@ -1156,7 +1171,7 @@ class AuraDaemon:
             LOG.info(
                 "AI scene via %s (imaginative touch: %s): %s",
                 scene.provider,
-                ("a flying craft" if scene.craft else "yes") if scene.imaginative else "no",
+                (f"yes, flying: {scene.flying}" if scene.flying else "yes") if scene.imaginative else "no",
                 scene.scene,
             )
         return scene
@@ -1167,7 +1182,7 @@ class AuraDaemon:
         count: int = 3,
         imaginative: bool | None = None,
         phase: str = "",
-        craft: bool | None = None,
+        flying: str | bool | None = None,
     ) -> dict[str, Any]:
         """Scenes the art director would paint for a theme, without generating images."""
         theme = self.db.get_theme(theme_key) if theme_key else self.db.get_active_theme()
@@ -1186,18 +1201,18 @@ class AuraDaemon:
         scenes: list[dict[str, Any]] = []
         for _ in range(max(1, min(6, int(count)))):
             scene = await self._direct_ai_scene(
-                theme, solar_phase=phase, is_dark=is_dark, taste=taste, imaginative=imaginative, craft=craft
+                theme, solar_phase=phase, is_dark=is_dark, taste=taste, imaginative=imaginative, flying=flying
             )
             if scene is None:
                 break
-            local_key, local_reason = self._resolve_local_model(theme, phase, scene.scene)
+            local_key, local_reason = self._resolve_local_model(theme, phase, scene.scene, scene.flying)
             scenes.append(
                 {
                     "scene": scene.scene,
                     "title": scene.title,
                     "prompt": scene.prompt,
                     "imaginative": scene.imaginative,
-                    "craft": scene.craft,
+                    "flying": scene.flying,
                     "provider": scene.provider,
                     "local_model": local_key,
                     "local_reason": local_reason,
@@ -1255,7 +1270,7 @@ class AuraDaemon:
             )
             gen_prompt = prompt_text
         local_key, local_reason = (
-            self._resolve_local_model(theme, solar_phase, gen_prompt)
+            self._resolve_local_model(theme, solar_phase, gen_prompt, directed.flying if directed else "")
             if use_local
             else (self.config.local_ai_model, "")
         )

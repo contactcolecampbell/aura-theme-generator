@@ -74,14 +74,17 @@ review of 25 test images: realism first; no creatures outside their habitat, pla
 movie spaceships, cliff faces as the subject, telephoto skylines or stacked cliches. **Imaginative touches**
 (Configure → General, or `aura ai imagination never|sometimes|often`) sets how often a wallpaper gets one
 believable made-up detail, like sky lanterns under an aurora or a stone giant half-buried in the snow
-(Sometimes = about 1 in 3). Touches stand on the ground, hang or glow in place: no drones or quadcopters
-anywhere (image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters,
-so a scene that uses one is rewritten), and futuristic flying craft are off for now (`CRAFT_SHARE` in
-`aura/art_director.py`): in test renders the local models drew them as floating minivans, saucers or with
-headlight beams at night. Every Save / Never show on an AI wallpaper, with its note, becomes an example
+(Sometimes = about 1 in 3). One touch in four is a flying thing, picked from the ones that blended in on
+test renders (`FLYING_TOUCHES` in `aura/art_director.py`): floating paper lanterns (on thin tethers by day,
+in the scene's own muted colors), hot-air balloons over open country, and rarely, at night only, an airship
+in a wide view. Over a narrow street or in a room, balloons and airships become floating lanterns. These
+wallpapers are drawn by Krea 2, since ERNIE leaves most flying things out. No drones or quadcopters anywhere
+(image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters, so a
+scene that uses one is rewritten), and no air-cars: the local models drew them as floating minivans,
+saucers or with headlight beams. Every Save / Never show on an AI wallpaper, with its note, becomes an example
 the art director sees next time; undoing or unhiding removes it. `POST /api/ai/scenes`
-(`{"theme": "tokyo-streets", "count": 3, "phase": "night", "imaginative": true}`) previews scenes without
-generating images. Without a curator model, the template prompt is used.
+(`{"theme": "tokyo-streets", "count": 3, "phase": "night", "imaginative": true, "flying": "lanterns"}`;
+`"flying"` takes a touch name, `true`, or `false`) previews scenes without generating images. Without a curator model, the template prompt is used.
 
 ## Learning From Notes
 The optional "Why?" note on Save / Never show is learned where it belongs: notes about the theme's subject stay

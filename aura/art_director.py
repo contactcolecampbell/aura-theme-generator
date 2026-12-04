@@ -23,13 +23,11 @@ LOG = logging.getLogger(__name__)
 
 # Chance that an AI wallpaper gets one imaginative touch (Configure → "Imaginative touches").
 IMAGINATION_ODDS = {"never": 0.0, "sometimes": 0.33, "often": 0.66}
-# Share of those touches that are a futuristic flying craft, on light (dawn and day) wallpapers
-# only. Cole, 2026-12-03: flying things are welcome, but drones had become a habit and "stand out
-# too much ... especially at night"; craft should be futuristic and part of the scene. Left to the
-# model, craft were in nearly every touch or in none, so the code decides. Off for now: in 10 test
-# renders (model-bakeoff-2026-12-03/craft-test/) the local models drew them as floating minivans,
-# a sports car on the piste, saucers, or with headlight beams at night. 0.25 brings them back.
-CRAFT_SHARE = 0.0
+# Share of those touches that are a flying thing. Cole, 2026-12-03: drones had become a habit and
+# "stand out too much ... especially at night"; flying things should blend into the scene. Left to
+# the model, they were in nearly every touch or in none, so the code decides, and only from the
+# FLYING_TOUCHES below.
+FLYING_SHARE = 0.25
 
 HOUSE_RULES = """\
 You are the art director of Aura, a desktop wallpaper app. Describe ONE photograph for an image \
@@ -68,9 +66,8 @@ searchlights).
 TOUCH_ON = """\
 Add exactly ONE imaginative touch: something that does not exist today but could physically \
 stand, hang or fly there, lit by the scene's own light and at a believable scale. It must be a \
-made thing (an object, structure, artwork, lantern, or a vehicle or craft designed for that \
-world) or a rare but real \
-natural effect (bioluminescence, aurora). Touches the user loved: a colossal ancient stone face \
+made thing (an object, structure, artwork, lantern or vehicle designed for that world) or a \
+rare but real natural effect (bioluminescence, aurora). Touches the user loved: a colossal ancient stone face \
 half-buried in an alpine snowfield with ski tracks curving past it; thousands of paper sky \
 lanterns rising from a snowbound village under an aurora; a giant glass snow globe holding a \
 tiny Christmas market, standing in a moonlit meadow; a weathered derelict hull half-buried in \
@@ -78,16 +75,74 @@ desert dunes with a camel caravan crossing its shadow. Keep it subtle enough tha
 still reads as real.\
 """
 
-# How a craft should look lives here, not in rule 7: described there, the art director added one to
-# scenes that had not asked for any (2 of 12 plain scenes, 2026-12-03).
-TOUCH_CRAFT = """\
-This time the touch is a futuristic flying craft made for this place: wingless and \
-smooth-hulled (say, an air-car with a smooth glass canopy), never a saucer or disc. It blends \
-in: its color and soft running lights take on the scene's own palette (the signs' neon in a \
-city, the warm amber of windows in the mountains). It is distant and small, far down the street \
-or high over the far ridge, at believable scale, lit by the scene's own light; never a headlight \
-or beam.\
-"""
+
+
+@dataclass(frozen=True)
+class FlyingTouch:
+    """A flying thing an imaginative touch can be, with what to tell the art director."""
+
+    weight: float  # how often it is picked among the touches that suit the light
+    light: str  # instruction for dawn and day; "" = never by day
+    dark: str  # instruction for dusk and night; "" = never at night
+
+
+# Cole's verdicts on 16 test renders (2026-12-04, `model-bakeoff-2026-12-03/flying-test/`): floating
+# lanterns "great", hot-air balloons "good", lanterns on strings good but should "blend in a bit
+# better", an airship "could be cool if used sparingly in appropriate context", a hot-air balloon
+# over a narrow street out of place; kites and a glider "horrible", tethered aerostats "very
+# weird". Air-cars and other futuristic craft drew badly in 10 renders before that (craft-test/).
+# What each looks like lives here, not in rule 7: described in the rules, the art director added
+# flying things to scenes that had not asked for any.
+_LANTERNS_DARK = (
+    "a few small round paper lanterns drifting at roof height instead, glowing as softly as the "
+    "scene's own lights"
+)
+_LANTERNS_LIGHT = (
+    "a few small paper lantern balloons on thin tethers instead, in muted colors taken from the scene"
+)
+FLYING_TOUCHES: dict[str, FlyingTouch] = {
+    "lanterns": FlyingTouch(
+        weight=0.55,
+        light=(
+            "This time the touch is a few small paper lantern balloons floating on thin tethers where "
+            "people would hang them for a festival (along a path, over a square, beside a terrace). Keep "
+            "them few and small, in muted colors taken from the scene itself (cream, faded red, soft "
+            "amber), some partly in shade or haze, so they read as part of the place, not added to it."
+        ),
+        dark=(
+            "This time the touch is floating lanterns: a few small round paper lanterns drifting on their "
+            "own above the scene (at roof height in a street; over water, snow or a valley in open "
+            "country), some near and some far, glowing as warm and soft as the scene's own lanterns and "
+            "windows."
+        ),
+    ),
+    "hot-air-balloons": FlyingTouch(
+        weight=0.3,
+        light=(
+            "This time the touch is hot-air balloons: two or three drifting far off over open country (a "
+            "valley, hills, a lake or a coastline), small against the distance, their envelopes in muted "
+            "colors from the scene's palette. Only in a wide view of open country; in a street, a "
+            f"courtyard or a room, make it {_LANTERNS_LIGHT}."
+        ),
+        dark=(
+            "This time the touch is a single hot-air balloon far off over open country (a valley, hills "
+            "or a lake), small in the frame, its envelope glowing softly from the burner like a lantern. "
+            f"Only in a wide view of open country; in a street, a courtyard or a room, make it {_LANTERNS_DARK}."
+        ),
+    ),
+    "airship": FlyingTouch(  # sparingly, and never by day: there it looked pasted on
+        weight=0.15,
+        light="",
+        dark=(
+            "This time the touch is one slender airship far away over a wide view of a city or a valley, "
+            "small in the frame, its pale envelope glowing softly from within like a paper lantern, a row "
+            "of small warm windows along its gondola. Only in a wide view; in a narrow street, a courtyard "
+            f"or a room, make it {_LANTERNS_DARK}."
+        ),
+    ),
+}
+# Only Krea 2 reliably draws them; ERNIE left most of them out of the picture (flying-test).
+FLYING_TOUCH_MODEL = "krea2-turbo"
 
 TOUCH_GROUNDED = """\
 This time the touch stands on the ground, hangs or glows in place, like the touches above; it is \
@@ -157,8 +212,8 @@ _FORBIDDEN: dict[str, int] = {
     "searchlight": 7,
 }
 
-# Flying craft in a scene that did not ask for one (rule 7). Whole words only: "the air carries",
-# "a craft beer bar" and "the sky caravan" are fine.
+# Futuristic flying craft, which no touch asks for any more (rule 7). Whole words only: "the air
+# carries", "a craft beer bar" and "the sky caravan" are fine.
 _UNASKED_CRAFT = re.compile(
     r"\b(air[- ]?cars?|flying (?:cars?|craft|vehicles?|taxis?)|hover[- ]?cars?|sky[- ]?cars?|"
     r"sky[- ]?taxis?|aerial taxis?|wingless)\b"
@@ -174,7 +229,7 @@ class Scene:
     title: str  # display title
     imaginative: bool
     provider: str
-    craft: bool = False  # the touch is a flying craft
+    flying: str = ""  # the touch is this FLYING_TOUCHES key
 
 
 def wants_imaginative_touch(level: str, rng: random.Random | None = None) -> bool:
@@ -183,9 +238,29 @@ def wants_imaginative_touch(level: str, rng: random.Random | None = None) -> boo
     return (rng or random.Random()).random() < odds
 
 
-def wants_flying_craft(rng: random.Random | None = None) -> bool:
-    """Roll whether an imaginative touch is a flying craft (CRAFT_SHARE of touches)."""
-    return (rng or random.Random()).random() < CRAFT_SHARE
+def wants_flying_touch(rng: random.Random | None = None) -> bool:
+    """Roll whether an imaginative touch is a flying thing (FLYING_SHARE of touches)."""
+    return (rng or random.Random()).random() < FLYING_SHARE
+
+
+def pick_flying_touch(is_dark: bool, rng: random.Random | None = None) -> str:
+    """One of the FLYING_TOUCHES that suit the light, by weight."""
+    keys = [k for k, t in FLYING_TOUCHES.items() if (t.dark if is_dark else t.light)]
+    weights = [FLYING_TOUCHES[k].weight for k in keys]
+    return (rng or random.Random()).choices(keys, weights=weights)[0]
+
+
+def suited_flying_touch(key: str, is_dark: bool) -> str:
+    """`key` if it is a flying touch for this light, else floating lanterns ("" stays "")."""
+    if not key:
+        return ""
+    touch = FLYING_TOUCHES.get(key)
+    return key if touch and (touch.dark if is_dark else touch.light) else "lanterns"
+
+
+def flying_touch_text(key: str, is_dark: bool) -> str:
+    touch = FLYING_TOUCHES[suited_flying_touch(key, is_dark) or "lanterns"]
+    return touch.dark if is_dark else touch.light
 
 
 def phase_cue(solar_phase: str, is_dark: bool) -> str:
@@ -281,12 +356,12 @@ def build_request(
     recent_scenes: list[str],
     favorite_titles: list[str],
     imaginative: bool,
-    craft: bool = False,
+    flying: str = "",
 ) -> tuple[str, str]:
     """Return the (system, user) messages for the art director."""
     touch = TOUCH_OFF
     if imaginative:
-        touch = TOUCH_ON + "\n" + (TOUCH_CRAFT if craft else TOUCH_GROUNDED)
+        touch = TOUCH_ON + "\n" + (flying_touch_text(flying, is_dark) if flying else TOUCH_GROUNDED)
     system = "\n\n".join([HOUSE_RULES.strip(), touch, OUTPUT_FORMAT])
     if theme_kind == "custom":
         parts = [f'Theme: "{theme_name}" (their words: "{_short(theme_prompt, 200)}").']
@@ -306,9 +381,8 @@ def build_request(
     return system, "\n\n".join(parts)
 
 
-def _forbidden_word(scene: str, allowed_text: str, craft: bool = False) -> tuple[str, int] | None:
-    """The first house-rule word in the scene and its rule, unless the theme asks for it. A flying
-    craft is only allowed when this scene asked for one (`craft`) or the theme names one."""
+def _forbidden_word(scene: str, allowed_text: str) -> tuple[str, int] | None:
+    """The first house-rule word in the scene and its rule, unless the theme asks for it."""
     lowered = scene.lower()
     allowed = allowed_text.lower()
     for word, rule in _FORBIDDEN.items():
@@ -316,7 +390,7 @@ def _forbidden_word(scene: str, allowed_text: str, craft: bool = False) -> tuple
             continue
         if re.search(rf"\b{re.escape(word)}", lowered):
             return word, rule
-    if not craft and not _UNASKED_CRAFT.search(allowed):
+    if not _UNASKED_CRAFT.search(allowed):
         found = _UNASKED_CRAFT.search(lowered)
         if found:
             return found.group(0), 7
@@ -339,13 +413,16 @@ async def direct_scene(
     recent_scenes: list[str] | None = None,
     favorite_titles: list[str] | None = None,
     imaginative: bool = False,
-    craft: bool | None = None,
+    flying: str | None = None,
     timeout_s: float = 25.0,
 ) -> Scene | None:
     """Ask the curator model for one scene. Returns None when no usable scene comes back.
-    `craft`: whether an imaginative touch is a flying craft (None rolls CRAFT_SHARE, light
-    wallpapers only)."""
-    craft = bool(imaginative and ((not is_dark and wants_flying_craft()) if craft is None else craft))
+    `flying`: the FLYING_TOUCHES key an imaginative touch is ("" none, None rolls FLYING_SHARE)."""
+    if not imaginative:
+        flying = ""
+    elif flying is None:
+        flying = pick_flying_touch(is_dark) if wants_flying_touch() else ""
+    flying = suited_flying_touch(flying, is_dark)
     system, user = build_request(
         theme_name=theme_name,
         theme_prompt=theme_prompt,
@@ -358,7 +435,7 @@ async def direct_scene(
         recent_scenes=list(recent_scenes or []),
         favorite_titles=list(favorite_titles or []),
         imaginative=imaginative,
-        craft=craft,
+        flying=flying,
     )
     messages = [{"role": "user", "content": user}]
     for _attempt in range(2):
@@ -375,7 +452,7 @@ async def direct_scene(
         scene = " ".join(str(parsed.get("scene") or "").split()).strip().strip('"')
         if len(scene) < 40:
             return None
-        bad = _forbidden_word(scene, f"{theme_name} {theme_prompt}", craft=craft)
+        bad = _forbidden_word(scene, f"{theme_name} {theme_prompt}")
         if bad:
             word, rule = bad
             LOG.info("Art director wrote %r, which the house rules forbid; asking again", word)
@@ -392,6 +469,6 @@ async def direct_scene(
             title=f"AI: {title}"[:60],
             imaginative=imaginative,
             provider=str(provider or ""),
-            craft=craft,
+            flying=flying,
         )
     return None
