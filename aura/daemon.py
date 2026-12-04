@@ -39,6 +39,14 @@ from aura.ai_image import (
     local_model_status,
     local_render_mp,
 )
+from aura.app_themes import (
+    brave_policy_status,
+    clear_alacritty_theme,
+    clear_brave_policy,
+    refresh_brave_policy,
+    remove_obsidian_snippet,
+    remove_t3_theme,
+)
 from aura.art_director import (
     FLYING_TOUCH_MODEL,
     Scene,
@@ -46,7 +54,7 @@ from aura.art_director import (
     wants_flying_touch,
     wants_imaginative_touch,
 )
-from aura.config import AuraConfig, load_config, save_config
+from aura.config import VALID_DRIFT_MODES, AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
 from aura.theme_card import card_inputs, write_theme_card
@@ -66,7 +74,13 @@ from aura.intelligence import (
 )
 from aura.llm import LLMClient
 from aura.model_chooser import ModelVote, choose_model
-from aura.palette import AdaptivePalette, generate_palette, palette_distance, run_user_hooks
+from aura.palette import (
+    AdaptivePalette,
+    generate_palette,
+    palette_distance,
+    remove_gtk4_accent_import,
+    run_user_hooks,
+)
 from aura.paths import AuraPaths, ensure_dirs, get_paths
 from aura.plasma import (
     apply_color_scheme,
@@ -82,6 +96,7 @@ from aura.plasma import (
 from aura.providers import ProviderManager
 from aura.providers.base import Candidate
 from aura.recommender import (
+    SelectionDecision,
     build_visual_preference,
     score_candidate,
     select_next_wallpaper,
@@ -195,6 +210,11 @@ class AuraDBusInterface(ServiceInterface):
         return json.dumps(res)
 
     @method()
+    async def SetDriftMode(self, mode: "s") -> "s":
+        res = await self._daemon.handle_set_drift_mode(str(mode))
+        return json.dumps(res)
+
+    @method()
     async def SetPaused(self, minutes: "i") -> "s":
         res = self._daemon.handle_set_paused(int(minutes))
         return json.dumps(res)
@@ -262,6 +282,7 @@ class AuraDBusInterface(ServiceInterface):
 
     @method()
     async def RestoreDesktop(self) -> "s":
+        self._daemon._cancel_theme_transition()
         res = await restore_original_desktop(self._daemon.paths)
         return json.dumps(res)
 
@@ -319,6 +340,10 @@ class AuraDaemon:
         self._last_applied_palette: AdaptivePalette | None = None
         self._theme_transition_gen: int = 0
         self._theme_transition_task: asyncio.Task[Any] | None = None
+        # Wallpaper picked ahead of time for the continuous drift, with the (theme id, phase,
+        # is_dark) it was picked for; rotate_now reuses it so the drift lands on what is shown.
+        self._queued_next_decision: SelectionDecision | None = None
+        self._queued_next_context: tuple[int, str, bool] | None = None
         self._last_error: str = ""
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         # Last "Never show" that can still be undone (files are parked in pending-delete/ meanwhile).
@@ -340,6 +365,36 @@ class AuraDaemon:
             self._last_error = ""
         self._ai_backoff_until = 0.0
         self._last_ai_error = ""
+
+    def _invalidate_queued_next(self) -> None:
+        """Forget the pre-picked next wallpaper (theme, solar, tint or taste changed)."""
+        self._queued_next_decision = None
+        self._queued_next_context = None
+
+    def _obsidian_vault_dir(self) -> Path:
+        """Vault to theme: the AURA_OBSIDIAN_VAULT_DIR override, else the configured path."""
+        if os.environ.get("AURA_OBSIDIAN_VAULT_DIR"):
+            return self.paths.obsidian_vault_dir
+        return Path(os.path.expanduser(self.config.obsidian_vault_path))
+
+    def _effective_drift_mode(self) -> str:
+        """Configured drift mode, with continuous demoted to fast while on battery."""
+        mode = self.config.theme_drift_mode
+        if mode == "off" or not self.config.smooth_theme_transition:
+            return "off"
+        if mode == "continuous" and not is_on_ac_power():
+            return "fast"
+        return mode
+
+    def _external_sync_kwargs(self) -> dict[str, Any]:
+        """Brave / T3 Code / Obsidian sync options shared by every colour apply."""
+        return {
+            "sync_brave": self.config.sync_brave,
+            "brave_seed": self.config.brave_theme_seed,
+            "sync_t3": self.config.sync_t3,
+            "sync_obsidian": self.config.sync_obsidian,
+            "obsidian_vault_dir": self._obsidian_vault_dir(),
+        }
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -441,6 +496,16 @@ class AuraDaemon:
                 "source": solar_state.source,
             },
             "tint_strength": self.config.tint_strength,
+            "theme_drift_mode": self.config.theme_drift_mode,
+            "smooth_theme_transition": self.config.smooth_theme_transition,
+            "sync_gtk4_accent": self.config.sync_gtk4_accent,
+            "sync_konsole": self.config.sync_konsole,
+            "sync_alacritty": self.config.sync_alacritty,
+            "sync_brave": self.config.sync_brave,
+            "brave_theme_seed": self.config.brave_theme_seed,
+            "sync_t3": self.config.sync_t3,
+            "sync_obsidian": self.config.sync_obsidian,
+            "brave_policy": brave_policy_status(self.paths.brave_policy_file),
             "interval_minutes": self.config.interval_minutes,
             "fade_duration_ms": self.config.fade_duration_ms,
             "ai_wallpapers_enabled": self.config.ai_wallpapers_enabled,
@@ -577,6 +642,12 @@ class AuraDaemon:
                 await self.handle_set_tint_strength(str(data.get("strength", "")))
             )
 
+        async def handle_drift_http(request: web.Request) -> web.Response:
+            data = await request.json()
+            return web.json_response(
+                await self.handle_set_drift_mode(str(data.get("mode", "")))
+            )
+
         async def handle_pause_http(request: web.Request) -> web.Response:
             data = await request.json()
             return web.json_response(
@@ -670,6 +741,7 @@ class AuraDaemon:
             return web.FileResponse(path=file_path)
 
         async def handle_restore(_: web.Request) -> web.Response:
+            self._cancel_theme_transition()
             return web.json_response(await restore_original_desktop(self.paths))
 
         async def handle_favorites_get(_: web.Request) -> web.Response:
@@ -697,6 +769,7 @@ class AuraDaemon:
         app.router.add_post("/api/delete_theme", handle_delete_theme_http)
         app.router.add_post("/api/solar", handle_solar_http)
         app.router.add_post("/api/tint", handle_tint_http)
+        app.router.add_post("/api/drift", handle_drift_http)
         app.router.add_post("/api/pause", handle_pause_http)
         app.router.add_post("/api/ai/scenes", handle_ai_scenes_http)
         app.router.add_get("/api/config", handle_get_config)
@@ -2213,9 +2286,11 @@ class AuraDaemon:
             theme = self.db.get_active_theme()
             solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
 
-            decision = select_next_wallpaper(
-                self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=False
-            )
+            decision = self._consume_queued_next(theme, solar_state)
+            if decision is None:
+                decision = select_next_wallpaper(
+                    self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=False
+                )
             if decision.wallpaper is None and theme["kind"] != "favorites":
                 await self.ensure_pool(
                     theme, solar_state.phase, target=max(2, self.config.prefetch_target)
@@ -2244,8 +2319,27 @@ class AuraDaemon:
                 now=now,
             )
 
+    def _consume_queued_next(
+        self, theme: dict[str, Any], solar_state: SolarState
+    ) -> SelectionDecision | None:
+        """Take the pre-picked wallpaper if it is still valid for this theme and light."""
+        queued, ctx = self._queued_next_decision, self._queued_next_context
+        self._invalidate_queued_next()
+        if queued is None or queued.wallpaper is None or ctx is None:
+            return None
+        if ctx != (int(theme["id"]), solar_state.phase, solar_state.is_dark):
+            return None
+        fresh = self.db.get_wallpaper(int(queued.wallpaper["id"]))
+        if fresh is None or fresh.get("status") == "banned":
+            return None
+        current = self.db.get_current_wallpaper()
+        if current is not None and int(current["id"]) == int(fresh["id"]):
+            return None
+        return dc_replace(queued, wallpaper=fresh)
+
     async def apply_wallpaper_by_id(self, wallpaper_id: int) -> dict[str, Any]:
         """Smoothly apply a specific wallpaper picked from the chat curator."""
+        self._invalidate_queued_next()
         async with self._apply_lock:
             wp = self.db.get_wallpaper(int(wallpaper_id))
             if wp is None or wp.get("status") == "banned":
@@ -2267,23 +2361,8 @@ class AuraDaemon:
                 now=now,
             )
 
-    async def _apply_selected_wallpaper(
-        self,
-        wp: dict[str, Any],
-        theme: dict[str, Any],
-        solar_state: SolarState,
-        *,
-        reason: str,
-        was_replay: bool,
-        skipped_early: bool,
-        now: float,
-    ) -> dict[str, Any]:
-        file_path = await self._ensure_wallpaper_file(wp)
-        if file_path is None:
-            self._last_error = f"Could not load file for wallpaper {wp['id']}"
-            self.emit_state_changed()
-            return {"ok": False, "error": self._last_error, "state": self.build_state_payload()}
-
+    def _features_for_wallpaper(self, wp: dict[str, Any], file_path: Path) -> ImageFeatures:
+        """Stored features for a wallpaper, analysing (and saving) them when missing."""
         if wp.get("mean_luma") is None or not wp.get("palette"):
             feats = analyze_image(file_path)
             palette_meta = {
@@ -2317,6 +2396,26 @@ class AuraDaemon:
                 height=int(wp.get("height") or 0),
                 phash=int(wp.get("phash") or 0),
             )
+        return feats
+
+    async def _apply_selected_wallpaper(
+        self,
+        wp: dict[str, Any],
+        theme: dict[str, Any],
+        solar_state: SolarState,
+        *,
+        reason: str,
+        was_replay: bool,
+        skipped_early: bool,
+        now: float,
+    ) -> dict[str, Any]:
+        file_path = await self._ensure_wallpaper_file(wp)
+        if file_path is None:
+            self._last_error = f"Could not load file for wallpaper {wp['id']}"
+            self.emit_state_changed()
+            return {"ok": False, "error": self._last_error, "state": self.build_state_payload()}
+
+        feats = self._features_for_wallpaper(wp, file_path)
 
         prev_palette = self._resolve_previous_palette()
         self._cancel_theme_transition()
@@ -2354,8 +2453,9 @@ class AuraDaemon:
         self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.emit_state_changed()
 
+        effective_mode = self._effective_drift_mode()
         use_drift = bool(
-            self.config.smooth_theme_transition
+            effective_mode in ("fast", "continuous")
             and prev_palette is not None
             and prev_palette.is_dark == palette.is_dark
             and self.config.theme_drift_seconds >= 5
@@ -2363,7 +2463,16 @@ class AuraDaemon:
         )
         if use_drift:
             assert prev_palette is not None
-            self._start_theme_drift(palette, solar_state, wp, file_path, prev_palette)
+            # Phase A: converge on the wallpaper that is now showing (continuous mode then
+            # carries on toward the predicted next one, see _start_theme_drift).
+            self._start_theme_drift(
+                palette,
+                solar_state,
+                wp,
+                file_path,
+                prev_palette,
+                continue_to_next=effective_mode == "continuous",
+            )
         else:
             # Wait for wallpaper crossfade to finish before single-step/polarity scheme switch
             delay = (
@@ -2380,6 +2489,8 @@ class AuraDaemon:
                 prev_palette=prev_palette,
                 animate=False,
             )
+            if effective_mode == "continuous":
+                self._start_continuous_drift_to_next(palette, solar_state, int(wp["id"]))
         self._prefetch_event.set()
         self.emit_state_changed()
         return {
@@ -2405,11 +2516,14 @@ class AuraDaemon:
         wp: dict[str, Any],
         file_path: Path,
         prev_palette: AdaptivePalette,
+        *,
+        continue_to_next: bool = False,
     ) -> None:
         self._cancel_theme_transition()
 
         async def _runner() -> None:
             try:
+                gen_before = self._theme_transition_gen
                 await self._apply_palette_object(
                     palette,
                     solar_state,
@@ -2417,7 +2531,16 @@ class AuraDaemon:
                     file_path,
                     prev_palette=prev_palette,
                     animate=True,
+                    each_step=True,
                 )
+                # _apply_palette_object bumps the generation exactly once; any other value
+                # means a newer apply/cancel superseded this drift.
+                if (
+                    continue_to_next
+                    and self._theme_transition_gen == gen_before + 1
+                    and not self._stop_event.is_set()
+                ):
+                    await self._continuous_drift_to_next(palette, solar_state, int(wp["id"]))
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
@@ -2426,10 +2549,145 @@ class AuraDaemon:
                 if self._theme_transition_task is asyncio.current_task():
                     self._theme_transition_task = None
 
-        task = asyncio.create_task(_runner())
+        self._register_transition_task(asyncio.create_task(_runner()))
+
+    def _register_transition_task(self, task: asyncio.Task[Any]) -> None:
         self._theme_transition_task = task
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+
+    def _record_drift_step(self, step_slot: str, step_pal: AdaptivePalette) -> None:
+        """Remember what is on screen mid-drift (never touches the wallpaper's stored palette)."""
+        self._last_applied_palette = step_pal
+        self.db.set_meta("active_scheme_slot", step_slot)
+        self.db.set_meta("last_applied_is_dark", "1" if step_pal.is_dark else "0")
+
+    def _start_continuous_drift_to_next(
+        self,
+        from_palette: AdaptivePalette,
+        solar_state: SolarState,
+        current_wp_id: int | None,
+    ) -> None:
+        """Phase B: ease toward the next wallpaper's palette in the background."""
+        if (
+            self.config.theme_drift_mode != "continuous"
+            or not is_on_ac_power()
+            or self.is_paused()
+            or self.config.interval_minutes < 2
+        ):
+            return
+        self._cancel_theme_transition()
+
+        async def _runner() -> None:
+            try:
+                await self._continuous_drift_to_next(from_palette, solar_state, current_wp_id)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                LOG.warning("Continuous theme drift failed: %s", exc)
+            finally:
+                if self._theme_transition_task is asyncio.current_task():
+                    self._theme_transition_task = None
+
+        self._register_transition_task(asyncio.create_task(_runner()))
+
+    async def _continuous_drift_to_next(
+        self,
+        from_palette: AdaptivePalette,
+        solar_state: SolarState,
+        current_wp_id: int | None,
+    ) -> None:
+        """Slowly drift `from_palette` toward the predicted next wallpaper until it rotates."""
+        cfg = self.config
+        if (
+            cfg.theme_drift_mode != "continuous"
+            or not cfg.smooth_theme_transition
+            or not is_on_ac_power()
+            or self.is_paused()
+            or cfg.interval_minutes < 2
+            or self._stop_event.is_set()
+        ):
+            return
+        # Never drift into a light/dark flip: that is a crisp, separate switch.
+        if (
+            solar_state.next_transition_at is not None
+            and solar_state.next_transition_at <= self._next_rotation_at + 10.0
+        ):
+            return
+        if self._next_rotation_at - time.time() - 5.0 < 30.0:
+            return
+
+        start_gen = self._theme_transition_gen
+        next_palette = await self._peek_and_prepare_next_palette(
+            self.db.get_active_theme(), solar_state, time.time(), current_wp_id
+        )
+        if self._theme_transition_gen != start_gen or self._stop_event.is_set():
+            return  # superseded while the next wallpaper was being fetched
+        if (
+            next_palette is None
+            or next_palette.is_dark != from_palette.is_dark
+            or palette_distance(from_palette, next_palette) < 4.0
+        ):
+            return
+        duration_s = self._next_rotation_at - time.time() - 5.0
+        if duration_s < 30.0:
+            return
+
+        self._theme_transition_gen += 1
+        my_gen = self._theme_transition_gen
+        await apply_color_scheme_transition(
+            from_palette,
+            next_palette,
+            drift_seconds=duration_s,
+            smooth=True,
+            dark_base=cfg.dark_base_scheme,
+            light_base=cfg.light_base_scheme,
+            slot=self.db.get_meta("active_scheme_slot", "A"),
+            sync_gtk4_accent=cfg.sync_gtk4_accent,
+            sync_alacritty=cfg.sync_alacritty,
+            sync_konsole=cfg.sync_konsole,
+            sync_externals_each_step=True,
+            min_step_interval_s=float(cfg.continuous_drift_step_seconds),
+            brave_min_interval_s=float(cfg.brave_drift_step_seconds),
+            min_delta=2.0,
+            pause_on_battery=True,
+            paths=self.paths,
+            cancel_check=lambda: self._theme_transition_gen != my_gen or self._stop_event.is_set(),
+            on_step=self._record_drift_step,
+            **self._external_sync_kwargs(),
+        )
+
+    async def _peek_and_prepare_next_palette(
+        self,
+        theme: dict[str, Any],
+        solar_state: SolarState,
+        now: float,
+        current_wp_id: int | None,
+    ) -> AdaptivePalette | None:
+        """Pre-pick the next wallpaper (kept for rotate_now) and return its palette."""
+        decision = select_next_wallpaper(
+            self.db,
+            theme,
+            solar_state,
+            self.config,
+            now=now,
+            rng=self.rng,
+            allow_luma_fallback=False,
+        )
+        if decision.wallpaper is None or decision.wallpaper["id"] == current_wp_id:
+            return None
+        wp = decision.wallpaper
+        file_path = await self._ensure_wallpaper_file(wp)
+        if file_path is None:
+            return None
+        feats = self._features_for_wallpaper(wp, file_path)
+        self._queued_next_decision = decision
+        self._queued_next_context = (int(theme["id"]), solar_state.phase, solar_state.is_dark)
+        return generate_palette(
+            feats,
+            is_dark=solar_state.is_dark,
+            tint_strength=self.config.tint_strength,
+        )
 
     def _resolve_previous_palette(self) -> AdaptivePalette | None:
         if self._last_applied_palette is not None:
@@ -2473,16 +2731,12 @@ class AuraDaemon:
         *,
         prev_palette: AdaptivePalette | None = None,
         animate: bool = False,
+        each_step: bool = False,
     ) -> AdaptivePalette:
         slot = self.db.get_meta("active_scheme_slot", "A")
         self._theme_transition_gen += 1
         my_gen = self._theme_transition_gen
         if animate:
-            def _on_drift_step(step_slot: str, step_pal: AdaptivePalette) -> None:
-                self._last_applied_palette = step_pal
-                self.db.set_meta("active_scheme_slot", step_slot)
-                self.db.set_meta("last_applied_is_dark", "1" if step_pal.is_dark else "0")
-
             new_slot = await apply_color_scheme_transition(
                 prev_palette,
                 palette,
@@ -2494,9 +2748,11 @@ class AuraDaemon:
                 sync_gtk4_accent=self.config.sync_gtk4_accent,
                 sync_alacritty=self.config.sync_alacritty,
                 sync_konsole=self.config.sync_konsole,
+                sync_externals_each_step=each_step,
                 paths=self.paths,
                 cancel_check=lambda: self._theme_transition_gen != my_gen or self._stop_event.is_set(),
-                on_step=_on_drift_step,
+                on_step=self._record_drift_step,
+                **self._external_sync_kwargs(),
             )
             if self._theme_transition_gen != my_gen or self._stop_event.is_set():
                 return self._last_applied_palette or palette
@@ -2510,6 +2766,7 @@ class AuraDaemon:
                 sync_alacritty=self.config.sync_alacritty,
                 sync_konsole=self.config.sync_konsole,
                 paths=self.paths,
+                **self._external_sync_kwargs(),
             )
         self._last_applied_palette = palette
         self.db.set_meta("active_scheme_slot", new_slot)
@@ -2568,7 +2825,9 @@ class AuraDaemon:
             phash=int(wp.get("phash") or 0),
         )
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
-        await self._apply_palette_for_features(feats, solar_state, wp, file_path)
+        palette = await self._apply_palette_for_features(feats, solar_state, wp, file_path)
+        if self._effective_drift_mode() == "continuous":
+            self._start_continuous_drift_to_next(palette, solar_state, int(wp["id"]))
         self.emit_state_changed()
 
     def _infer_applied_is_dark(self, current_wp: dict[str, Any] | None) -> bool | None:
@@ -2660,6 +2919,7 @@ class AuraDaemon:
         # Never show -> permanent ban + fade to the next one. The files are parked for a few
         # seconds so the applet can offer Undo, and deleted once that window closes.
         self._finalize_pending_ban()  # an earlier ban can no longer be undone
+        self._invalidate_queued_next()
         self.db.record_downvote(wp["id"], theme["id"], solar_state.phase, reason=reason)
         pending = {
             "wallpaper_id": int(wp["id"]),
@@ -2827,6 +3087,7 @@ class AuraDaemon:
         self.db.set_global_taste(global_refined)
 
     async def handle_set_theme(self, prompt_or_slug: str) -> dict[str, Any]:
+        self._invalidate_queued_next()
         theme, created_new = self.db.create_or_activate_theme(prompt_or_slug)
         llm_ready = self.llm.resolve_backend()[0] != "none"
         if theme["kind"] == "custom" and (created_new or not theme.get("queries", {}).get("day")):
@@ -2849,6 +3110,7 @@ class AuraDaemon:
         cleaned = instruction.strip()
         if not cleaned:
             return {"ok": False, "error": "Enter a steering note first.", "state": self.build_state_payload()}
+        self._invalidate_queued_next()
 
         theme = self.db.get_active_theme()
         if theme["kind"] == "favorites":
@@ -2902,6 +3164,7 @@ class AuraDaemon:
 
     async def handle_clear_steer(self, note: str = "") -> dict[str, Any]:
         """Remove one or all active steering notes for the active theme."""
+        self._invalidate_queued_next()
         theme = self.db.get_active_theme()
         if theme["kind"] == "favorites":
             return {"ok": False, "error": "Favorites has no steering notes.", "state": self.build_state_payload()}
@@ -3270,6 +3533,7 @@ class AuraDaemon:
         if mode not in ("auto", "light", "dark"):
             return {"ok": False, "error": f"Invalid solar mode: {mode}"}
         self.config.solar_mode = mode
+        self._invalidate_queued_next()
         save_config(self.config, self.paths.config_file)
         solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
         self._last_solar_phase = solar_state.phase
@@ -3294,8 +3558,23 @@ class AuraDaemon:
         if strength not in ("off", "subtle", "balanced"):
             return {"ok": False, "error": f"Invalid tint strength: {strength}"}
         self.config.tint_strength = strength
+        self._invalidate_queued_next()
         save_config(self.config, self.paths.config_file)
         await self._reapply_current_palette()
+        return {"ok": True, "state": self.build_state_payload()}
+
+    async def handle_set_drift_mode(self, mode: str) -> dict[str, Any]:
+        """Switch colour drift between off, fast (one 20s drift) and continuous (predictive)."""
+        if mode not in VALID_DRIFT_MODES:
+            return {
+                "ok": False,
+                "error": f"Invalid drift mode: {mode} (use {', '.join(VALID_DRIFT_MODES)})",
+            }
+        self.config.apply_patch({"theme_drift_mode": mode})
+        save_config(self.config, self.paths.config_file)
+        self._cancel_theme_transition()
+        await self._reapply_current_palette()
+        self.emit_state_changed()
         return {"ok": True, "state": self.build_state_payload()}
 
     def handle_set_paused(self, minutes: int) -> dict[str, Any]:
@@ -3412,8 +3691,27 @@ class AuraDaemon:
         if not isinstance(patch, dict):
             return {"ok": False, "error": "Expected JSON object"}
         old_interval = self.config.interval_minutes
+        old_sync = {
+            name: bool(getattr(self.config, name))
+            for name in (
+                "sync_gtk4_accent",
+                "sync_alacritty",
+                "sync_brave",
+                "sync_t3",
+                "sync_obsidian",
+            )
+        }
+        old_vault_dir = self._obsidian_vault_dir()
         self.config.apply_patch(patch)
         save_config(self.config, self.paths.config_file)
+        self._invalidate_queued_next()
+        turned_off = {
+            name for name, was_on in old_sync.items() if was_on and not getattr(self.config, name)
+        }
+        if turned_off:
+            # Stop any running drift first so it cannot rewrite what is being reverted.
+            self._cancel_theme_transition()
+            await self._revert_external_syncs(turned_off, old_vault_dir)
         if self.config.interval_minutes != old_interval:
             now = time.time()
             last_hist = self.db.get_last_history_entry()
@@ -3434,6 +3732,22 @@ class AuraDaemon:
         self._wake_event.set()
         self._prefetch_event.set()
         return {"ok": True, "config": self.config.to_dict(), "state": self.build_state_payload()}
+
+    async def _revert_external_syncs(self, turned_off: set[str], vault_dir: Path) -> None:
+        """Undo the files of every sync target that was just switched off."""
+        try:
+            if "sync_gtk4_accent" in turned_off:
+                remove_gtk4_accent_import(self.paths.gtk4_dir)
+            if "sync_alacritty" in turned_off:
+                clear_alacritty_theme(self.paths.alacritty_theme_file)
+            if "sync_brave" in turned_off and clear_brave_policy(self.paths.brave_policy_file):
+                await refresh_brave_policy()
+            if "sync_t3" in turned_off:
+                remove_t3_theme(self.paths.t3_themes_dir)
+            if "sync_obsidian" in turned_off:
+                remove_obsidian_snippet(vault_dir)
+        except Exception as exc:
+            LOG.warning("Reverting app theme sync failed: %s", exc)
 
     def cleanup_cache(self) -> int:
         """Enforce cache_max_mb via LRU eviction without deleting favorites or active image."""

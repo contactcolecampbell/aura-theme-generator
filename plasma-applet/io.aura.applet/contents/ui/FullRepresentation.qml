@@ -113,6 +113,11 @@ PlasmaExtras.Representation {
         if (solarIdx >= 0 && solarCombo.currentIndex !== solarIdx) {
             solarCombo.currentIndex = solarIdx;
         }
+        const driftMode = st.theme_drift_mode ? String(st.theme_drift_mode).toLowerCase() : (st.smooth_theme_transition === false ? "off" : "fast");
+        const driftIdx = ["off", "fast", "continuous"].indexOf(driftMode);
+        if (driftIdx >= 0 && driftCombo.currentIndex !== driftIdx) {
+            driftCombo.currentIndex = driftIdx;
+        }
     }
 
     Connections {
@@ -578,7 +583,7 @@ PlasmaExtras.Representation {
                 wrapMode: Text.WordWrap
             }
 
-            // Playback + appearance
+            // Playback + appearance (two rows so nothing clips inside the popup width)
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
@@ -602,6 +607,31 @@ PlasmaExtras.Representation {
                 Item { Layout.fillWidth: true }
 
                 PlasmaComponents3.Label {
+                    text: "Light/Dark"
+                    opacity: 0.7
+                }
+
+                PlasmaComponents3.ComboBox {
+                    id: solarCombo
+                    implicitWidth: Kirigami.Units.gridUnit * 6 // fixed: avoids an implicitWidth binding loop
+                    font.pointSize: rep.bodyPt
+                    model: ["Auto", "Light", "Dark"]
+                    onActivated: function(idx) {
+                        const val = ["auto", "light", "dark"][idx];
+                        const st = rep.plasmoidRoot.auraState;
+                        const cur = (st && st.solar && st.solar.mode) ? String(st.solar.mode) : "auto";
+                        if (val && val !== cur) {
+                            rep.plasmoidRoot.postApi("/api/solar", {mode: val}, false);
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Label {
                     text: "Tint"
                     opacity: 0.7
                 }
@@ -623,24 +653,25 @@ PlasmaExtras.Representation {
                 Item { implicitWidth: Kirigami.Units.largeSpacing }
 
                 PlasmaComponents3.Label {
-                    text: "Light/Dark"
+                    text: "Drift"
                     opacity: 0.7
                 }
 
                 PlasmaComponents3.ComboBox {
-                    id: solarCombo
-                    implicitWidth: Kirigami.Units.gridUnit * 6 // fixed: avoids an implicitWidth binding loop
+                    id: driftCombo
+                    implicitWidth: Kirigami.Units.gridUnit * 5 // fixed: avoids an implicitWidth binding loop
                     font.pointSize: rep.bodyPt
-                    model: ["Auto", "Light", "Dark"]
+                    model: ["Off", "20s", "15m"]
                     onActivated: function(idx) {
-                        const val = ["auto", "light", "dark"][idx];
-                        const st = rep.plasmoidRoot.auraState;
-                        const cur = (st && st.solar && st.solar.mode) ? String(st.solar.mode) : "auto";
+                        const val = ["off", "fast", "continuous"][idx];
+                        const cur = rep.plasmoidRoot.auraState ? String(rep.plasmoidRoot.auraState.theme_drift_mode || "fast") : "fast";
                         if (val && val !== cur) {
-                            rep.plasmoidRoot.postApi("/api/solar", {mode: val}, false);
+                            rep.plasmoidRoot.postApi("/api/drift", {mode: val}, false);
                         }
                     }
                 }
+
+                Item { Layout.fillWidth: true }
             }
         }
 

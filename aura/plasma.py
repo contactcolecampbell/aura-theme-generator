@@ -11,6 +11,18 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from aura.ai_image import is_on_ac_power
+from aura.app_themes import (
+    clear_alacritty_theme,
+    clear_brave_policy,
+    refresh_brave_policy,
+    remove_obsidian_snippet,
+    remove_t3_theme,
+    select_brave_seed_hex,
+    write_brave_policy,
+    write_obsidian_snippet,
+    write_t3_theme,
+)
 from aura.palette import (
     AdaptivePalette,
     ease_in_out_sine,
@@ -196,6 +208,14 @@ async def apply_color_scheme(
     sync_alacritty: bool = False,
     sync_konsole: bool = False,
     sync_externals: bool = True,
+    sync_brave: bool = False,
+    brave_seed: str = "surface",
+    refresh_brave: bool = True,
+    sync_t3: bool = False,
+    t3_transition_ms: int = 1500,
+    sync_obsidian: bool = False,
+    obsidian_vault_dir: Path | None = None,
+    obsidian_transition_ms: int = 1500,
     paths: AuraPaths | None = None,
 ) -> str:
     """Write ping-ponged AuraDynamic{slot}.colors and apply it live in KDE Plasma."""
@@ -239,6 +259,29 @@ async def apply_color_scheme(
                 write_konsole_scheme(palette, p.konsole_dir)
             except Exception as exc:
                 LOG.debug("Konsole theme sync failed: %s", exc)
+        if sync_t3:
+            try:
+                write_t3_theme(palette, p.t3_themes_dir, transition_ms=t3_transition_ms)
+            except Exception as exc:
+                LOG.debug("T3 Code theme sync failed: %s", exc)
+        if sync_obsidian:
+            try:
+                write_obsidian_snippet(
+                    palette,
+                    obsidian_vault_dir or p.obsidian_vault_dir,
+                    transition_ms=obsidian_transition_ms,
+                )
+            except Exception as exc:
+                LOG.debug("Obsidian snippet sync failed: %s", exc)
+        if sync_brave:
+            try:
+                ok, detail = write_brave_policy(palette, p.brave_policy_file, seed=brave_seed)
+                if ok and refresh_brave:
+                    await refresh_brave_policy()
+                elif not ok:
+                    LOG.debug("Brave policy sync failed: %s", detail)
+            except Exception as exc:
+                LOG.debug("Brave policy sync failed: %s", exc)
 
     return next_slot
 
@@ -263,18 +306,39 @@ async def apply_color_scheme_transition(
     sync_gtk4_accent: bool = True,
     sync_alacritty: bool = False,
     sync_konsole: bool = False,
+    sync_externals_each_step: bool = False,
+    min_step_interval_s: float | None = None,
+    min_delta: float = 1.0,
+    brave_min_interval_s: float = 45.0,
+    pause_on_battery: bool = False,
+    sync_brave: bool = False,
+    brave_seed: str = "surface",
+    sync_t3: bool = False,
+    sync_obsidian: bool = False,
+    obsidian_vault_dir: Path | None = None,
     paths: AuraPaths | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_step: Callable[[str, AdaptivePalette], None] | None = None,
 ) -> str:
-    """Slowly drift same-polarity Plasma colors in OKLCH over ~15-25s in small subtle steps."""
+    """Drift same-polarity Plasma colors in OKLCH; ~20s by default, minutes when continuous.
+
+    With ``min_step_interval_s`` set the step count follows the duration (one step per
+    interval); otherwise 6-8 steps are used. Intermediate steps only touch KDE unless
+    ``sync_externals_each_step`` is set, in which case GTK/terminal/T3/Obsidian/Brave follow
+    along too (Brave refreshes are throttled by ``brave_min_interval_s``).
+    """
     can_animate = (
         smooth
         and start_palette is not None
         and start_palette.is_dark == end_palette.is_dark
         and palette_distance(start_palette, end_palette) >= 4.0
     )
-    steps = compute_ambient_drift_steps(drift_seconds) if can_animate else 1
+    total_s = max(5.0, float(drift_seconds))
+    if can_animate and min_step_interval_s is not None:
+        steps = max(2, int(round(total_s / max(1.0, float(min_step_interval_s)))))
+    else:
+        steps = compute_ambient_drift_steps(drift_seconds) if can_animate else 1
+
     if steps <= 1:
         new_slot = await apply_color_scheme(
             end_palette,
@@ -285,6 +349,12 @@ async def apply_color_scheme_transition(
             sync_alacritty=sync_alacritty,
             sync_konsole=sync_konsole,
             sync_externals=True,
+            sync_brave=sync_brave,
+            brave_seed=brave_seed,
+            refresh_brave=sync_brave,
+            sync_t3=sync_t3,
+            sync_obsidian=sync_obsidian,
+            obsidian_vault_dir=obsidian_vault_dir,
             paths=paths,
         )
         if on_step is not None:
@@ -292,12 +362,15 @@ async def apply_color_scheme_transition(
         return new_slot
 
     assert start_palette is not None
-    total_s = max(5.0, float(drift_seconds))
     lead_s = max(0.0, float(initial_delay_s))
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     current_slot = slot
     prev_applied = start_palette
+    # Let T3/Obsidian fade between consecutive writes instead of snapping.
+    step_ms = int(max(800.0, min(30000.0, total_s / steps * 1000.0)))
+    last_brave_refresh_t = 0.0
+    last_brave_hex: str | None = None
 
     for idx in range(1, steps + 1):
         target_elapsed = lead_s + (idx / steps) * total_s
@@ -308,6 +381,12 @@ async def apply_color_scheme_transition(
             break
 
         is_final = idx == steps
+        if total_s > 60.0:
+            # Long (continuous) drifts: stay quiet on battery and while the screen is locked.
+            if pause_on_battery and not is_on_ac_power():
+                break
+            if not is_final and await is_session_locked():
+                continue
         step_palette = (
             end_palette
             if is_final
@@ -315,9 +394,22 @@ async def apply_color_scheme_transition(
                 start_palette, end_palette, ease_in_out_sine(idx / steps)
             )
         )
-        if not is_final and palette_distance(prev_applied, step_palette) < 1.0:
+        if not is_final and palette_distance(prev_applied, step_palette) < min_delta:
             continue
 
+        externals_now = True if sync_externals_each_step else is_final
+        should_refresh_brave = False
+        brave_hex = select_brave_seed_hex(step_palette, brave_seed)
+        if externals_now and sync_brave:
+            if is_final:
+                should_refresh_brave = brave_hex != last_brave_hex or last_brave_refresh_t == 0.0
+            else:
+                should_refresh_brave = (
+                    loop.time() - last_brave_refresh_t >= float(brave_min_interval_s)
+                    and brave_hex != last_brave_hex
+                )
+
+        ext_ms = step_ms if sync_externals_each_step else 1800
         current_slot = await apply_color_scheme(
             step_palette,
             dark_base=dark_base,
@@ -326,9 +418,20 @@ async def apply_color_scheme_transition(
             sync_gtk4_accent=sync_gtk4_accent,
             sync_alacritty=sync_alacritty,
             sync_konsole=sync_konsole,
-            sync_externals=is_final,
+            sync_externals=externals_now,
+            sync_brave=sync_brave,
+            brave_seed=brave_seed,
+            refresh_brave=should_refresh_brave,
+            sync_t3=sync_t3,
+            t3_transition_ms=ext_ms,
+            sync_obsidian=sync_obsidian,
+            obsidian_vault_dir=obsidian_vault_dir,
+            obsidian_transition_ms=ext_ms,
             paths=paths,
         )
+        if should_refresh_brave:
+            last_brave_refresh_t = loop.time()
+            last_brave_hex = brave_hex
         prev_applied = step_palette
         if on_step is not None:
             on_step(current_slot, step_palette)
@@ -336,10 +439,29 @@ async def apply_color_scheme_transition(
     return current_slot
 
 
+async def _remove_external_themes(p: AuraPaths) -> None:
+    """Undo Aura's Brave, Obsidian, Alacritty and T3 Code theming (each step independent)."""
+    try:
+        if clear_brave_policy(p.brave_policy_file):
+            await refresh_brave_policy()
+    except Exception as exc:
+        LOG.debug("Brave policy cleanup failed: %s", exc)
+    for label, cleanup in (
+        ("Obsidian", lambda: remove_obsidian_snippet(p.obsidian_vault_dir)),
+        ("Alacritty", lambda: clear_alacritty_theme(p.alacritty_theme_file)),
+        ("T3 Code", lambda: remove_t3_theme(p.t3_themes_dir)),
+    ):
+        try:
+            cleanup()
+        except Exception as exc:
+            LOG.debug("%s theme cleanup failed: %s", label, exc)
+
+
 async def restore_original_desktop(paths: AuraPaths | None = None) -> dict[str, Any]:
     """Restore original Plasma color scheme and wallpaper captured on first Aura run."""
     p = paths or get_paths()
     remove_gtk4_accent_import(p.gtk4_dir)
+    await _remove_external_themes(p)
 
     if not p.original_snapshot_path.exists():
         await _run_cmd(["plasma-apply-colorscheme", "BreezeDark"])

@@ -51,6 +51,35 @@ def _overnight_line(night: dict[str, Any]) -> str:
     return line
 
 
+# `aura sync <target> on|off` -> config flag.
+SYNC_TARGETS = {
+    "brave": "sync_brave",
+    "t3": "sync_t3",
+    "obsidian": "sync_obsidian",
+    "alacritty": "sync_alacritty",
+    "konsole": "sync_konsole",
+    "gtk4": "sync_gtk4_accent",
+}
+
+
+def _synced_apps_line(state: dict[str, Any]) -> str:
+    """Names of the apps Aura currently themes (from the state payload)."""
+    apps: list[str] = []
+    if state.get("sync_gtk4_accent"):
+        apps.append("GTK4")
+    if state.get("sync_konsole"):
+        apps.append("Konsole")
+    if state.get("sync_alacritty"):
+        apps.append("Alacritty")
+    if state.get("sync_brave"):
+        apps.append(f"Brave ({state.get('brave_theme_seed', 'surface')})")
+    if state.get("sync_t3"):
+        apps.append("T3")
+    if state.get("sync_obsidian"):
+        apps.append("Obsidian")
+    return ", ".join(apps) if apps else "none"
+
+
 def _to_snake(name: str) -> str:
     out = []
     for idx, ch in enumerate(name):
@@ -84,6 +113,7 @@ def _print_status(state: dict[str, Any]) -> None:
         f"Tint:      {state.get('tint_strength')} | Next fade: {_fmt_time(float(state.get('next_rotation_at') or 0))}"
         f" | Status: {'Paused' if paused else 'Active'}"
     )
+    print(f"Drift:     {state.get('theme_drift_mode', 'fast')} | Synced: {_synced_apps_line(state)}")
     llm_st = state.get("llm") or {}
     ai_on = state.get("ai_wallpapers_enabled")
     if ai_on is None:
@@ -135,6 +165,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     tint_p = sub.add_parser("tint", help="Set subtle palette tint strength")
     tint_p.add_argument("strength", choices=["off", "subtle", "balanced"])
+
+    drift_p = sub.add_parser(
+        "drift",
+        help="Set colour drift: off, fast (~20s per wallpaper) or continuous (predictive, until next rotation)",
+    )
+    drift_p.add_argument("mode", choices=["off", "fast", "continuous"])
+
+    sync_p = sub.add_parser("sync", help="Turn per-app theme syncing on or off")
+    sync_p.add_argument("target", choices=list(SYNC_TARGETS))
+    sync_p.add_argument("state", choices=["on", "off"])
+    sync_p.add_argument(
+        "--seed",
+        choices=["surface", "accent"],
+        help="Colour Brave's theme follows (brave only): window surface or accent",
+    )
 
     pause_p = sub.add_parser("pause", help="Pause rotation (minutes, or omit to pause indefinitely)")
     pause_p.add_argument("minutes", nargs="?", type=int, default=-1)
@@ -220,6 +265,16 @@ def main(argv: list[str] | None = None) -> int:
             res = await _call_daemon("set_solar_mode", args.mode)
         elif args.cmd == "tint":
             res = await _call_daemon("set_tint_strength", args.strength)
+        elif args.cmd == "drift":
+            res = await _call_daemon("set_drift_mode", args.mode)
+        elif args.cmd == "sync":
+            if args.seed and args.target != "brave":
+                print("--seed only applies to the brave target", file=sys.stderr)
+                return 2
+            sync_patch: dict[str, Any] = {SYNC_TARGETS[args.target]: args.state == "on"}
+            if args.seed:
+                sync_patch["brave_theme_seed"] = args.seed
+            res = await _call_daemon("update_config", json.dumps(sync_patch))
         elif args.cmd == "pause":
             res = await _call_daemon("set_paused", int(args.minutes))
         elif args.cmd == "resume":

@@ -31,6 +31,11 @@ class AuraPaths:
     plasma_wallpapers_dir: Path
     assets_dir: Path
 
+    # External apps Aura themes; never created by ensure_dirs (they belong to those apps).
+    brave_policy_file: Path
+    t3_themes_dir: Path
+    obsidian_vault_dir: Path
+
 
 def get_paths() -> AuraPaths:
     """Resolve Aura paths using XDG defaults and AURA_* overrides."""
@@ -51,6 +56,17 @@ def get_paths() -> AuraPaths:
         os.environ.get("AURA_PLASMA_WALLPAPERS_DIR") or (xdg_data / "plasma" / "wallpapers")
     )
     assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    brave_policy_file = Path(
+        os.environ.get("AURA_BRAVE_POLICY_FILE")
+        or "/etc/brave/policies/managed/aura-theme.json"
+    )
+    t3_themes_dir = Path(
+        os.environ.get("AURA_T3_THEMES_DIR") or (home / ".t3" / "userdata" / "themes")
+    )
+    obsidian_vault_dir = Path(
+        os.environ.get("AURA_OBSIDIAN_VAULT_DIR")
+        or (home / "Documents" / "Obsidian Vault" / "Cole Campbell")
+    )
 
     return AuraPaths(
         config_dir=config_dir,
@@ -69,6 +85,9 @@ def get_paths() -> AuraPaths:
         konsole_dir=konsole_dir,
         plasma_wallpapers_dir=plasma_wallpapers_dir,
         assets_dir=assets_dir,
+        brave_policy_file=brave_policy_file,
+        t3_themes_dir=t3_themes_dir,
+        obsidian_vault_dir=obsidian_vault_dir,
     )
 
 

@@ -22,6 +22,9 @@ KCM.SimpleKCM {
     property string saveError: ""
     readonly property var providerIds: ["gemini", "anthropic", "openai", "ollama", "auto"]
     readonly property var imaginationIds: ["never", "sometimes", "often"]
+    readonly property var driftModeIds: ["off", "fast", "continuous"]
+    readonly property var braveSeedIds: ["surface", "accent"]
+    property var auraStateMeta: ({}) // /api/state extras (e.g. brave_policy); not part of currentSettings()
     property var imageStatus: ({}) // local generator status from aurad
     property string localModelKey: "z-image-turbo"
     // "1:00 AM" or "01:00", as the locale writes the hours of the day.
@@ -58,14 +61,20 @@ KCM.SimpleKCM {
 
     function currentSettings() {
         const dirs = localDirsField.text.split(",").map(s => s.trim()).filter(s => s.length > 0);
+        const driftMode = driftModeIds[driftModeCombo.currentIndex] || "fast";
         return {
             interval_minutes: typedValue(intervalSpin),
             fade_duration_ms: typedValue(fadeSpin),
             local_wallpaper_dirs: dirs.length > 0 ? dirs : ["~/Pictures/Wallpapers"],
-            smooth_theme_transition: smoothThemeCheck.checked,
+            theme_drift_mode: driftMode,
+            smooth_theme_transition: driftMode !== "off",
             sync_gtk4_accent: gtk4Check.checked,
             sync_konsole: konsoleCheck.checked,
             sync_alacritty: alacrittyCheck.checked,
+            sync_brave: braveCheck.checked,
+            brave_theme_seed: braveSeedIds[braveSeedCombo.currentIndex] || "surface",
+            sync_t3: t3Check.checked,
+            sync_obsidian: obsidianCheck.checked,
             llm_provider: providerIds[providerCombo.currentIndex] || "gemini",
             ollama_enabled: ollamaCheck.checked,
             vision_vetting_enabled: visionCheck.checked,
@@ -100,10 +109,15 @@ KCM.SimpleKCM {
             fadeSpin.value = Number(cfg.fade_duration_ms);
         }
         localDirsField.text = (cfg.local_wallpaper_dirs || []).join(", ");
-        smoothThemeCheck.checked = cfg.smooth_theme_transition !== false;
+        const mode = String(cfg.theme_drift_mode || (cfg.smooth_theme_transition === false ? "off" : "fast")).toLowerCase();
+        driftModeCombo.currentIndex = Math.max(0, driftModeIds.indexOf(mode));
         gtk4Check.checked = cfg.sync_gtk4_accent !== false;
         konsoleCheck.checked = !!cfg.sync_konsole;
         alacrittyCheck.checked = !!cfg.sync_alacritty;
+        braveCheck.checked = !!cfg.sync_brave;
+        braveSeedCombo.currentIndex = Math.max(0, braveSeedIds.indexOf(String(cfg.brave_theme_seed || "surface").toLowerCase()));
+        t3Check.checked = !!cfg.sync_t3;
+        obsidianCheck.checked = !!cfg.sync_obsidian;
         const idx = providerIds.indexOf(String(cfg.llm_provider || "gemini").toLowerCase());
         providerCombo.currentIndex = Math.max(0, idx);
         ollamaCheck.checked = cfg.ollama_enabled !== false;
@@ -143,6 +157,20 @@ KCM.SimpleKCM {
             }
         };
         status.send();
+
+        const meta = new XMLHttpRequest();
+        meta.open("GET", apiBase + "/api/state");
+        meta.onreadystatechange = function() {
+            if (meta.readyState !== XMLHttpRequest.DONE || meta.status !== 200) {
+                return;
+            }
+            try {
+                page.auraStateMeta = JSON.parse(meta.responseText) || {};
+            } catch (e) {
+                page.auraStateMeta = {};
+            }
+        };
+        meta.send();
     }
 
     // Plasma's configure dialog calls this on Apply / OK. The page counts as saved at once; if aurad
@@ -250,10 +278,20 @@ KCM.SimpleKCM {
             Kirigami.FormData.label: "Desktop colors"
         }
 
-        QQC2.CheckBox {
-            id: smoothThemeCheck
+        QQC2.ComboBox {
+            id: driftModeCombo
             Kirigami.FormData.label: "Transitions:"
-            text: "Drift colors gradually after each change"
+            model: ["Snap immediately", "Gentle drift (20s)", "Continuous gradient (15m)"]
+            currentIndex: 1
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: "Continuous mode drifts toward the next wallpaper across the interval while plugged in, "
+                  + "and falls back to 20s on battery."
         }
 
         QQC2.CheckBox {
@@ -270,6 +308,45 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: alacrittyCheck
             text: "Alacritty"
+        }
+
+        QQC2.CheckBox {
+            id: t3Check
+            text: "T3 Code"
+        }
+
+        QQC2.CheckBox {
+            id: obsidianCheck
+            text: "Obsidian"
+        }
+
+        QQC2.CheckBox {
+            id: braveCheck
+            text: "Brave Browser (managed policy)"
+        }
+
+        QQC2.ComboBox {
+            id: braveSeedCombo
+            Kirigami.FormData.label: "Brave color:"
+            enabled: braveCheck.checked
+            model: ["Subtle surface (calm)", "Wallpaper accent"]
+        }
+
+        QQC2.Label {
+            visible: braveCheck.checked
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: {
+                const policy = page.auraStateMeta.brave_policy || {};
+                if (policy.writable === false) {
+                    return "/etc/brave/policies/managed/aura-theme.json is not writable, so Brave cannot be recolored "
+                           + "until that file or folder is made writable for Aura.";
+                }
+                return "To compare with Brave's built-in theme, turn this off and choose QT or GTK in "
+                       + "Brave's Appearance settings.";
+            }
         }
 
         Kirigami.Separator {

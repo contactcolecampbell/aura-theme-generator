@@ -11,6 +11,11 @@ from aura.paths import ensure_dirs, get_paths
 
 VALID_TINT_STRENGTHS = ("off", "subtle", "balanced")
 VALID_SOLAR_MODES = ("auto", "light", "dark")
+# "off": no colour drift; "fast": one ~20s drift to each new wallpaper; "continuous": after that
+# drift, keep easing toward the predicted next wallpaper's palette until the next rotation.
+VALID_DRIFT_MODES = ("off", "fast", "continuous")
+VALID_BRAVE_SEEDS = ("surface", "accent")
+DEFAULT_OBSIDIAN_VAULT_PATH = "/home/cole/Documents/Obsidian Vault/Cole Campbell"
 # How often an AI wallpaper gets one grounded imaginative touch (see aura/art_director.py).
 VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
 # Keys of aura.ai_image.LOCAL_MODELS (kept here so the config does not import the generators).
@@ -26,6 +31,9 @@ class AuraConfig:
     fade_duration_ms: int = 1800
     smooth_theme_transition: bool = True
     theme_drift_seconds: int = 20
+    theme_drift_mode: str = "fast"
+    continuous_drift_step_seconds: int = 20
+    brave_drift_step_seconds: int = 45
     tint_strength: str = "subtle"
     solar_mode: str = "auto"
     fallback_lat: float = 43.65
@@ -36,6 +44,12 @@ class AuraConfig:
     sync_gtk4_accent: bool = True
     sync_alacritty: bool = False
     sync_konsole: bool = False
+    sync_brave: bool = False
+    brave_theme_seed: str = "surface"
+    sync_t3: bool = False
+    t3_fallback_theme: str = "omarchy"
+    sync_obsidian: bool = False
+    obsidian_vault_path: str = DEFAULT_OBSIDIAN_VAULT_PATH
     ollama_enabled: bool = True
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3.5:9b"
@@ -144,6 +158,22 @@ class AuraConfig:
         self.fade_duration_ms = max(100, min(10000, int(self.fade_duration_ms)))
         self.smooth_theme_transition = bool(self.smooth_theme_transition)
         self.theme_drift_seconds = max(5, min(60, int(self.theme_drift_seconds)))
+        self.theme_drift_mode = str(self.theme_drift_mode or "").strip().lower()
+        if self.theme_drift_mode not in VALID_DRIFT_MODES:
+            self.theme_drift_mode = "fast"
+        self.smooth_theme_transition = self.theme_drift_mode != "off"
+        self.continuous_drift_step_seconds = max(10, min(120, int(self.continuous_drift_step_seconds)))
+        self.brave_drift_step_seconds = max(15, min(180, int(self.brave_drift_step_seconds)))
+        self.sync_brave = bool(self.sync_brave)
+        self.brave_theme_seed = str(self.brave_theme_seed or "").strip().lower()
+        if self.brave_theme_seed not in VALID_BRAVE_SEEDS:
+            self.brave_theme_seed = "surface"
+        self.sync_t3 = bool(self.sync_t3)
+        self.t3_fallback_theme = str(self.t3_fallback_theme or "").strip() or "omarchy"
+        self.sync_obsidian = bool(self.sync_obsidian)
+        self.obsidian_vault_path = (
+            str(self.obsidian_vault_path or "").strip() or DEFAULT_OBSIDIAN_VAULT_PATH
+        )
         self.prefetch_target = max(1, min(25, int(self.prefetch_target)))
         self.cache_max_mb = max(50, min(20480, int(self.cache_max_mb)))
         self.replay_p_max = max(0.0, min(0.8, float(self.replay_p_max)))
@@ -165,6 +195,12 @@ class AuraConfig:
     def apply_patch(self, patch: dict[str, Any]) -> AuraConfig:
         """Apply a partial dictionary update onto known config fields."""
         valid_fields = {f.name: f for f in fields(self)}
+        if "theme_drift_mode" not in patch and "smooth_theme_transition" in patch:
+            # Legacy toggle: map it onto the drift mode so the two never disagree.
+            if not patch["smooth_theme_transition"]:
+                self.theme_drift_mode = "off"
+            elif self.theme_drift_mode == "off":
+                self.theme_drift_mode = "fast"
         for key, value in patch.items():
             if key not in valid_fields:
                 continue
@@ -179,6 +215,14 @@ class AuraConfig:
                 setattr(self, key, [str(item) for item in value])
             elif isinstance(current, str):
                 setattr(self, key, str(value))
+        if "theme_drift_mode" in patch:
+            self.theme_drift_mode = str(self.theme_drift_mode or "").strip().lower()
+            if self.theme_drift_mode not in VALID_DRIFT_MODES:
+                self.theme_drift_mode = "fast"
+            self.smooth_theme_transition = self.theme_drift_mode != "off"
+        elif "smooth_theme_transition" in patch:
+            # smooth_theme_transition was already assigned above; the mode set earlier wins.
+            self.smooth_theme_transition = self.theme_drift_mode != "off"
         return self.normalize()
 
 
