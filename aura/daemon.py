@@ -28,6 +28,7 @@ from aura.ai_image import (
     DEFAULT_LOCAL_MODEL,
     HEAVY_LOCAL_MODELS,
     LOCAL_MODELS,
+    _cooling_down,
     build_wallpaper_prompt,
     free_ram_gb,
     generate_ai_wallpaper_detailed,
@@ -48,6 +49,7 @@ from aura.art_director import (
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
+from aura.theme_card import card_inputs, write_theme_card
 from aura.imaging import ImageFeatures, analyze_image, features_from_dict
 from aura.intelligence import (
     apply_steer_deterministic,
@@ -305,6 +307,8 @@ class AuraDaemon:
         self._ai_lock = asyncio.Lock()
         # Failed or rejected AI draws in a row; each one doubles the wait before the next (_ai_gap).
         self._ai_fail_streak = 0
+        # One theme-card rewrite at a time per theme (aura/theme_card.py).
+        self._card_locks: dict[int, asyncio.Lock] = {}
 
         self._next_rotation_at: float = time.time() + self.config.interval_minutes * 60.0
         self._last_solar_phase: str | None = None
@@ -390,6 +394,8 @@ class AuraDaemon:
                 "name": active_theme["name"],
                 "kind": active_theme["kind"],
                 "prompt": active_theme["prompt"],
+                "description": active_theme.get("description") or "",
+                "description_source": active_theme.get("description_source") or "",
                 "steering_notes": list(active_taste.get("steering_notes") or []),
             },
             "themes": [
@@ -399,6 +405,8 @@ class AuraDaemon:
                     "name": t["name"],
                     "kind": t["kind"],
                     "prompt": t["prompt"],
+                    "description": t.get("description") or "",
+                    "description_source": t.get("description_source") or "",
                     "is_active": t["is_active"],
                 }
                 for t in self.db.list_themes()
@@ -502,6 +510,18 @@ class AuraDaemon:
             data = await request.json()
             return web.json_response(
                 await self.handle_set_theme(str(data.get("prompt", "")))
+            )
+
+        async def handle_edit_theme_http(request: web.Request) -> web.Response:
+            data = await request.json()
+            name = data.get("name")
+            description = data.get("description")
+            return web.json_response(
+                await self.handle_edit_theme(
+                    str(data.get("slug", "")),
+                    name=None if name is None else str(name),
+                    description=None if description is None else str(description),
+                )
             )
 
         async def handle_steer_http(request: web.Request) -> web.Response:
@@ -667,6 +687,7 @@ class AuraDaemon:
         app.router.add_get("/api/hidden", handle_hidden_get)
         app.router.add_post("/api/unhide", handle_unhide_http)
         app.router.add_post("/api/theme", handle_theme_http)
+        app.router.add_post("/api/theme/edit", handle_edit_theme_http)
         app.router.add_post("/api/steer", handle_steer_http)
         app.router.add_post("/api/clear_steer", handle_clear_steer_http)
         app.router.add_post("/api/delete_theme", handle_delete_theme_http)
@@ -747,6 +768,7 @@ class AuraDaemon:
             and not (active_theme.get("queries") or {}).get("day")
         ):
             self._spawn_bg(self._async_expand_theme(active_theme["id"]))
+        self._spawn_bg(self._backfill_theme_cards())
         self._prefetch_event.set()
         LOG.info(
             "aurad started on %dx%d | solar=%s (%s) | theme=%s",
@@ -1146,6 +1168,15 @@ class AuraDaemon:
         row, up to 15 minutes."""
         return min(900.0, 30.0 * (2 ** min(self._ai_fail_streak, 5)))
 
+    def _only_local_can_draw(self) -> bool:
+        """Every cloud image generator is unset or resting after a quota (_ai_cooldowns)."""
+        cloud = {
+            "gemini": self.llm._get_key("gemini"),
+            "openai": self.llm._get_key("openai"),
+            "cloudflare": self._cloudflare_token(),
+        }
+        return all(not key or _cooling_down(self._ai_cooldowns, name) for name, key in cloud.items())
+
     def _ai_context(self, theme: dict[str, Any]) -> dict[str, Any]:
         """Taste and scoring inputs for drawing an AI wallpaper for `theme`."""
         discover = theme["kind"] == "discover"
@@ -1196,6 +1227,16 @@ class AuraDaemon:
             return False
         if self._ai_lock.locked() or time.time() - self._last_ai_gen_at < self._ai_gap():
             return True
+        if self._only_local_can_draw():
+            # Don't write a scene (an LLM call) for a model that can't draw now, and don't count it
+            # as a failure: look again after the gap.
+            if not cfg.local_ai_enabled or not is_on_ac_power():
+                return False
+            busy = await local_idle_reason(local_model_ram_gb(DEFAULT_LOCAL_MODEL))
+            if busy:
+                LOG.debug("AI top-up waits for the local model: %s", busy)
+                self._last_ai_gen_at = time.time()
+                return True
         async with self._ai_lock:
             ctx = self._ai_context(theme)
             item = await self._generate_and_stage_ai_wallpaper(
@@ -2789,6 +2830,8 @@ class AuraDaemon:
                 self._spawn_bg(self._async_expand_theme(theme["id"]))
         elif theme["kind"] == "discover" and llm_ready and self.session is not None:
             self._spawn_bg(self._async_expand_discover(theme["id"]))
+        if created_new:
+            self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=False))
 
         self.emit_state_changed()
         self._prefetch_event.set()
@@ -2845,6 +2888,7 @@ class AuraDaemon:
                 queries = fallback_queries
 
         self.db.update_theme_queries(theme["id"], queries)
+        self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
         self.emit_state_changed()
         self._prefetch_event.set()
         res = await self.rotate_now(skipped_early=False)
@@ -2873,6 +2917,7 @@ class AuraDaemon:
             self.db.update_theme_queries(theme["id"], queries)
             if llm_ready and self.session is not None:
                 self._spawn_bg(self._async_expand_theme(theme["id"]))
+            self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
 
         self.db.clear_theme_queue(theme["id"])
         self.db.reset_search_page(theme["id"])
@@ -3038,6 +3083,9 @@ class AuraDaemon:
             }
             self.db.update_theme_queries(theme["id"], new_queries)
             theme = self.db.get_theme(theme["id"]) or theme
+            if theme["kind"] == "custom" and (curated["action"] != "none" or curated.get("reset_filters")):
+                # The chat changed the theme's direction: rewrite its brief and description.
+                self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
 
         picks: list[dict[str, Any]] = []
         if curated["action"] in ("refresh_picks", "broaden_search"):
@@ -3111,6 +3159,70 @@ class AuraDaemon:
             "messages": self.db.get_chat_messages(theme["id"], limit=30),
             "state": self.build_state_payload(),
         }
+
+    async def handle_edit_theme(
+        self, slug: str, *, name: str | None = None, description: str | None = None
+    ) -> dict[str, Any]:
+        """Rename a custom theme and/or set its description. An empty description hands it back to
+        the AI; a written one is kept and counts as direction for the theme's brief."""
+        theme = self.db.get_theme(slug.strip()) if slug.strip() else None
+        if theme is None or theme["kind"] != "custom":
+            return {"ok": False, "error": "Only your own themes can be renamed or described.",
+                    "state": self.build_state_payload()}
+        if name is not None and " ".join(name.split()) != theme["name"]:
+            error = self.db.rename_theme(theme["id"], name)
+            if error:
+                return {"ok": False, "error": error, "state": self.build_state_payload()}
+        if description is not None:
+            text = " ".join(description.split())
+            current = theme.get("description") or ""
+            if text != current:  # unchanged (even an AI-written one) stays as it is
+                # Written: theirs from now on. Emptied: the AI writes a fresh one.
+                self.db.set_theme_description(theme["id"], text, "user" if text else "")
+                self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
+        self.emit_state_changed()
+        return {"ok": True, "state": self.build_state_payload()}
+
+    async def _refresh_theme_card(self, theme_id: int, *, rewrite_brief: bool) -> bool:
+        """Rewrite a custom theme's brief (from its chat) and, unless the user wrote it, its
+        description (aura/theme_card.py). False when no model answered."""
+        if self.session is None:
+            return False
+        lock = self._card_locks.setdefault(int(theme_id), asyncio.Lock())
+        async with lock:
+            theme = self.db.get_theme(int(theme_id))
+            if theme is None or theme["kind"] != "custom":
+                return False
+            inputs = card_inputs(theme, self.db.get_chat_messages(theme["id"], limit=40))
+            try:
+                card = await write_theme_card(self.llm, self.session, inputs, rewrite_brief=rewrite_brief)
+            except Exception as exc:  # noqa: BLE001 - a card is never worth failing a request over
+                LOG.warning("Theme card for %s not written: %s", theme["name"], exc)
+                return False
+            if card is None:
+                return False
+            if rewrite_brief and card["brief"] and card["brief"] != theme["prompt"]:
+                LOG.info("Theme %s now shows: %s (was: %s)", theme["name"], card["brief"], theme["prompt"])
+                self.db.set_theme_prompt(theme["id"], card["brief"])
+            fresh = self.db.get_theme(theme["id"]) or theme
+            if fresh.get("description_source") != "user" and card["description"]:
+                self.db.set_theme_description(theme["id"], card["description"], "ai")
+            self.emit_state_changed()
+            return True
+
+    async def _backfill_theme_cards(self) -> None:
+        """Write a card for each custom theme that has no description yet (themes made before
+        cards existed): the brief from its chat and notes when it has any."""
+        await asyncio.sleep(20.0)  # let startup's own LLM calls go first
+        for theme in self.db.list_themes():
+            if self._stop_event.is_set():
+                return
+            if theme["kind"] != "custom" or theme.get("description_source"):
+                continue
+            has_direction = bool((theme.get("taste_profile") or {}).get("steering_notes")) or bool(
+                self.db.get_chat_messages(theme["id"], limit=1)
+            )
+            await self._refresh_theme_card(theme["id"], rewrite_brief=has_direction)
 
     async def _async_expand_theme(self, theme_id: int) -> None:
         if self.session is None:

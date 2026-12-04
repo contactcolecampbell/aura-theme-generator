@@ -104,6 +104,31 @@ class TestAiBuffer(unittest.TestCase):
             self._run(daemon, quota_call, lambda: daemon._top_up_ai(theme, "day", want=4, target_is_dark=False))
             self.assertGreater(daemon._ai_backoff_until, time.time())  # cloud only: pause everything
 
+    def test_waits_for_a_busy_computer_without_writing_a_scene(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            daemon.config.local_ai_enabled = True
+            theme = daemon.db.get_active_theme()
+            gen = _FakeGenerator()
+            daemon._ai_cooldowns = {name: time.time() + 1800 for name in ("gemini", "openai", "cloudflare")}
+            with patch.object(daemon, "_cloudflare_token", return_value="cf-token"), \
+                    patch("aura.daemon.is_on_ac_power", return_value=True), \
+                    patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value="the GPU is busy")):
+                more = self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4, target_is_dark=False))
+            self.assertTrue(more)
+            self.assertEqual(gen.calls, [])
+            self.assertEqual(daemon._ai_fail_streak, 0)  # busy is not a failure
+            with patch.object(daemon, "_cloudflare_token", return_value="cf-token"), \
+                    patch("aura.daemon.is_on_ac_power", return_value=False):
+                daemon._last_ai_gen_at = 0.0
+                self.assertFalse(self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4)))
+            # A cloud generator that is not resting still gets its turn whatever the computer is doing.
+            daemon._ai_cooldowns = {}
+            daemon._last_ai_gen_at = 0.0
+            with patch("aura.daemon.local_idle_reason", new=AsyncMock(return_value="the GPU is busy")):
+                self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4, target_is_dark=False))
+            self.assertEqual(len(gen.calls), 1)
+
     def test_one_draw_at_a_time_and_nothing_when_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
             daemon = self._daemon()

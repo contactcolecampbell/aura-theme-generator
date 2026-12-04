@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from aura.paths import ensure_dirs, get_paths
+from aura.theme_card import clean_name
 
 MASK64 = (1 << 64) - 1
 SIGN64 = 1 << 63
@@ -184,6 +185,14 @@ class AuraDB:
         if "scope" not in columns:
             self.conn.execute(
                 "ALTER TABLE feedback_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'"
+            )
+        # A theme's description for the user, and who wrote it: 'ai', 'user' or '' (none yet).
+        theme_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(themes)")}
+        if "description" not in theme_columns:
+            self.conn.execute("ALTER TABLE themes ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+        if "description_source" not in theme_columns:
+            self.conn.execute(
+                "ALTER TABLE themes ADD COLUMN description_source TEXT NOT NULL DEFAULT ''"
             )
         # The scene an AI wallpaper was generated from (added with the art director).
         wp_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(wallpapers)")}
@@ -413,9 +422,7 @@ class AuraDB:
             slug = f"{base_slug[:42]}-{suffix}"
             suffix += 1
 
-        display_name = cleaned if len(cleaned) <= 32 else cleaned[:29].rstrip() + "..."
-        if cleaned == cleaned.lower():
-            display_name = display_name.title()
+        display_name = clean_name(cleaned)  # the name is a label; the brief starts from it
 
         with self.conn:
             self.conn.execute("UPDATE themes SET is_active = 0")
@@ -453,6 +460,40 @@ class AuraDB:
                 (ts, theme["id"]),
             )
         return self.get_theme(theme["id"])
+
+    def rename_theme(self, theme_id: int, name: str) -> str:
+        """Rename a custom theme; the slug stays, so nothing else changes. Returns an error, or ''."""
+        theme = self.get_theme(int(theme_id))
+        if theme is None or theme["kind"] != "custom":
+            return "Only your own themes can be renamed."
+        cleaned = clean_name(name)
+        if not cleaned:
+            return "Enter a name first."
+        clash = self.get_theme(cleaned)
+        if clash is not None and clash["id"] != theme["id"]:
+            return f"There is already a theme called {clash['name']}."
+        with self.conn:
+            self.conn.execute(
+                "UPDATE themes SET name = ?, updated_at = ? WHERE id = ?",
+                (cleaned, time.time(), theme["id"]),
+            )
+        return ""
+
+    def set_theme_description(self, theme_id: int, description: str, source: str) -> None:
+        """source: 'user' (kept until they clear it), 'ai', or '' (none; the AI writes one)."""
+        text = " ".join(str(description or "").split())[:240]
+        with self.conn:
+            self.conn.execute(
+                "UPDATE themes SET description = ?, description_source = ? WHERE id = ?",
+                (text, source if text else "", int(theme_id)),
+            )
+
+    def set_theme_prompt(self, theme_id: int, prompt: str) -> None:
+        """Replace a theme's brief (what it shows), written from its chat (aura/theme_card.py)."""
+        text = " ".join(str(prompt or "").split())[:140]
+        if text:
+            with self.conn:
+                self.conn.execute("UPDATE themes SET prompt = ? WHERE id = ?", (text, int(theme_id)))
 
     def update_theme_queries(
         self, theme_id: int, queries: dict[str, Any], *, now: float | None = None
