@@ -26,7 +26,7 @@ IMAGINATION_ODDS = {"never": 0.0, "sometimes": 0.33, "often": 0.66}
 # Share of those touches that are a flying thing. Cole, 2026-12-03: drones had become a habit and
 # "stand out too much ... especially at night"; flying things should blend into the scene. Left to
 # the model, they were in nearly every touch or in none, so the code decides, and only from the
-# FLYING_TOUCHES below.
+# TOUCH_FLYING below.
 FLYING_SHARE = 0.25
 
 HOUSE_RULES = """\
@@ -71,76 +71,56 @@ rare but real natural effect (bioluminescence, aurora). Touches the user loved: 
 half-buried in an alpine snowfield with ski tracks curving past it; thousands of paper sky \
 lanterns rising from a snowbound village under an aurora; a giant glass snow globe holding a \
 tiny Christmas market, standing in a moonlit meadow; a weathered derelict hull half-buried in \
-desert dunes with a camel caravan crossing its shadow. Keep it subtle enough that the photo \
-still reads as real.\
+desert dunes with a camel caravan crossing its shadow. It shares the place's age and weather \
+(worn, weathered, dusted with the same snow, rain or haze), never clean or brand-new against a \
+rough scene. Keep it subtle enough that the photo still reads as real.\
 """
 
 
 
-@dataclass(frozen=True)
-class FlyingTouch:
-    """A flying thing an imaginative touch can be, with what to tell the art director."""
-
-    weight: float  # how often it is picked among the touches that suit the light
-    light: str  # instruction for dawn and day; "" = never by day
-    dark: str  # instruction for dusk and night; "" = never at night
-
-
-# Cole's verdicts on 16 test renders (2026-12-04, `model-bakeoff-2026-12-03/flying-test/`): floating
-# lanterns "great", hot-air balloons "good", lanterns on strings good but should "blend in a bit
-# better", an airship "could be cool if used sparingly in appropriate context", a hot-air balloon
-# over a narrow street out of place; kites and a glider "horrible", tethered aerostats "very
-# weird". Air-cars and other futuristic craft drew badly in 10 renders before that (craft-test/).
-# What each looks like lives here, not in rule 7: described in the rules, the art director added
-# flying things to scenes that had not asked for any.
-_LANTERNS_DARK = (
-    "a few small round paper lanterns drifting at roof height instead, glowing as softly as the "
-    "scene's own lights"
+# Cole's verdicts. On 16 test renders (2026-12-04, `model-bakeoff-2026-12-03/flying-test/`):
+# floating lanterns "great", an airship "could be cool if used sparingly in appropriate context";
+# kites and a glider "horrible", tethered aerostats "very weird". On 13 renders the art director
+# wrote (`flying-live/`): the Japanese street lanterns "great"; hot-air balloons and lantern
+# balloons in the Alps "very out of place. Too perfect against a very rough and weathering
+# atmosphere"; the alpine airships "great, but again slightly out of place". So: lanterns only
+# in town streets, a weathered airship veiled by the weather in the mountains and open country, both
+# after dark (by day the airship looked pasted on), no balloons. Given both and asked to pick by
+# place, the art director drew lanterns at alpine huts and airships "at roof height" in narrow
+# alleys, so the code picks one from the theme and the scene is composed for it.
+# Air-cars and other futuristic craft drew badly before that (craft-test/). What each looks like
+# lives here, not in rule 7: described in the rules, the art director added flying things to
+# scenes that had not asked.
+_LANTERNS = (
+    "a few small round paper lanterns drifting on their own at roof height, glowing as warm and "
+    "soft as the scene's own lanterns and windows, some near and some far"
 )
-_LANTERNS_LIGHT = (
-    "a few small paper lantern balloons on thin tethers instead, in muted colors taken from the scene"
+_AIRSHIP = (
+    "one slender airship far off and small, high in the sky, its weathered, patched envelope half "
+    "veiled by low cloud, blowing snow or haze, lit only by the scene's own light and a row of small "
+    "warm windows along its gondola, as worn as everything around it"
 )
-FLYING_TOUCHES: dict[str, FlyingTouch] = {
-    "lanterns": FlyingTouch(
-        weight=0.55,
-        light=(
-            "This time the touch is a few small paper lantern balloons floating on thin tethers where "
-            "people would hang them for a festival (along a path, over a square, beside a terrace). Keep "
-            "them few and small, in muted colors taken from the scene itself (cream, faded red, soft "
-            "amber), some partly in shade or haze, so they read as part of the place, not added to it."
-        ),
-        dark=(
-            "This time the touch is floating lanterns: a few small round paper lanterns drifting on their "
-            "own above the scene (at roof height in a street; over water, snow or a valley in open "
-            "country), some near and some far, glowing as warm and soft as the scene's own lanterns and "
-            "windows."
-        ),
+TOUCH_FLYING = {
+    "lanterns": (
+        f"This time the touch is floating lanterns: {_LANTERNS}. Set the scene down in a town or "
+        "city's streets, alleys, markets or harbor, where people hang lanterns; never in the "
+        "mountains or open country, where they look too neat."
     ),
-    "hot-air-balloons": FlyingTouch(
-        weight=0.3,
-        light=(
-            "This time the touch is hot-air balloons: two or three drifting far off over open country (a "
-            "valley, hills, a lake or a coastline), small against the distance, their envelopes in muted "
-            "colors from the scene's palette. Only in a wide view of open country; in a street, a "
-            f"courtyard or a room, make it {_LANTERNS_LIGHT}."
-        ),
-        dark=(
-            "This time the touch is a single hot-air balloon far off over open country (a valley, hills "
-            "or a lake), small in the frame, its envelope glowing softly from the burner like a lantern. "
-            f"Only in a wide view of open country; in a street, a courtyard or a room, make it {_LANTERNS_DARK}."
-        ),
-    ),
-    "airship": FlyingTouch(  # sparingly, and never by day: there it looked pasted on
-        weight=0.15,
-        light="",
-        dark=(
-            "This time the touch is one slender airship far away over a wide view of a city or a valley, "
-            "small in the frame, its pale envelope glowing softly from within like a paper lantern, a row "
-            "of small warm windows along its gondola. Only in a wide view; in a narrow street, a courtyard "
-            f"or a room, make it {_LANTERNS_DARK}."
-        ),
+    "airship": (
+        f"This time the touch is {_AIRSHIP}. Set the scene where it has room: the mountains, open "
+        "country, the sea, or a wide view over a town or city. Never down in a narrow street, alley "
+        "or courtyard, and never at roof height."
     ),
 }
+# Which one suits a theme: lanterns for streets and towns, the airship for wild country.
+_TOWN_THEME = re.compile(
+    r"\b(streets?|alley\w*|lanes?|city|cities|towns?|urban|downtown|tokyo|kyoto|osaka|sapporo|"
+    r"hokkaido|japan\w*|market\w*|harbou?rs?|neon|izakaya\w*)\b"
+)
+_WILD_THEME = re.compile(
+    r"\b(alp\w*|ski\w*|mountain\w*|peaks?|valleys?|glacier\w*|ridges?|hik\w*|forests?|lakes?|"
+    r"coast\w*|seas?|ocean\w*|desert\w*|tundra|wilderness|landscapes?|fjords?)\b"
+)
 # Only Krea 2 reliably draws them; ERNIE left most of them out of the picture (flying-test).
 FLYING_TOUCH_MODEL = "krea2-turbo"
 
@@ -229,7 +209,7 @@ class Scene:
     title: str  # display title
     imaginative: bool
     provider: str
-    flying: str = ""  # the touch is this FLYING_TOUCHES key
+    flying: str = ""  # the flying touch it drew: "lanterns", "airship" or ""
 
 
 def wants_imaginative_touch(level: str, rng: random.Random | None = None) -> bool:
@@ -243,24 +223,21 @@ def wants_flying_touch(rng: random.Random | None = None) -> bool:
     return (rng or random.Random()).random() < FLYING_SHARE
 
 
-def pick_flying_touch(is_dark: bool, rng: random.Random | None = None) -> str:
-    """One of the FLYING_TOUCHES that suit the light, by weight."""
-    keys = [k for k, t in FLYING_TOUCHES.items() if (t.dark if is_dark else t.light)]
-    weights = [FLYING_TOUCHES[k].weight for k in keys]
-    return (rng or random.Random()).choices(keys, weights=weights)[0]
+def pick_flying_touch(theme_text: str, rng: random.Random | None = None) -> str:
+    """Lanterns for a street or town theme, the airship for wild country, either for the rest."""
+    text = theme_text.lower()
+    town, wild = bool(_TOWN_THEME.search(text)), bool(_WILD_THEME.search(text))
+    if town != wild:
+        return "lanterns" if town else "airship"
+    return (rng or random.Random()).choice(sorted(TOUCH_FLYING))
 
 
-def suited_flying_touch(key: str, is_dark: bool) -> str:
-    """`key` if it is a flying touch for this light, else floating lanterns ("" stays "")."""
-    if not key:
-        return ""
-    touch = FLYING_TOUCHES.get(key)
-    return key if touch and (touch.dark if is_dark else touch.light) else "lanterns"
-
-
-def flying_touch_text(key: str, is_dark: bool) -> str:
-    touch = FLYING_TOUCHES[suited_flying_touch(key, is_dark) or "lanterns"]
-    return touch.dark if is_dark else touch.light
+def drawn_flying_touch(scene: str) -> str:
+    """Which flying touch a scene ended up with: "airship", "lanterns" or ""."""
+    low = scene.lower()
+    if "airship" in low:
+        return "airship"
+    return "lanterns" if re.search(r"\blanterns?\b[^.]*\b(drift|float|hover|ris)", low) else ""
 
 
 def phase_cue(solar_phase: str, is_dark: bool) -> str:
@@ -361,7 +338,7 @@ def build_request(
     """Return the (system, user) messages for the art director."""
     touch = TOUCH_OFF
     if imaginative:
-        touch = TOUCH_ON + "\n" + (flying_touch_text(flying, is_dark) if flying else TOUCH_GROUNDED)
+        touch = TOUCH_ON + "\n" + ((TOUCH_FLYING.get(flying) if is_dark else None) or TOUCH_GROUNDED)
     system = "\n\n".join([HOUSE_RULES.strip(), touch, OUTPUT_FORMAT])
     if theme_kind == "custom":
         parts = [f'Theme: "{theme_name}" (their words: "{_short(theme_prompt, 200)}").']
@@ -413,16 +390,17 @@ async def direct_scene(
     recent_scenes: list[str] | None = None,
     favorite_titles: list[str] | None = None,
     imaginative: bool = False,
-    flying: str | None = None,
+    flying: str | bool | None = None,
     timeout_s: float = 25.0,
 ) -> Scene | None:
     """Ask the curator model for one scene. Returns None when no usable scene comes back.
-    `flying`: the FLYING_TOUCHES key an imaginative touch is ("" none, None rolls FLYING_SHARE)."""
-    if not imaginative:
-        flying = ""
-    elif flying is None:
-        flying = pick_flying_touch(is_dark) if wants_flying_touch() else ""
-    flying = suited_flying_touch(flying, is_dark)
+    `flying`: a TOUCH_FLYING key, True for the one that suits the theme, False for none; None
+    rolls FLYING_SHARE. Flying touches come after dark only."""
+    if flying is None:
+        flying = wants_flying_touch()
+    if flying is True:
+        flying = pick_flying_touch(f"{theme_name} {theme_prompt}")
+    flying = flying if flying in TOUCH_FLYING and imaginative and is_dark else ""
     system, user = build_request(
         theme_name=theme_name,
         theme_prompt=theme_prompt,
@@ -469,6 +447,6 @@ async def direct_scene(
             title=f"AI: {title}"[:60],
             imaginative=imaginative,
             provider=str(provider or ""),
-            flying=flying,
+            flying=drawn_flying_touch(scene) if flying else "",
         )
     return None

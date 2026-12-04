@@ -44,6 +44,12 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
    Z-Image Turbo.
 A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
 
+**Ready to flip through:** Aura keeps at least 4 unseen AI wallpapers ready for the active theme's current
+time of day (`ai_ready_min`, 0-12), so pressing Next quickly never runs out. They are drawn one at a time,
+30 s apart (doubling after each failed or rejected draw, up to 15 minutes), separately from photo fetching:
+photos keep coming as before, and AI wallpapers beyond their share of the pool (`ai_wallpaper_ratio`) don't
+count toward it. Next never waits for a drawing unless nothing at all is ready.
+
 ### Overnight full-size wallpapers
 Daytime local renders stay at about 2 MP (1792×1120 on a 2560×1600 screen) so they finish in a minute or two.
 **Overnight** (Configure → General → Overnight, or `aura ai overnight 4 1-6`) the local model draws a few
@@ -74,17 +80,20 @@ review of 25 test images: realism first; no creatures outside their habitat, pla
 movie spaceships, cliff faces as the subject, telephoto skylines or stacked cliches. **Imaginative touches**
 (Configure → General, or `aura ai imagination never|sometimes|often`) sets how often a wallpaper gets one
 believable made-up detail, like sky lanterns under an aurora or a stone giant half-buried in the snow
-(Sometimes = about 1 in 3). One touch in four is a flying thing, picked from the ones that blended in on
-test renders (`FLYING_TOUCHES` in `aura/art_director.py`): floating paper lanterns (on thin tethers by day,
-in the scene's own muted colors), hot-air balloons over open country, and rarely, at night only, an airship
-in a wide view. Over a narrow street or in a room, balloons and airships become floating lanterns. These
-wallpapers are drawn by Krea 2, since ERNIE leaves most flying things out. No drones or quadcopters anywhere
+(Sometimes = about 1 in 3). Every touch shares the scene's age and weather (worn, weathered, dusted with the
+same snow or haze), never clean or brand-new against a rough scene. After dark, one touch in four is a flying
+thing, and the code picks which one from the theme (`TOUCH_FLYING` in `aura/art_director.py`): a few paper
+lanterns drifting at roof height for town and city themes, with the scene set in streets, alleys, markets or a
+harbor; one small, weathered airship far off in the sky for mountain, country and sea themes, never down in a
+street. Hot-air balloons and tethered lanterns were dropped (2026-12-04): they looked too perfect against a
+rough alpine scene. Flying touches only come when Krea 2 is installed and its RAM is free, and Krea 2 draws
+them, since ERNIE leaves most flying things out. No drones or quadcopters anywhere
 (image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters, so a
 scene that uses one is rewritten), and no air-cars: the local models drew them as floating minivans,
 saucers or with headlight beams. Every Save / Never show on an AI wallpaper, with its note, becomes an example
 the art director sees next time; undoing or unhiding removes it. `POST /api/ai/scenes`
 (`{"theme": "tokyo-streets", "count": 3, "phase": "night", "imaginative": true, "flying": "lanterns"}`;
-`"flying"` takes a touch name, `true`, or `false`) previews scenes without generating images. Without a curator model, the template prompt is used.
+`"flying"` takes `"lanterns"`, `"airship"`, `true` (picked from the theme) or `false`) previews scenes without generating images. Without a curator model, the template prompt is used.
 
 ## Learning From Notes
 The optional "Why?" note on Save / Never show is learned where it belongs: notes about the theme's subject stay

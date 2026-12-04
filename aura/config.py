@@ -74,6 +74,9 @@ class AuraConfig:
     ai_wallpapers_enabled: bool = False
     ai_wallpaper_model: str = "gemini-3.1-flash-image"
     ai_wallpaper_ratio: float = 0.35
+    # AI wallpapers kept ready for the active theme's current light, so flipping through quickly
+    # never runs out (Cole, 2026-12-04). Photos are fetched alongside as before.
+    ai_ready_min: int = 4
     # Cloudflare Workers AI image generation (the API token lives in KWallet as provider "cloudflare").
     cloudflare_account_id: str = ""
     # Local Z-Image Turbo fallback via stable-diffusion.cpp; only runs on AC power.
@@ -128,6 +131,7 @@ class AuraConfig:
         else:
             self.ai_wallpaper_model = self.ai_wallpaper_model.strip()
         self.ai_wallpaper_ratio = max(0.0, min(1.0, float(self.ai_wallpaper_ratio)))
+        self.ai_ready_min = max(0, min(12, int(self.ai_ready_min)))
         self.cloudflare_account_id = "".join(
             ch for ch in str(self.cloudflare_account_id or "") if ch.isalnum()
         )[:64]

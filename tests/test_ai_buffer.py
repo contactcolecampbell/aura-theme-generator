@@ -1,0 +1,127 @@
+"""At least 4 AI wallpapers stay ready for the active theme's current light (Cole, 2026-12-04:
+"in case they get flipped through rapidly"), drawn apart from photo fetching, which carries on."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import time
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aura.config import AuraConfig
+from aura.daemon import AuraDaemon
+from aura.paths import get_paths
+from tests.test_overnight import _env, _FakeGenerator, _scene
+
+
+class TestAiBuffer(unittest.TestCase):
+    def _daemon(self) -> AuraDaemon:
+        daemon = AuraDaemon(get_paths())
+        daemon.session = MagicMock()
+        daemon.display_w, daemon.display_h = 2560, 1600
+        daemon.config.ai_wallpapers_enabled = True
+        daemon.config.local_ai_enabled = False
+        return daemon
+
+    def _run(self, daemon: AuraDaemon, gen: _FakeGenerator, coro_fn: Any) -> Any:
+        with patch("aura.daemon.generate_ai_wallpaper_detailed", new=gen), \
+                patch("aura.daemon.vet_candidates_batch", new=AsyncMock(return_value={})), \
+                patch.object(daemon, "_has_ai_image_key", return_value=True), \
+                patch.object(daemon, "_direct_ai_scene", new=AsyncMock(side_effect=_scene)), \
+                patch.object(daemon.llm, "status", return_value={"vision_enabled": False}), \
+                patch.object(daemon.llm, "_get_key", return_value="cloud-key"):
+            return asyncio.run(coro_fn())
+
+    def _ready_ai(self, daemon: AuraDaemon, theme: dict[str, Any], phase: str = "day") -> int:
+        ready = daemon._ready_queued_candidates(theme["id"], phase, phase == "night")
+        return sum(1 for wp in ready if wp.get("source") == "ai_gen")
+
+    def test_tops_up_to_four_one_draw_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+            want = daemon._ai_ready_want()
+            self.assertEqual(want, 4)
+            gen = _FakeGenerator()
+
+            async def fill() -> list[bool]:
+                more = []
+                for _ in range(6):
+                    daemon._last_ai_gen_at = 0.0  # skip the 30 s gap between draws
+                    more.append(await daemon._top_up_ai(theme, "day", want=want, target_is_dark=False))
+                return more
+
+            more = self._run(daemon, gen, fill)
+            self.assertEqual(more, [True, True, True, False, False, False])
+            self.assertEqual(len(gen.calls), 4)  # nothing drawn once four are ready
+            self.assertEqual(self._ready_ai(daemon, theme), 4)
+            self.assertEqual(gen.calls[0]["gemini_api_key"], "cloud-key")  # daytime draws may use the cloud
+            self.assertEqual(daemon._ai_fail_streak, 0)
+
+    def test_waits_between_draws_and_backs_off_after_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+            self.assertEqual(daemon._ai_gap(), 30.0)
+            gen = _FakeGenerator(fail="Local model: skipped on battery power")
+
+            async def twice() -> tuple[bool, bool]:
+                first = await daemon._top_up_ai(theme, "day", want=4, target_is_dark=False)
+                second = await daemon._top_up_ai(theme, "day", want=4, target_is_dark=False)
+                return first, second
+
+            self.assertEqual(self._run(daemon, gen, twice), (True, True))
+            self.assertEqual(len(gen.calls), 1)  # the second call waits out the gap instead of drawing
+            self.assertEqual(daemon._ai_fail_streak, 1)
+            self.assertEqual(daemon._ai_gap(), 60.0)
+            daemon._ai_fail_streak = 9
+            self.assertEqual(daemon._ai_gap(), 900.0)
+
+            # A quota stops top-ups until the backoff ends.
+            daemon._ai_fail_streak, daemon._last_ai_gen_at = 0, 0.0
+            daemon._ai_backoff_until = time.time() + 900.0
+            self.assertFalse(self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4)))
+            self.assertEqual(len(gen.calls), 1)
+
+    def test_one_draw_at_a_time_and_nothing_when_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()
+            theme = daemon.db.get_active_theme()
+            gen = _FakeGenerator()
+
+            async def while_drawing() -> bool:
+                async with daemon._ai_lock:  # a chat request or the overnight batch is drawing
+                    return await daemon._top_up_ai(theme, "day", want=4, target_is_dark=False)
+
+            self.assertTrue(self._run(daemon, gen, while_drawing))
+            self.assertEqual(gen.calls, [])
+
+            daemon.config.ai_wallpapers_enabled = False
+            self.assertEqual(daemon._ai_ready_want(), 0)
+            self.assertFalse(self._run(daemon, gen, lambda: daemon._top_up_ai(theme, "day", want=4)))
+            daemon.config.ai_wallpapers_enabled = True
+            daemon.config.ai_wallpaper_ratio = 0.0
+            self.assertEqual(daemon._ai_ready_want(), 0)
+            self.assertEqual(gen.calls, [])
+
+    def test_extra_ai_never_stops_photo_fetching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = self._daemon()  # prefetch_target 5, ratio 0.35: AI's share of a pool of 5 is 2
+            self.assertEqual(daemon._ai_share(5), 2)
+            ai, photo = {"source": "ai_gen"}, {"source": "unsplash"}
+            self.assertEqual(daemon._pool_fill([ai] * 4 + [photo], 5), 3)  # still fetches 2 photos
+            self.assertEqual(daemon._pool_fill([ai] * 4 + [photo] * 3, 5), 5)
+            self.assertEqual(daemon._pool_fill([photo] * 5, 5), 5)  # no AI ready: photos fill it as before
+            self.assertEqual(daemon._pool_fill([ai] * 2, 2), 2)  # upcoming light pre-warm, unchanged
+
+    def test_config_bounds(self) -> None:
+        self.assertEqual(AuraConfig().ai_ready_min, 4)
+        self.assertEqual(AuraConfig().apply_patch({"ai_ready_min": 40}).ai_ready_min, 12)
+        self.assertEqual(AuraConfig().apply_patch({"ai_ready_min": -1}).ai_ready_min, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -42,7 +42,6 @@ from aura.art_director import (
     FLYING_TOUCH_MODEL,
     Scene,
     direct_scene,
-    pick_flying_touch,
     wants_flying_touch,
     wants_imaginative_touch,
 )
@@ -302,6 +301,10 @@ class AuraDaemon:
         self._prefetch_event = asyncio.Event()
         self._apply_lock = asyncio.Lock()
         self._fetch_lock = asyncio.Lock()
+        # One AI draw at a time (top-ups, chat requests, the overnight batch), apart from photo fetching.
+        self._ai_lock = asyncio.Lock()
+        # Failed or rejected AI draws in a row; each one doubles the wait before the next (_ai_gap).
+        self._ai_fail_streak = 0
 
         self._next_rotation_at: float = time.time() + self.config.interval_minutes * 60.0
         self._last_solar_phase: str | None = None
@@ -566,7 +569,7 @@ class AuraDaemon:
                     int(data.get("count") or 3),
                     None if raw_touch is None else bool(raw_touch),
                     str(data.get("phase") or ""),
-                    raw_flying if isinstance(raw_flying, (str, bool)) else None,
+                    raw_flying if isinstance(raw_flying, str) else (None if raw_flying is None else bool(raw_flying)),
                 )
             )
 
@@ -878,12 +881,14 @@ class AuraDaemon:
 
     async def _prefetch_loop(self) -> None:
         while not self._stop_event.is_set():
+            more_ai = False  # the AI buffer is still short: come back after _ai_gap(), not 15 minutes
             try:
                 now = time.time()
                 theme = self.db.get_active_theme()
                 solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
                 if theme["kind"] != "favorites":
                     await self.ensure_pool(theme, solar_state.phase, target=self.config.prefetch_target)
+                    more_ai = await self._top_up_ai(theme, solar_state.phase, want=self._ai_ready_want())
                     # Pre-warm upcoming phase within 45 min of sunset/sunrise/phase shift
                     boundaries = [
                         t
@@ -907,6 +912,10 @@ class AuraDaemon:
                                 target=2,
                                 target_is_dark=next_dark,
                             )
+                            if not more_ai:  # the current light's buffer comes first
+                                more_ai = await self._top_up_ai(
+                                    theme, next_phase, want=self._ai_share(2), target_is_dark=next_dark
+                                )
                 try:
                     await self._overnight_tick()
                 except asyncio.CancelledError:
@@ -920,8 +929,11 @@ class AuraDaemon:
                 LOG.debug("Prefetch worker error: %s", exc)
 
             self._prefetch_event.clear()
+            wait = 900.0
+            if more_ai:
+                wait = max(5.0, self._ai_gap() - (time.time() - self._last_ai_gen_at))
             try:
-                await asyncio.wait_for(self._prefetch_event.wait(), timeout=900.0)
+                await asyncio.wait_for(self._prefetch_event.wait(), timeout=wait)
             except asyncio.TimeoutError:
                 pass
 
@@ -1059,9 +1071,9 @@ class AuraDaemon:
         if not heavy:
             return DEFAULT_LOCAL_MODEL, "no heavier model is downloaded"
         if flying and FLYING_TOUCH_MODEL in heavy:
-            free = free_ram_gb()
-            if free is None or local_model_ram_gb(FLYING_TOUCH_MODEL) <= free:
-                return FLYING_TOUCH_MODEL, f"{LOCAL_MODELS[FLYING_TOUCH_MODEL].short} draws flying touches ({flying})"
+            # No RAM check here: an Ollama fallback for the scene may still be unloading, and the
+            # render waits for enough free RAM anyway. ERNIE would leave the flying thing out.
+            return FLYING_TOUCH_MODEL, f"{LOCAL_MODELS[FLYING_TOUCH_MODEL].short} draws flying touches ({flying})"
         choice = choose_model(
             heavy,
             theme_id=theme.get("id"),
@@ -1080,6 +1092,20 @@ class AuraDaemon:
             return pick, f"{choice.reason}; {LOCAL_MODELS[pick].short} fits in the free RAM"
         return pick, choice.reason
 
+    def _flying_touch_drawable(self) -> bool:
+        """Roll a flying touch only when Krea 2 (FLYING_TOUCH_MODEL) would draw it now: the local
+        model is Krea 2, or auto with Krea 2 downloaded and fitting in the free RAM. ERNIE and
+        Z-Image leave flying things out (flying-test, 2026-12-03)."""
+        if not self.config.local_ai_enabled:
+            return False
+        if self.config.local_ai_model not in (FLYING_TOUCH_MODEL, AUTO_LOCAL_MODEL):
+            return False
+        sd_binary, model_dir = self._local_ai_paths()
+        if not local_model_status(model_dir, sd_binary, FLYING_TOUCH_MODEL)["installed"]:
+            return False
+        free = free_ram_gb()
+        return free is None or local_model_ram_gb(FLYING_TOUCH_MODEL) <= free
+
     def _has_ai_image_key(self) -> bool:
         if self.llm._get_key("gemini") or self.llm._get_key("openai") or self._cloudflare_token():
             return True
@@ -1096,28 +1122,110 @@ class AuraDaemon:
             )
         return False
 
-    def _wants_ai_generation(
+    def _ai_share(self, target: int) -> int:
+        """AI wallpapers the rotation mixes into a pool of `target` (ai_wallpaper_ratio); 0 when off."""
+        cfg = self.config
+        if not cfg.ai_wallpapers_enabled or cfg.ai_wallpaper_ratio <= 0.0:
+            return 0
+        return max(1, round(max(target, cfg.prefetch_target) * cfg.ai_wallpaper_ratio))
+
+    def _ai_ready_want(self) -> int:
+        """AI wallpapers to keep ready for the active theme's current light (ai_ready_min, 4 by
+        default), so flipping through quickly never runs out."""
+        share = self._ai_share(self.config.prefetch_target)
+        return max(self.config.ai_ready_min, share) if share else 0
+
+    def _pool_fill(self, ready: list[dict[str, Any]], target: int) -> int:
+        """How full a pool is for photo fetching: AI wallpapers count only up to their share, so the
+        extra ones kept ready for quick flipping never stop photos being fetched."""
+        ai = sum(1 for wp in ready if wp.get("source") == "ai_gen")
+        return len(ready) - ai + min(ai, self._ai_share(target))
+
+    def _ai_gap(self) -> float:
+        """Seconds from one AI draw to the next: 30, doubling after each failed or rejected draw in a
+        row, up to 15 minutes."""
+        return min(900.0, 30.0 * (2 ** min(self._ai_fail_streak, 5)))
+
+    def _ai_context(self, theme: dict[str, Any]) -> dict[str, Any]:
+        """Taste and scoring inputs for drawing an AI wallpaper for `theme`."""
+        discover = theme["kind"] == "discover"
+        taste = self.db.get_global_taste() if discover else (theme.get("taste_profile") or {})
+        return {
+            "taste": taste,
+            "prompt_terms": extract_keywords(theme["prompt"], limit=8),
+            "boost_tags": list(taste.get("boost_tags") or []),
+            "avoid_tags": list(taste.get("avoid_tags") or []),
+            "vis_pref": build_visual_preference(
+                self.db.get_feedback_visual_samples(None if discover else theme["id"])
+            ),
+            "recent_sources": [str(h.get("source") or "") for h in self.db.get_recent_history(5)],
+        }
+
+    async def _top_up_ai(
         self,
-        ready_existing: list[dict[str, Any]],
+        theme: dict[str, Any],
+        solar_phase: str,
         *,
-        target: int,
-        force_ai: bool,
+        want: int,
+        target_is_dark: bool | None = None,
     ) -> bool:
-        if not self.config.ai_wallpapers_enabled or not self._has_ai_image_key():
+        """Draw one AI wallpaper for `(theme, solar_phase)` when fewer than `want` are ready and
+        unseen. Runs apart from the photo fetch lock, so photos keep coming while it draws.
+        True when the buffer is still short and another draw can follow after `_ai_gap()`."""
+        cfg = self.config
+        if (
+            want <= 0
+            or theme["kind"] == "favorites"
+            or self.session is None
+            or not cfg.ai_wallpapers_enabled
+            or not self._has_ai_image_key()
+        ):
             return False
-        if not force_ai and time.time() < self._ai_backoff_until:
-            return False
-        if not force_ai and (time.time() - self._last_ai_gen_at) < 90.0:
-            return False
-        if force_ai:
-            return True
-        if self.config.ai_wallpaper_ratio <= 0.0:
-            return False
-        queued_ai_count = sum(1 for wp in ready_existing if wp.get("source") == "ai_gen")
-        max_ai_queued = max(
-            1, round(max(target, self.config.prefetch_target) * self.config.ai_wallpaper_ratio)
+        solar_state = self.solar.current_state(solar_mode=cfg.solar_mode)
+        is_dark = (
+            bool(target_is_dark)
+            if target_is_dark is not None
+            else solar_phase == "night" or (solar_phase in ("dawn", "dusk") and solar_state.is_dark)
         )
-        return queued_ai_count < max_ai_queued
+
+        def ready_ai() -> int:
+            ready = self._ready_queued_candidates(theme["id"], solar_phase, is_dark, limit=80)
+            return sum(1 for wp in ready if wp.get("source") == "ai_gen")
+
+        if ready_ai() >= want or time.time() < self._ai_backoff_until:
+            return False
+        if self._ai_lock.locked() or time.time() - self._last_ai_gen_at < self._ai_gap():
+            return True
+        async with self._ai_lock:
+            ctx = self._ai_context(theme)
+            item = await self._generate_and_stage_ai_wallpaper(
+                theme,
+                solar_phase=solar_phase,
+                effective_is_dark=is_dark,
+                solar_state=solar_state,
+                **ctx,
+            )
+            added = 0
+            if item is not None:
+                added = await self._vet_and_queue(
+                    theme,
+                    [item],
+                    solar_phase=solar_phase,
+                    effective_is_dark=is_dark,
+                    taste=ctx["taste"],
+                    vision_on=bool(self.llm.status().get("vision_enabled")),
+                )
+        self._ai_fail_streak = 0 if added else self._ai_fail_streak + 1
+        have = ready_ai()
+        LOG.info(
+            "AI wallpapers ready for %s (%s): %d of %d%s",
+            theme.get("name") or theme.get("slug") or "the theme",
+            solar_phase,
+            have,
+            want,
+            "" if added else f"; that draw failed, next try in {self._ai_gap():.0f} s",
+        )
+        return have < want and time.time() >= self._ai_backoff_until
 
     async def _direct_ai_scene(
         self,
@@ -1130,17 +1238,15 @@ class AuraDaemon:
         flying: str | bool | None = None,
     ) -> Scene | None:
         """Have the curator model write one specific scene; None falls back to the template.
-        `flying`: a FLYING_TOUCHES key, True for any that suits the light, False for none; None
-        rolls FLYING_SHARE of imaginative touches."""
+        `flying`: "lanterns", "airship", True for the one that suits the theme, or False; None
+        rolls FLYING_SHARE of imaginative touches when Krea 2 can draw it. After dark only."""
         if self.session is None or self.llm.resolve_backend()[0] == "none":
             return None
         if imaginative is None:
             imaginative = bool(flying) or wants_imaginative_touch(self.config.ai_imagination, self.rng)
         if flying is None:
-            flying = imaginative and wants_flying_touch(self.rng)
-        if flying is True:
-            flying = pick_flying_touch(is_dark, self.rng)
-        flying = str(flying or "") if imaginative else ""
+            flying = imaginative and is_dark and self._flying_touch_drawable() and wants_flying_touch(self.rng)
+        flying = flying if (flying and imaginative and is_dark) else False
         favorite_titles = (
             [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
             if theme.get("kind") != "custom"
@@ -1514,23 +1620,17 @@ class AuraDaemon:
             is_dark=is_dark,
             target_luma_range=luma,
         )
-        discover = theme["kind"] == "discover"
-        taste = self.db.get_global_taste() if discover else (theme.get("taste_profile") or {})
-        item = await self._generate_and_stage_ai_wallpaper(
-            theme,
-            solar_phase=phase,
-            effective_is_dark=is_dark,
-            solar_state=solar_state,
-            taste=taste,
-            prompt_terms=extract_keywords(theme["prompt"], limit=8),
-            boost_tags=list(taste.get("boost_tags") or []),
-            avoid_tags=list(taste.get("avoid_tags") or []),
-            vis_pref=build_visual_preference(
-                self.db.get_feedback_visual_samples(None if discover else theme["id"])
-            ),
-            recent_sources=[str(h.get("source") or "") for h in self.db.get_recent_history(5)],
-            overnight=True,
-        )
+        ctx = self._ai_context(theme)
+        taste = ctx["taste"]
+        async with self._ai_lock:
+            item = await self._generate_and_stage_ai_wallpaper(
+                theme,
+                solar_phase=phase,
+                effective_is_dark=is_dark,
+                solar_state=solar_state,
+                overnight=True,
+                **ctx,
+            )
         if item is None:
             return False
         added = await self._vet_and_queue(
@@ -1558,7 +1658,10 @@ class AuraDaemon:
         target_is_dark: bool | None = None,
         force_ai: bool = False,
     ) -> int:
-        """Ensure at least `target` vetted local queued wallpapers exist for `(theme, solar_phase)`."""
+        """Fetch photos until `(theme, solar_phase)` has `target` vetted wallpapers ready, AI ones
+        counting only up to their share (`_pool_fill`). AI wallpapers are drawn here only when
+        `force_ai` (a chat request) or as the last resort for an empty pool; `_top_up_ai` keeps the
+        AI buffer full."""
         if theme["kind"] == "favorites" or self.session is None:
             return 0
 
@@ -1574,19 +1677,18 @@ class AuraDaemon:
         ready_existing = self._ready_queued_candidates(
             theme["id"], solar_phase, effective_is_dark, require_unseen=require_unseen, limit=40
         )
-        if len(ready_existing) >= target and not self._wants_ai_generation(
-            ready_existing, target=target, force_ai=force_ai
-        ):
+        if self._pool_fill(ready_existing, target) >= target and not force_ai:
             return len(ready_existing)
 
         async with self._fetch_lock:
             ready_existing = self._ready_queued_candidates(
                 theme["id"], solar_phase, effective_is_dark, require_unseen=require_unseen, limit=40
             )
-            wants_ai = self._wants_ai_generation(
-                ready_existing, target=target, force_ai=force_ai
+            wants_ai = (
+                force_ai and self.config.ai_wallpapers_enabled and self._has_ai_image_key()
             )
-            if len(ready_existing) >= target and not wants_ai:
+            fill = self._pool_fill(ready_existing, target)
+            if fill >= target and not wants_ai:
                 return len(ready_existing)
 
             taste = (
@@ -1606,11 +1708,11 @@ class AuraDaemon:
 
             exclude_seen = theme["kind"] == "discover"
             vision_on = bool(self.llm.status().get("vision_enabled"))
-            needed = max(1, target - len(ready_existing))
+            needed = max(1, target - fill)
             fresh_cands: list[Candidate] = []
             staged: list[dict[str, Any]] = []
 
-            if len(ready_existing) < target:
+            if fill < target:
                 phase_suffix = (
                     "night"
                     if solar_phase == "night"
@@ -1725,18 +1827,19 @@ class AuraDaemon:
                 )
 
             if wants_ai:
-                ai_item = await self._generate_and_stage_ai_wallpaper(
-                    theme,
-                    solar_phase=solar_phase,
-                    effective_is_dark=effective_is_dark,
-                    solar_state=solar_state,
-                    taste=taste,
-                    prompt_terms=prompt_terms,
-                    boost_tags=boost_tags,
-                    avoid_tags=avoid_tags,
-                    vis_pref=vis_pref,
-                    recent_sources=recent_sources,
-                )
+                async with self._ai_lock:
+                    ai_item = await self._generate_and_stage_ai_wallpaper(
+                        theme,
+                        solar_phase=solar_phase,
+                        effective_is_dark=effective_is_dark,
+                        solar_state=solar_state,
+                        taste=taste,
+                        prompt_terms=prompt_terms,
+                        boost_tags=boost_tags,
+                        avoid_tags=avoid_tags,
+                        vis_pref=vis_pref,
+                        recent_sources=recent_sources,
+                    )
                 if ai_item is not None:
                     staged.append(ai_item)
 
@@ -1813,19 +1916,20 @@ class AuraDaemon:
                     added += 1
 
                 if added == 0 and self.config.ai_wallpapers_enabled and self._has_ai_image_key():
-                    ai_fallback = await self._generate_and_stage_ai_wallpaper(
-                        theme,
-                        solar_phase=solar_phase,
-                        effective_is_dark=effective_is_dark,
-                        solar_state=solar_state,
-                        taste=taste,
-                        prompt_terms=prompt_terms,
-                        boost_tags=boost_tags,
-                        avoid_tags=avoid_tags,
-                        vis_pref=vis_pref,
-                        recent_sources=recent_sources,
-                        allow_relaxed_luma=True,
-                    )
+                    async with self._ai_lock:
+                        ai_fallback = await self._generate_and_stage_ai_wallpaper(
+                            theme,
+                            solar_phase=solar_phase,
+                            effective_is_dark=effective_is_dark,
+                            solar_state=solar_state,
+                            taste=taste,
+                            prompt_terms=prompt_terms,
+                            boost_tags=boost_tags,
+                            avoid_tags=avoid_tags,
+                            vis_pref=vis_pref,
+                            recent_sources=recent_sources,
+                            allow_relaxed_luma=True,
+                        )
                     if ai_fallback is not None:
                         self.db.link_wallpaper_theme(
                             ai_fallback["id"],
