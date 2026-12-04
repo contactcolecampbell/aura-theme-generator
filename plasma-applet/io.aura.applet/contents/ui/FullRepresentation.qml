@@ -328,11 +328,8 @@ PlasmaExtras.Representation {
                 }
             }
 
-            // Optional note first, then Save / Never show; the note goes with whichever is pressed.
-            // (Enter in the note used to record a Like even when the note was a complaint.)
-            FeedbackRow {
-                Layout.fillWidth: true
-            }
+            // (The "Why?" note with Save / Never show used to sit here too. Cole, 2026-12-04: keep it
+            // on the Chat tab only.)
 
             // (A "Refine <theme>…" box used to sit here. Cole found it redundant with the Chat tab,
             // 2026-12-04: steering a theme happens there. `aura steer` and /api/steer still work.)
