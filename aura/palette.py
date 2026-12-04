@@ -212,6 +212,81 @@ def _nudge_hue(base_hue: float, target_hue: float, max_deg: float) -> float:
     return (base_hue + delta + 360.0) % 360.0
 
 
+_MOOD_WARM_HUE_DEG = 48.0
+_MOOD_COOL_HUE_DEG = 225.0
+_MOOD_DOM_MAX_DEG = 18.0
+_MOOD_ACC_MAX_DEG = 28.0
+_MOOD_CHROMA_MAX_DELTA = 0.015
+
+
+def _mood_num(bias: dict[str, Any], key: str, lo: float, hi: float) -> float | None:
+    """Read a finite numeric mood field clamped to [lo, hi]; None if absent/invalid."""
+    raw = bias.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(lo, min(hi, val))
+
+
+def _apply_mood_bias(
+    mood_bias: dict[str, Any],
+    *,
+    strength: str,
+    dom_hue: float,
+    acc_hue: float,
+    accent_chroma: float,
+    surface_blend: float,
+) -> tuple[float, float, float, float]:
+    """Gently steer hues/accent chroma/tint wash from a music mood without touching safety caps.
+
+    Returns (dom_hue, acc_hue, accent_chroma, surface_blend). Contrast guards and the per-strength
+    ``surface_chroma_cap`` are applied downstream and are never relaxed here.
+    """
+    hue_bias = _mood_num(mood_bias, "hue_bias_deg", -1e6, 1e6)
+    warmth = _mood_num(mood_bias, "warmth", 0.0, 1.0)
+    warmth_bias = _mood_num(mood_bias, "warmth_bias", -0.5, 0.5)
+    energy = _mood_num(mood_bias, "energy", 0.0, 1.0)
+    energy_bias = _mood_num(mood_bias, "energy_bias", -0.5, 0.5)
+    tint_boost = _mood_num(mood_bias, "tint_boost", -0.5, 0.5)
+
+    # ---- Hue nudge toward the mood target (circular, bounded) ----
+    target_hue: float | None = None
+    weight = 0.0
+    if hue_bias is not None:
+        target_hue = hue_bias % 360.0
+        weight = 0.8
+    elif warmth is not None or warmth_bias is not None:
+        signal = ((warmth if warmth is not None else 0.5) - 0.5) + (warmth_bias or 0.0)
+        if abs(signal) >= 0.02:
+            target_hue = _MOOD_WARM_HUE_DEG if signal > 0 else _MOOD_COOL_HUE_DEG
+            weight = min(1.0, abs(signal) * 2.0)
+    if target_hue is not None and weight > 0.0:
+        dom_hue = _nudge_hue(dom_hue, target_hue, _MOOD_DOM_MAX_DEG * weight)
+        acc_hue = _nudge_hue(acc_hue, target_hue, _MOOD_ACC_MAX_DEG * weight)
+
+    if strength == "off":
+        # Keep neutral surfaces pure Breeze and accent chroma fixed when tinting is off.
+        return dom_hue, acc_hue, accent_chroma, surface_blend
+
+    # ---- Accent chroma: energetic music is a touch more vivid, calm a touch softer ----
+    if energy is not None or energy_bias is not None:
+        e_signal = ((energy if energy is not None else 0.5) - 0.5) + (energy_bias or 0.0)
+        delta = max(-_MOOD_CHROMA_MAX_DELTA, min(_MOOD_CHROMA_MAX_DELTA, e_signal * _MOOD_CHROMA_MAX_DELTA))
+        lo_c, hi_c = (0.105, 0.145) if strength == "balanced" else (0.095, 0.125)
+        accent_chroma = max(lo_c, min(hi_c, accent_chroma + delta))
+
+    # ---- Surface wash intensity (cap is untouched; blend can never exceed 1.0) ----
+    if tint_boost is not None:
+        surface_blend = max(0.0, min(1.0, surface_blend * (1.0 + 0.4 * tint_boost)))
+
+    return dom_hue, acc_hue, accent_chroma, surface_blend
+
+
 def find_color_scheme_path(scheme_name: str, extra_dirs: list[Path] | None = None) -> Path | None:
     candidates = list(extra_dirs or []) + [
         Path.home() / ".local" / "share" / "color-schemes",
@@ -231,8 +306,13 @@ def generate_palette(
     tint_strength: str = "subtle",
     dark_template_path: Path | None = None,
     light_template_path: Path | None = None,
+    mood_bias: dict[str, Any] | None = None,
 ) -> AdaptivePalette:
-    """Generate a subtle, WCAG-contrast-safe KDE palette anchored to Breeze Dark/Light."""
+    """Generate a subtle, WCAG-contrast-safe KDE palette anchored to Breeze Dark/Light.
+
+    ``mood_bias`` optionally applies a gentle live-music nudge (hue, accent chroma, tint wash);
+    ``None`` or an empty dict leaves output identical to the wallpaper-only palette.
+    """
     strength = tint_strength if tint_strength in ("off", "subtle", "balanced") else "subtle"
     template_path = (
         dark_template_path or Path("/usr/share/color-schemes/BreezeDark.colors")
@@ -259,6 +339,16 @@ def generate_palette(
 
     dom_hue = features.dominant_hue_deg
     acc_hue = features.accent_hue_deg
+
+    if mood_bias:
+        dom_hue, acc_hue, accent_chroma, surface_blend = _apply_mood_bias(
+            mood_bias,
+            strength=strength,
+            dom_hue=dom_hue,
+            acc_hue=acc_hue,
+            accent_chroma=accent_chroma,
+            surface_blend=surface_blend,
+        )
 
     overrides: dict[tuple[str, str], RGB255] = {}
 

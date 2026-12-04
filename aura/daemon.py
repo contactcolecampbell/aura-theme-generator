@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -54,7 +55,7 @@ from aura.art_director import (
     wants_flying_touch,
     wants_imaginative_touch,
 )
-from aura.config import VALID_DRIFT_MODES, AuraConfig, load_config, save_config
+from aura.config import VALID_DRIFT_MODES, VALID_MUSIC_SENSITIVITIES, AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
 from aura.theme_card import card_inputs, write_theme_card
@@ -74,6 +75,7 @@ from aura.intelligence import (
 )
 from aura.llm import LLMClient
 from aura.model_chooser import ModelVote, choose_model
+from aura.music import MusicDecision, MusicTracker, build_music_queries
 from aura.palette import (
     AdaptivePalette,
     generate_palette,
@@ -98,6 +100,7 @@ from aura.providers.base import Candidate
 from aura.recommender import (
     SelectionDecision,
     build_visual_preference,
+    music_mood_score,
     score_candidate,
     select_next_wallpaper,
 )
@@ -286,6 +289,55 @@ class AuraDBusInterface(ServiceInterface):
         res = await restore_original_desktop(self._daemon.paths)
         return json.dumps(res)
 
+    @method()
+    async def GetMusicState(self) -> "s":
+        return json.dumps(self._daemon.music.get_state_payload())
+
+    @method()
+    async def SaveMusicTheme(self, name: "s", mode: "s", react_to_music: "b") -> "s":
+        res = await self._daemon.handle_save_music_theme(
+            name=str(name),
+            mode=str(mode) or "snapshot",
+            react_to_music=bool(react_to_music),
+            activate=True,
+        )
+        return json.dumps(res)
+
+    @method()
+    async def IgnoreMusicSource(self, match_kind: "s", match_value: "s", label: "s") -> "s":
+        res = await self._daemon.handle_music_ignore(
+            match_kind=str(match_kind),
+            match_value=str(match_value),
+            label=str(label),
+        )
+        return json.dumps(res)
+
+    @method()
+    async def UnignoreMusicSource(self, ignore_id: "i") -> "s":
+        res = await self._daemon.handle_music_unignore(int(ignore_id))
+        return json.dumps(res)
+
+    @method()
+    async def SetThemeMusicReact(self, slug: "s", react_to_music: "b", override_solar: "b") -> "s":
+        res = await self._daemon.handle_music_react(
+            slug=str(slug),
+            react_to_music=bool(react_to_music),
+            override_solar=bool(override_solar),
+        )
+        return json.dumps(res)
+
+    @method()
+    async def SeedMusicTheme(self, url_or_current: "s", name: "s", mode: "s") -> "s":
+        raw = str(url_or_current).strip()
+        src = "current" if not raw or raw == "current" else "spotify_url"
+        res = await self._daemon.handle_music_seed(
+            source=src,
+            url="" if src == "current" else raw,
+            name=str(name),
+            mode=str(mode) or "snapshot",
+        )
+        return json.dumps(res)
+
     @dbus_signal()
     def StateChanged(self, state_json: "s") -> "s":
         return state_json
@@ -312,6 +364,14 @@ class AuraDaemon:
             fallback_lon=self.config.fallback_lon,
             on_schedule_updated=self._on_solar_schedule_updated,
         )
+        self.music = MusicTracker(
+            self.config,
+            self.db,
+            self.llm,
+            secrets=self.secrets,
+            on_event=self._on_music_event,
+            is_consumer_active=self._music_consumer_active,
+        )
         self.rng = random.Random()
         self.session: aiohttp.ClientSession | None = None
         self.bus: MessageBus | None = None
@@ -324,6 +384,8 @@ class AuraDaemon:
         self._prefetch_event = asyncio.Event()
         self._apply_lock = asyncio.Lock()
         self._fetch_lock = asyncio.Lock()
+        self._music_lock = asyncio.Lock()
+        self._music_event_gen: int = 0
         # One AI draw at a time (top-ups, chat requests, the overnight batch), apart from photo fetching.
         self._ai_lock = asyncio.Lock()
         # Failed or rejected AI draws in a row; each one doubles the wait before the next (_ai_gap).
@@ -419,11 +481,141 @@ class AuraDaemon:
             return True
         return until > ts
 
+    def _theme_music_cfg(self, theme: dict[str, Any] | None) -> dict[str, Any]:
+        raw = (theme or {}).get("music")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _is_music_reactive(self, theme: dict[str, Any] | None) -> bool:
+        if not theme:
+            return False
+        if theme.get("kind") == "music":
+            return True
+        return bool(self._theme_music_cfg(theme).get("react_to_music"))
+
+    def _music_consumer_active(self) -> bool:
+        return bool(self.config.music_enabled and self._is_music_reactive(self.db.get_active_theme()))
+
+    async def _music_event_allowed(
+        self, now: float | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
+        ts = time.time() if now is None else now
+        if not self.config.music_enabled or self.is_paused(ts):
+            return False, None
+        if self.config.pause_on_low_battery_pct > 0 and is_low_battery(
+            self.config.pause_on_low_battery_pct
+        ):
+            return False, None
+        if self.config.pause_on_fullscreen and await is_fullscreen_or_inhibited():
+            return False, None
+        theme = self.db.get_active_theme()
+        if not self._is_music_reactive(theme):
+            return False, None
+        return True, theme
+
+    def _active_music_context(
+        self, theme: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Return `(mood_target, mood_bias)` for recommender and palette generation."""
+        if not theme:
+            return None, None
+        music_cfg = self._theme_music_cfg(theme)
+        live_mood = (
+            self.music.current_mood_dict()
+            if (self.config.music_enabled and self._is_music_reactive(theme))
+            else None
+        )
+        saved_mood = (
+            dict(music_cfg["mood_profile"])
+            if isinstance(music_cfg.get("mood_profile"), dict)
+            else None
+        )
+        mood_target = live_mood or (saved_mood if theme.get("kind") == "custom" else None)
+        overrides = (
+            dict(music_cfg["mood_overrides"])
+            if isinstance(music_cfg.get("mood_overrides"), dict)
+            else {}
+        )
+        if mood_target is None and not overrides:
+            return None, None
+
+        mood_bias: dict[str, Any] = {}
+        if mood_target:
+            for key in ("hue_bias_deg", "warmth", "energy", "valence"):
+                if mood_target.get(key) is not None:
+                    mood_bias[key] = mood_target[key]
+        for key in ("warmth_bias", "energy_bias", "tint_boost", "hue_bias_deg"):
+            if overrides.get(key) is not None:
+                mood_bias[key] = overrides[key]
+        art_w_raw = overrides.get("album_art_weight")
+        if art_w_raw is not None:
+            try:
+                art_w = max(0.0, min(1.0, float(art_w_raw)))
+                if art_w <= 0.1 and "hue_bias_deg" not in overrides:
+                    mood_bias.pop("hue_bias_deg", None)
+                elif "tint_boost" not in mood_bias:
+                    mood_bias["tint_boost"] = round((art_w - 0.5) * 0.4, 3)
+            except (TypeError, ValueError):
+                pass
+
+        effective_target = dict(mood_target or {})
+        if effective_target:
+            if overrides.get("warmth_bias") is not None:
+                try:
+                    effective_target["warmth"] = max(
+                        0.0,
+                        min(1.0, float(effective_target.get("warmth", 0.5)) + float(overrides["warmth_bias"])),
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if overrides.get("energy_bias") is not None:
+                try:
+                    effective_target["energy"] = max(
+                        0.0,
+                        min(1.0, float(effective_target.get("energy", 0.5)) + float(overrides["energy_bias"])),
+                    )
+                except (TypeError, ValueError):
+                    pass
+        return (effective_target or None), (mood_bias or None)
+
+    def _effective_solar_state(
+        self, theme: dict[str, Any] | None = None, now: float | None = None
+    ) -> SolarState:
+        """Current solar state, optionally overridden by mood only when explicitly opted in."""
+        base = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+        if self.config.solar_mode != "auto" or theme is None:
+            return base
+        music_cfg = self._theme_music_cfg(theme)
+        overrides = (
+            music_cfg.get("mood_overrides")
+            if isinstance(music_cfg.get("mood_overrides"), dict)
+            else {}
+        )
+        override_solar = bool(
+            self.config.music_override_solar
+            or music_cfg.get("override_solar")
+            or overrides.get("override_solar")
+        )
+        if not override_solar or not self._is_music_reactive(theme) or not self.config.music_enabled:
+            return base
+        mood_target, _ = self._active_music_context(theme)
+        if not mood_target:
+            return base
+        score = 0.6 * float(mood_target.get("valence", 0.5)) + 0.4 * float(mood_target.get("energy", 0.5))
+        if score >= 0.65 and base.is_dark:
+            return dc_replace(
+                base, phase="day", is_dark=False, target_luma_range=PHASE_LUMA_RANGES["day"]
+            )
+        if score <= 0.38 and not base.is_dark:
+            return dc_replace(
+                base, phase="night", is_dark=True, target_luma_range=PHASE_LUMA_RANGES["night"]
+            )
+        return base
+
     def build_state_payload(self) -> dict[str, Any]:
         """Build complete JSON-serializable state snapshot for UI & CLI."""
         now = time.time()
-        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
         active_theme = self.db.get_active_theme()
+        solar_state = self._effective_solar_state(active_theme, now=now)
         current_wp = self.db.get_current_wallpaper()
         paused_until = self._paused_until()
         if paused_until > 0 and paused_until <= now:
@@ -456,6 +648,7 @@ class AuraDaemon:
                 "description": active_theme.get("description") or "",
                 "description_source": active_theme.get("description_source") or "",
                 "steering_notes": list(active_taste.get("steering_notes") or []),
+                "music": active_theme.get("music") or {},
             },
             "themes": [
                 {
@@ -467,6 +660,7 @@ class AuraDaemon:
                     "description": t.get("description") or "",
                     "description_source": t.get("description_source") or "",
                     "is_active": t["is_active"],
+                    "music": t.get("music") or {},
                 }
                 for t in self.db.list_themes()
             ],
@@ -517,6 +711,7 @@ class AuraDaemon:
             "last_error": self._last_error,
             "llm": self.llm.status(),
             "last_note": self._last_note,
+            "music": self.music.get_state_payload(),
         }
 
     def emit_state_changed(self) -> None:
@@ -755,6 +950,138 @@ class AuraDaemon:
                 wp_id = 0
             return web.json_response(self.handle_unfavorite(wp_id))
 
+        async def handle_music_state_get(_: web.Request) -> web.Response:
+            return web.json_response(self.music.get_state_payload())
+
+        async def handle_music_save_theme_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+            mode = str(data.get("mode") or "snapshot").strip().lower()
+            react = data.get("react_to_music")
+            activate = data.get("activate", True)
+            return web.json_response(
+                await self.handle_save_music_theme(
+                    name=str(data.get("name") or ""),
+                    mode=mode,
+                    react_to_music=(mode == "linked") if react is None else bool(react),
+                    activate=bool(activate),
+                )
+            )
+
+        async def handle_music_ignore_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+            return web.json_response(
+                await self.handle_music_ignore(
+                    match_kind=str(data.get("match_kind") or ""),
+                    match_value=str(data.get("match_value") or ""),
+                    label=str(data.get("label") or ""),
+                )
+            )
+
+        async def handle_music_unignore_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+            try:
+                ign_id = int(data.get("id") or 0)
+            except (TypeError, ValueError):
+                ign_id = 0
+            return web.json_response(await self.handle_music_unignore(ign_id))
+
+        async def handle_music_react_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+            override_raw = data.get("override_solar")
+            slug = str(data.get("slug") or "")
+            if "react_to_music" not in data and override_raw is None:
+                return web.json_response(
+                    {"ok": False, "error": "Specify react_to_music or override_solar"},
+                    status=400,
+                )
+            if "react_to_music" in data:
+                react_flag = bool(data.get("react_to_music"))
+            else:
+                target = self.db.get_theme(slug.strip()) if slug.strip() else self.db.get_active_theme()
+                react_flag = bool(self._theme_music_cfg(target).get("react_to_music", False))
+            return web.json_response(
+                await self.handle_music_react(
+                    slug=slug,
+                    react_to_music=react_flag,
+                    override_solar=None if override_raw is None else bool(override_raw),
+                )
+            )
+
+        async def handle_music_seed_http(request: web.Request) -> web.Response:
+            data = await request.json() if request.can_read_body else {}
+            if not isinstance(data, dict):
+                return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+            return web.json_response(
+                await self.handle_music_seed(
+                    source=str(data.get("source") or ("spotify_url" if data.get("url") else "current")),
+                    url=str(data.get("url") or ""),
+                    name=str(data.get("name") or ""),
+                    mode=str(data.get("mode") or "snapshot"),
+                )
+            )
+
+        async def handle_spotify_auth_start(_: web.Request) -> web.Response:
+            url = self.music.spotify.create_auth_url() if self.music.spotify else ""
+            if not url:
+                err = (
+                    (self.music.spotify.last_error if self.music.spotify else "")
+                    or "Set your Spotify Client ID first."
+                )
+                return web.json_response({"ok": False, "error": err})
+            return web.json_response({"ok": True, "auth_url": url})
+
+        async def handle_spotify_callback(request: web.Request) -> web.Response:
+            err = request.query.get("error", "")
+            code = request.query.get("code", "")
+            state = request.query.get("state", "")
+            if err:
+                safe = html.escape(err)
+                return web.Response(
+                    status=400,
+                    text=f"<html><body><h3>Spotify sign-in failed</h3><p>{safe}</p></body></html>",
+                    content_type="text/html",
+                )
+            if not self.music.spotify:
+                return web.Response(status=500, text="Spotify client unavailable")
+            if self.session is None:
+                async with aiohttp.ClientSession() as tmp_sess:
+                    res = await self.music.spotify.exchange_code(tmp_sess, code, state)
+            else:
+                res = await self.music.spotify.exchange_code(self.session, code, state)
+            if not res.get("ok"):
+                safe = html.escape(str(res.get("error") or "Authorization failed"))
+                return web.Response(
+                    status=400,
+                    text=f"<html><body><h3>Spotify sign-in failed</h3><p>{safe}</p></body></html>",
+                    content_type="text/html",
+                )
+            self.music.on_config_updated(self.config)
+            self.emit_state_changed()
+            return web.Response(
+                text=(
+                    "<html><body style='font-family:sans-serif;padding:2rem'>"
+                    "<h3>Spotify connected to Aura</h3>"
+                    "<p>You can close this tab and return to KDE Plasma.</p>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+            )
+
+        async def handle_spotify_disconnect(_: web.Request) -> web.Response:
+            if self.music.spotify:
+                self.music.spotify.disconnect()
+                self.music.on_config_updated(self.config)
+            self.emit_state_changed()
+            return web.json_response({"ok": True, "state": self.build_state_payload()})
+
         app.router.add_get("/ws", handle_ws)
         app.router.add_get("/api/state", handle_state)
         app.router.add_post("/api/next", handle_next)
@@ -785,6 +1112,15 @@ class AuraDaemon:
         app.router.add_post("/api/unfavorite", handle_unfavorite_http)
         app.router.add_get("/api/thumb/{id}", handle_thumb)
         app.router.add_post("/api/restore", handle_restore)
+        app.router.add_get("/api/music/state", handle_music_state_get)
+        app.router.add_post("/api/music/save_theme", handle_music_save_theme_http)
+        app.router.add_post("/api/music/ignore", handle_music_ignore_http)
+        app.router.add_post("/api/music/unignore", handle_music_unignore_http)
+        app.router.add_post("/api/music/react", handle_music_react_http)
+        app.router.add_post("/api/music/seed", handle_music_seed_http)
+        app.router.add_post("/api/music/spotify/auth_start", handle_spotify_auth_start)
+        app.router.add_get("/api/music/spotify/callback", handle_spotify_callback)
+        app.router.add_post("/api/music/spotify/disconnect", handle_spotify_disconnect)
         return app
 
     async def start_http_api(self, host: str = "127.0.0.1", port: int | None = None) -> int:
@@ -807,7 +1143,7 @@ class AuraDaemon:
         self.session = aiohttp.ClientSession(connector=connector)
         await self.solar.start()
 
-        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        solar_state = self._effective_solar_state(self.db.get_active_theme())
         self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
 
@@ -821,6 +1157,8 @@ class AuraDaemon:
             LOG.info("Loopback UI API listening on http://127.0.0.1:%d", http_port)
         except Exception as exc:
             LOG.warning("Failed starting loopback UI API: %s", exc)
+
+        await self.music.start(self.session)
 
         # Resume schedule from last shown wallpaper if recently rotated
         last_hist = self.db.get_last_history_entry()
@@ -871,6 +1209,7 @@ class AuraDaemon:
     async def stop(self) -> None:
         self._stop_event.set()
         self._finalize_pending_ban()
+        await self.music.stop()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -896,7 +1235,8 @@ class AuraDaemon:
     async def _scheduler_loop(self) -> None:
         while not self._stop_event.is_set():
             now = time.time()
-            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+            active_theme = self.db.get_active_theme()
+            solar_state = self._effective_solar_state(active_theme, now=now)
 
             # Detect solar phase boundary (night -> dawn -> day -> dusk -> night) or dark/light flip immediately
             phase_changed = (
@@ -984,10 +1324,12 @@ class AuraDaemon:
             try:
                 now = time.time()
                 theme = self.db.get_active_theme()
-                solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+                solar_state = self._effective_solar_state(theme, now=now)
                 if theme["kind"] != "favorites":
                     await self.ensure_pool(theme, solar_state.phase, target=self.config.prefetch_target)
                     more_ai = await self._top_up_ai(theme, solar_state.phase, want=self._ai_ready_want())
+                    if theme["kind"] == "music" and self.config.music_enabled and self.music.current_mood_dict() is not None:
+                        await self._warm_music_quadrants(theme, solar_state)
                     # Pre-warm upcoming phase within 45 min of sunset/sunrise/phase shift
                     boundaries = [
                         t
@@ -1060,6 +1402,12 @@ class AuraDaemon:
                     merged.append(q)
             return merged[:8]
 
+        if theme["kind"] == "music":
+            mood_target, _ = self._active_music_context(theme)
+            if mood_target:
+                mq = build_music_queries(mood_target, theme.get("taste_profile"))
+                return list(mq.get(key) or mq.get("day") or [theme["prompt"]])
+
         q_dict = theme.get("queries") or {}
         if not q_dict or not q_dict.get("day"):
             q_dict = build_deterministic_queries(
@@ -1067,7 +1415,86 @@ class AuraDaemon:
             )
             self.db.update_theme_queries(theme["id"], q_dict)
 
-        return list(q_dict.get(key) or q_dict.get("day") or [theme["prompt"]])
+        base_queries = list(q_dict.get(key) or q_dict.get("day") or [theme["prompt"]])
+        if theme["kind"] == "custom" and self._is_music_reactive(theme):
+            mood_target, _ = self._active_music_context(theme)
+            if mood_target:
+                mq = build_music_queries(
+                    mood_target,
+                    theme.get("taste_profile"),
+                    base_prompt=str(theme.get("prompt") or ""),
+                )
+                merged: list[str] = []
+                for q in list(mq.get(key) or mq.get("day") or []) + base_queries:
+                    if q not in merged:
+                        merged.append(q)
+                return merged[:8]
+        return base_queries
+
+    async def _warm_music_quadrants(self, theme: dict[str, Any], solar_state: SolarState) -> None:
+        """Keep a few opposite-mood wallpapers cached for live music shifts."""
+        if self.session is None or theme["kind"] != "music" or self._fetch_lock.locked():
+            return
+        async with self._fetch_lock:
+            ready = self._ready_queued_candidates(
+                theme["id"], solar_state.phase, solar_state.is_dark, require_unseen=True, limit=25
+            )
+            if len(ready) >= max(4, self.config.prefetch_target + 2):
+                return
+            taste = theme.get("taste_profile") or {}
+            quadrants = (
+                {"label": "Calm Cool", "energy": 0.25, "valence": 0.45, "warmth": 0.25, "visual_motifs": ["misty forest lake", "quiet blue rain"]},
+                {"label": "Warm Energetic", "energy": 0.85, "valence": 0.78, "warmth": 0.85, "visual_motifs": ["glowing city market", "warm sunset skyline"]},
+            )
+            queries: list[str] = []
+            key = "twilight" if solar_state.phase in ("dawn", "dusk") else solar_state.phase
+            for quad in quadrants:
+                q_map = build_music_queries(quad, taste)
+                for q in (q_map.get(key) or q_map.get("day") or [])[:1]:
+                    if q not in queries:
+                        queries.append(q)
+            if not queries:
+                return
+            try:
+                cands = await self.providers.search_all(
+                    self.session,
+                    queries,
+                    solar_phase=solar_state.phase,
+                    db=self.db,
+                    exclude_seen=False,
+                    page=1,
+                    limit_per_provider=4,
+                )
+                fresh = [
+                    c for c in cands
+                    if self.db.get_wallpaper_by_external(c.source, c.external_id) is None
+                ][:3]
+                if fresh:
+                    staged = await self._stage_pool_candidates(
+                        [(1.0, c) for c in fresh],
+                        limit=2,
+                        solar_phase=solar_state.phase,
+                        effective_is_dark=solar_state.is_dark,
+                        strict_luma=True,
+                        exclude_seen=False,
+                        solar_state=solar_state,
+                        prompt_terms=extract_keywords(" ".join(queries), limit=6),
+                        boost_tags=list(taste.get("boost_tags") or []),
+                        avoid_tags=list(taste.get("avoid_tags") or []),
+                        vis_pref=None,
+                        recent_sources=[],
+                    )
+                    if staged:
+                        await self._vet_and_queue(
+                            theme,
+                            staged,
+                            solar_phase=solar_state.phase,
+                            effective_is_dark=solar_state.is_dark,
+                            taste=taste,
+                            vision_on=bool(self.llm.status().get("vision_enabled")),
+                        )
+            except Exception as exc:
+                LOG.debug("Music quadrant pre-warm skipped: %s", exc)
 
     def _ready_queued_candidates(
         self,
@@ -1366,9 +1793,31 @@ class AuraDaemon:
         if flying is None:
             flying = imaginative and self._flying_touch_drawable() and wants_flying_touch(self.rng)
         flying = flying if (flying and imaginative) else False
+        mood_target, _ = self._active_music_context(theme)
+        effective_kind = "custom" if (theme.get("kind") == "music" or mood_target) else str(theme.get("kind") or "custom")
+        effective_prompt = str(theme.get("prompt") or "")
+        effective_taste = dict(taste or {})
+        if mood_target:
+            motifs = [str(m).strip() for m in (mood_target.get("visual_motifs") or []) if str(m).strip()]
+            mood_bits = [
+                str(mood_target.get("label") or "").strip(),
+                str(mood_target.get("texture") or "").strip(),
+                ", ".join(motifs[:3]),
+            ]
+            mood_desc = " — ".join(b for b in mood_bits if b)
+            if mood_desc:
+                effective_prompt = f"{effective_prompt}; music mood: {mood_desc}".strip("; ")
+            notes = list(effective_taste.get("steering_notes") or [])
+            if mood_desc:
+                notes = (notes + [f"Music mood: {mood_desc}"])[-6:]
+                effective_taste["steering_notes"] = notes
+            if motifs:
+                boosts = list(effective_taste.get("subject_boosts") or [])
+                effective_taste["subject_boosts"] = list(dict.fromkeys(motifs[:3] + boosts))[:8]
+
         favorite_titles = (
             [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
-            if theme.get("kind") != "custom"
+            if theme.get("kind") not in ("custom", "music")
             else []
         )
         try:
@@ -1376,12 +1825,12 @@ class AuraDaemon:
                 self.session,
                 self.llm,
                 theme_name=str(theme.get("name") or ""),
-                theme_prompt=str(theme.get("prompt") or ""),
-                theme_kind=str(theme.get("kind") or "custom"),
-                theme_id=int(theme["id"]) if theme.get("kind") == "custom" else None,
+                theme_prompt=effective_prompt,
+                theme_kind=effective_kind,
+                theme_id=int(theme["id"]) if effective_kind == "custom" else None,
                 solar_phase=solar_phase,
                 is_dark=is_dark,
-                theme_taste=taste if theme.get("kind") == "custom" else {},
+                theme_taste=effective_taste if effective_kind == "custom" else {},
                 global_taste=self.db.get_global_taste(),
                 examples=self.db.get_ai_examples(60),
                 recent_scenes=self.db.get_recent_ai_scenes(int(theme["id"]), 4),
@@ -1468,6 +1917,7 @@ class AuraDaemon:
         allow_relaxed_luma: bool = False,
         overnight: bool = False,
         quiet: bool = False,
+        mood_target: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Draw one AI wallpaper and stage it. `overnight`: local model only (cloud allowances are
         for the day), at the screen's full size as far as the model draws it cleanly."""
@@ -1578,6 +2028,7 @@ class AuraDaemon:
             avoid_tags=avoid_tags,
             visual_pref=vis_pref,
             recent_sources=recent_sources,
+            mood_target=mood_target,
         )
         palette_meta = {
             "dominant_hue_deg": feats.dominant_hue_deg,
@@ -1827,6 +2278,7 @@ class AuraDaemon:
             prompt_terms = extract_keywords(theme["prompt"], limit=8)
             boost_tags = list(taste.get("boost_tags") or [])
             avoid_tags = list(taste.get("avoid_tags") or [])
+            mood_target, _ = self._active_music_context(theme)
 
             exclude_seen = theme["kind"] == "discover"
             vision_on = bool(self.llm.status().get("vision_enabled"))
@@ -1926,6 +2378,7 @@ class AuraDaemon:
                         solar_phase=solar_phase,
                         is_dark=effective_is_dark,
                         strict_luma=True,
+                        mood_target=mood_target,
                     )
                     if score is not None:
                         scored_cands.append((score, cand))
@@ -1946,6 +2399,7 @@ class AuraDaemon:
                     avoid_tags=avoid_tags,
                     vis_pref=vis_pref,
                     recent_sources=recent_sources,
+                    mood_target=mood_target,
                 )
 
             if wants_ai:
@@ -1961,6 +2415,7 @@ class AuraDaemon:
                         avoid_tags=avoid_tags,
                         vis_pref=vis_pref,
                         recent_sources=recent_sources,
+                        mood_target=mood_target,
                     )
                 if ai_item is not None:
                     staged.append(ai_item)
@@ -2013,6 +2468,7 @@ class AuraDaemon:
                         solar_phase=solar_phase,
                         is_dark=effective_is_dark,
                         strict_luma=False,
+                        mood_target=mood_target,
                     )
                     if sc is not None:
                         relax_scored.append((sc, cand))
@@ -2030,6 +2486,7 @@ class AuraDaemon:
                     avoid_tags=avoid_tags,
                     vis_pref=vis_pref,
                     recent_sources=recent_sources,
+                    mood_target=mood_target,
                 )
                 for item in relaxed_staged:
                     self.db.link_wallpaper_theme(
@@ -2051,6 +2508,7 @@ class AuraDaemon:
                             vis_pref=vis_pref,
                             recent_sources=recent_sources,
                             allow_relaxed_luma=True,
+                            mood_target=mood_target,
                         )
                     if ai_fallback is not None:
                         self.db.link_wallpaper_theme(
@@ -2078,6 +2536,7 @@ class AuraDaemon:
         avoid_tags: list[str],
         vis_pref: Any,
         recent_sources: list[str],
+        mood_target: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Download, analyze, filter, and store candidate wallpapers before theme linking."""
         assert self.session is not None
@@ -2128,6 +2587,7 @@ class AuraDaemon:
                 avoid_tags=avoid_tags,
                 visual_pref=vis_pref,
                 recent_sources=recent_sources,
+                mood_target=mood_target,
             )
             palette_meta = {
                 "dominant_hue_deg": feats.dominant_hue_deg,
@@ -2183,6 +2643,7 @@ class AuraDaemon:
         solar_phase: str = "day",
         is_dark: bool = False,
         strict_luma: bool = True,
+        mood_target: dict[str, Any] | None = None,
     ) -> float | None:
         if self.session is None:
             return None
@@ -2241,6 +2702,7 @@ class AuraDaemon:
                 avoid_tags=avoid_tags,
                 visual_pref=vis_pref,
                 recent_sources=recent_sources,
+                mood_target=mood_target,
             )
         except Exception:
             return 0.6
@@ -2284,19 +2746,37 @@ class AuraDaemon:
         async with self._apply_lock:
             now = time.time()
             theme = self.db.get_active_theme()
-            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+            solar_state = self._effective_solar_state(theme, now=now)
+            mood_target, _ = self._active_music_context(theme)
 
             decision = self._consume_queued_next(theme, solar_state)
             if decision is None:
                 decision = select_next_wallpaper(
-                    self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=False
+                    self.db,
+                    theme,
+                    solar_state,
+                    self.config,
+                    now=now,
+                    rng=self.rng,
+                    allow_luma_fallback=False,
+                    mood_target=mood_target,
                 )
             if decision.wallpaper is None and theme["kind"] != "favorites":
                 await self.ensure_pool(
-                    theme, solar_state.phase, target=max(2, self.config.prefetch_target)
+                    theme,
+                    solar_state.phase,
+                    target=max(2, self.config.prefetch_target),
+                    target_is_dark=solar_state.is_dark,
                 )
                 decision = select_next_wallpaper(
-                    self.db, theme, solar_state, self.config, now=now, rng=self.rng, allow_luma_fallback=True
+                    self.db,
+                    theme,
+                    solar_state,
+                    self.config,
+                    now=now,
+                    rng=self.rng,
+                    allow_luma_fallback=True,
+                    mood_target=mood_target,
                 )
 
             if decision.wallpaper is None:
@@ -2350,7 +2830,7 @@ class AuraDaemon:
                 }
             now = time.time()
             theme = self.db.get_active_theme()
-            solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+            solar_state = self._effective_solar_state(theme, now=now)
             return await self._apply_selected_wallpaper(
                 wp,
                 theme,
@@ -2421,10 +2901,12 @@ class AuraDaemon:
         self._cancel_theme_transition()
 
         # Pre-compute palette tokens so UI/status shows accent immediately during fade
+        _, mood_bias = self._active_music_context(theme)
         palette = generate_palette(
             feats,
             is_dark=solar_state.is_dark,
             tint_strength=self.config.tint_strength,
+            mood_bias=mood_bias,
         )
         merged_palette = dict(wp.get("palette") or {})
         merged_palette["accent_hex"] = palette.accent_hex
@@ -2449,6 +2931,7 @@ class AuraDaemon:
             now=now,
         )
         self._last_error = ""
+        self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
         self._next_rotation_at = now + self.config.interval_minutes * 60.0
         self.emit_state_changed()
@@ -2665,6 +3148,7 @@ class AuraDaemon:
         current_wp_id: int | None,
     ) -> AdaptivePalette | None:
         """Pre-pick the next wallpaper (kept for rotate_now) and return its palette."""
+        mood_target, mood_bias = self._active_music_context(theme)
         decision = select_next_wallpaper(
             self.db,
             theme,
@@ -2673,6 +3157,7 @@ class AuraDaemon:
             now=now,
             rng=self.rng,
             allow_luma_fallback=False,
+            mood_target=mood_target,
         )
         if decision.wallpaper is None or decision.wallpaper["id"] == current_wp_id:
             return None
@@ -2687,6 +3172,7 @@ class AuraDaemon:
             feats,
             is_dark=solar_state.is_dark,
             tint_strength=self.config.tint_strength,
+            mood_bias=mood_bias,
         )
 
     def _resolve_previous_palette(self) -> AdaptivePalette | None:
@@ -2711,13 +3197,16 @@ class AuraDaemon:
             phash=int(prev_wp.get("phash") or 0),
         )
         inferred_dark = self._infer_applied_is_dark(prev_wp)
+        active_theme = self.db.get_active_theme()
         if inferred_dark is None:
-            inferred_dark = self.solar.current_state(solar_mode=self.config.solar_mode).is_dark
+            inferred_dark = self._effective_solar_state(active_theme).is_dark
+        _, mood_bias = self._active_music_context(active_theme)
         try:
             return generate_palette(
                 prev_feats,
                 is_dark=inferred_dark,
                 tint_strength=self.config.tint_strength,
+                mood_bias=mood_bias,
             )
         except Exception:
             return None
@@ -2796,11 +3285,16 @@ class AuraDaemon:
         solar_state: SolarState,
         wp: dict[str, Any],
         file_path: Path,
+        *,
+        mood_bias: dict[str, Any] | None = None,
     ) -> AdaptivePalette:
+        if mood_bias is None:
+            _, mood_bias = self._active_music_context(self.db.get_active_theme())
         palette = generate_palette(
             feats,
             is_dark=solar_state.is_dark,
             tint_strength=self.config.tint_strength,
+            mood_bias=mood_bias,
         )
         return await self._apply_palette_object(palette, solar_state, wp, file_path)
 
@@ -2824,8 +3318,12 @@ class AuraDaemon:
             height=int(wp.get("height") or 0),
             phash=int(wp.get("phash") or 0),
         )
-        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
-        palette = await self._apply_palette_for_features(feats, solar_state, wp, file_path)
+        theme = self.db.get_active_theme()
+        solar_state = self._effective_solar_state(theme)
+        _, mood_bias = self._active_music_context(theme)
+        palette = await self._apply_palette_for_features(
+            feats, solar_state, wp, file_path, mood_bias=mood_bias
+        )
         if self._effective_drift_mode() == "continuous":
             self._start_continuous_drift_to_next(palette, solar_state, int(wp["id"]))
         self.emit_state_changed()
@@ -2852,7 +3350,7 @@ class AuraDaemon:
         if current_wp is None:
             return
         now = time.time()
-        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
+        solar_state = self._effective_solar_state(self.db.get_active_theme(), now=now)
         applied_is_dark = self._infer_applied_is_dark(current_wp)
         theme_mismatch = applied_is_dark is None or applied_is_dark != solar_state.is_dark
         wp_mismatch = not luma_matches_solar(
@@ -3087,10 +3585,18 @@ class AuraDaemon:
         self.db.set_global_taste(global_refined)
 
     async def handle_set_theme(self, prompt_or_slug: str) -> dict[str, Any]:
+        self._music_event_gen += 1
         self._invalidate_queued_next()
         theme, created_new = self.db.create_or_activate_theme(prompt_or_slug)
+        self.music.wake()
         llm_ready = self.llm.resolve_backend()[0] != "none"
-        if theme["kind"] == "custom" and (created_new or not theme.get("queries", {}).get("day")):
+        if theme["kind"] == "music":
+            mood_target, _ = self._active_music_context(theme)
+            if mood_target:
+                self.db.update_theme_queries(
+                    theme["id"], build_music_queries(mood_target, theme.get("taste_profile"))
+                )
+        elif theme["kind"] == "custom" and (created_new or not theme.get("queries", {}).get("day")):
             det_q = build_deterministic_queries(theme["prompt"], theme.get("taste_profile"))
             self.db.update_theme_queries(theme["id"], det_q)
             if llm_ready and self.session is not None:
@@ -3104,6 +3610,402 @@ class AuraDaemon:
         self._prefetch_event.set()
         res = await self.rotate_now(skipped_early=False)
         return {"created": created_new, **res}
+
+    # ---- Live Music Event & Theme Handlers ----
+
+    async def _on_music_event(self, decision: MusicDecision) -> None:
+        """Respond to MusicTracker state changes, subtle OKLCH tint shifts, and wallpaper shifts."""
+        self.emit_state_changed()
+        if decision.kind not in ("tint_drift", "wallpaper_shift"):
+            return
+        self._music_event_gen += 1
+        my_gen = self._music_event_gen
+        allowed, _ = await self._music_event_allowed()
+        if not allowed:
+            return
+
+        async with self._music_lock:
+            if my_gen != self._music_event_gen:
+                return
+            allowed, theme = await self._music_event_allowed()
+            if not allowed or theme is None:
+                return
+            target_theme_id = int(theme["id"])
+            if decision.kind == "tint_drift":
+                if self._apply_lock.locked():
+                    return
+                drift_args: tuple[
+                    AdaptivePalette, SolarState, dict[str, Any], Path, AdaptivePalette
+                ] | None = None
+                effective_mode = self._effective_drift_mode()
+                async with self._apply_lock:
+                    if my_gen != self._music_event_gen:
+                        return
+                    allowed_inner, theme_inner = await self._music_event_allowed()
+                    if (
+                        not allowed_inner
+                        or theme_inner is None
+                        or int(theme_inner["id"]) != target_theme_id
+                    ):
+                        return
+                    wp = self.db.get_current_wallpaper()
+                    if wp is None:
+                        return
+                    file_path = self._resolve_wallpaper_file(wp)
+                    if file_path is None:
+                        return
+                    feats = self._features_for_wallpaper(wp, file_path)
+                    solar_state = self._effective_solar_state(theme_inner)
+                    _, mood_bias = self._active_music_context(theme_inner)
+                    new_pal = generate_palette(
+                        feats,
+                        is_dark=solar_state.is_dark,
+                        tint_strength=self.config.tint_strength,
+                        mood_bias=mood_bias,
+                    )
+                    prev_pal = self._resolve_previous_palette()
+                    if (
+                        prev_pal is not None
+                        and prev_pal.is_dark == new_pal.is_dark
+                        and palette_distance(prev_pal, new_pal) < 2.0
+                    ):
+                        return
+                    self._cancel_theme_transition()
+                    use_anim = bool(
+                        effective_mode != "off"
+                        and prev_pal is not None
+                        and prev_pal.is_dark == new_pal.is_dark
+                        and self.config.theme_drift_seconds >= 5
+                    )
+                    if use_anim:
+                        assert prev_pal is not None
+                        drift_args = (new_pal, solar_state, wp, file_path, prev_pal)
+                    else:
+                        await self._apply_palette_object(
+                            new_pal,
+                            solar_state,
+                            wp,
+                            file_path,
+                            prev_palette=prev_pal,
+                            animate=False,
+                        )
+                        if effective_mode == "continuous":
+                            self._start_continuous_drift_to_next(
+                                new_pal, solar_state, int(wp["id"])
+                            )
+                if drift_args is not None and my_gen == self._music_event_gen and not self.is_paused():
+                    pal_arg, sol_arg, wp_arg, path_arg, prev_arg = drift_args
+                    self._start_theme_drift(
+                        pal_arg,
+                        sol_arg,
+                        wp_arg,
+                        path_arg,
+                        prev_arg,
+                        continue_to_next=(effective_mode == "continuous"),
+                    )
+                self.emit_state_changed()
+                return
+
+            # wallpaper_shift
+            mood_dict = decision.mood.to_dict() if decision.mood is not None else self.music.current_mood_dict()
+            if mood_dict:
+                base_prompt = "" if theme["kind"] == "music" else str(theme.get("prompt") or "")
+                new_q = build_music_queries(
+                    mood_dict,
+                    theme.get("taste_profile"),
+                    base_prompt=base_prompt,
+                )
+                if theme["kind"] == "music":
+                    self.db.update_theme_queries(theme["id"], new_q)
+                    theme = self.db.get_theme(theme["id"]) or theme
+            self._invalidate_queued_next()
+            solar_state = self._effective_solar_state(theme)
+            ready = self._ready_queued_candidates(
+                theme["id"],
+                solar_state.phase,
+                solar_state.is_dark,
+                require_unseen=True,
+                limit=20,
+            )
+            has_mood_match = False
+            if mood_dict and ready:
+                for cand_wp in ready[:10]:
+                    cand_feats = features_from_dict(
+                        {
+                            **(cand_wp.get("palette") or {}),
+                            "mean_luma": cand_wp.get("mean_luma"),
+                            "saturation": cand_wp.get("saturation"),
+                            "busyness": cand_wp.get("busyness"),
+                            "dominant_hue_deg": cand_wp.get("dominant_hue"),
+                        },
+                        width=int(cand_wp.get("width") or 0),
+                        height=int(cand_wp.get("height") or 0),
+                        phash=int(cand_wp.get("phash") or 0),
+                    )
+                    if (
+                        music_mood_score(
+                            cand_feats,
+                            tags=cand_wp.get("tags") or [],
+                            title=str(cand_wp.get("title") or ""),
+                            mood_target=mood_dict,
+                        )
+                        >= 0.12
+                    ):
+                        has_mood_match = True
+                        break
+            if len(ready) < 2 or (mood_dict and not has_mood_match):
+                await self.ensure_pool(
+                    theme,
+                    solar_state.phase,
+                    target=max(2, self.config.prefetch_target),
+                    target_is_dark=solar_state.is_dark,
+                )
+            if my_gen != self._music_event_gen:
+                return
+            allowed2, theme2 = await self._music_event_allowed()
+            if not allowed2 or theme2 is None or int(theme2["id"]) != target_theme_id:
+                return
+            await self.rotate_now(skipped_early=False)
+
+    async def handle_save_music_theme(
+        self,
+        *,
+        name: str = "",
+        mode: str = "snapshot",
+        react_to_music: bool | None = None,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        """Save the active music mood & chat lens as a standalone Aura theme."""
+        active_theme = self.db.get_active_theme()
+        m_state = self.music.get_state_payload()
+        live_mood = self.music.current_mood_dict()
+        active_mcfg = self._theme_music_cfg(active_theme)
+        saved_mood = (
+            dict(active_mcfg["mood_profile"])
+            if isinstance(active_mcfg.get("mood_profile"), dict)
+            else None
+        )
+        mood = live_mood or saved_mood
+        if not mood:
+            return {
+                "ok": False,
+                "error": "Nothing is playing right now — play music first or paste a Spotify link.",
+                "state": self.build_state_payload(),
+            }
+
+        norm_mode = "linked" if str(mode or "").strip().lower() == "linked" else "snapshot"
+        react_flag = (norm_mode == "linked") if react_to_music is None else bool(react_to_music)
+        track = m_state.get("track") or {}
+        ctx = m_state.get("playlist_context") or {}
+
+        chosen_name = (
+            " ".join(str(name or "").split()).strip()
+            or str(mood.get("label") or "").strip()
+            or str(ctx.get("name") or "").strip()
+            or str(track.get("album") or "").strip()
+            or str(track.get("title") or "").strip()
+            or "Music Vibe"
+        )
+        taste = (
+            dict(active_theme.get("taste_profile") or {})
+            if active_theme["kind"] in ("custom", "music")
+            else {}
+        )
+        motifs = [str(m).strip() for m in (mood.get("visual_motifs") or []) if str(m).strip()]
+        prompt_parts = list(motifs[:3])
+        if active_theme["kind"] == "custom" and active_theme.get("prompt"):
+            prompt_parts.append(str(active_theme["prompt"]))
+        if not prompt_parts and mood.get("texture"):
+            prompt_parts.append(str(mood["texture"]))
+        prompt_text = ", ".join(dict.fromkeys(p for p in prompt_parts if p)) or chosen_name
+        queries = build_music_queries(mood, taste, base_prompt=prompt_text)
+
+        overrides = dict(active_mcfg.get("mood_overrides") or {})
+        music_cfg = {
+            "mode": norm_mode,
+            "react_to_music": react_flag,
+            "source_type": str(track.get("content_kind") or ("playlist" if ctx.get("uri") else "live_music")),
+            "source_uri": str(ctx.get("uri") or track.get("url") or ""),
+            "source_name": str(ctx.get("name") or track.get("title") or ""),
+            "override_solar": bool(overrides.get("override_solar", False)),
+            "mood_profile": dict(mood),
+            "mood_overrides": overrides,
+        }
+
+        mood_label = str(mood.get("label") or chosen_name)
+        src_desc = str(track.get("title") or ctx.get("name") or "live music")
+        if track.get("artist") and track.get("title"):
+            src_desc = f"{track['title']} by {track['artist']}"
+        desc_suffix = "Follows live music." if react_flag else "Saved mood snapshot."
+        description = f"{mood_label} scenes inspired by {src_desc}. {desc_suffix}"
+
+        created = self.db.create_music_saved_theme(
+            name=chosen_name,
+            prompt=prompt_text,
+            queries=queries,
+            taste_profile=taste,
+            music_cfg=music_cfg,
+            description=description,
+            description_source="ai",
+            activate=activate,
+        )
+        self._music_event_gen += 1
+        self._invalidate_queued_next()
+        if activate:
+            self.music.wake()
+        if self.session is not None and self.llm.resolve_backend()[0] != "none":
+            self._spawn_bg(self._refresh_theme_card(created["id"], rewrite_brief=False))
+        self.emit_state_changed()
+        self._prefetch_event.set()
+        return {"ok": True, "theme": created, "state": self.build_state_payload()}
+
+    async def handle_music_ignore(
+        self,
+        *,
+        match_kind: str = "",
+        match_value: str = "",
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Ignore either an explicit source rule or whatever music/media item is active now."""
+        if match_kind and match_value:
+            try:
+                rule = self.db.add_ignored_music_source(match_kind, match_value, label or match_value)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), "state": self.build_state_payload()}
+            self.music.on_config_updated(self.config)
+            self.emit_state_changed()
+            return {"ok": True, "ignored": rule, "state": self.build_state_payload()}
+
+        res = self.music.ignore_current()
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "error": str(res.get("error") or "Nothing is playing to ignore."),
+                "state": self.build_state_payload(),
+            }
+        self.emit_state_changed()
+        return {"ok": True, "ignored": res["ignored"], "state": self.build_state_payload()}
+
+    async def handle_music_unignore(self, ignore_id: int) -> dict[str, Any]:
+        """Remove an ignored music source rule by ID."""
+        removed = self.music.unignore(int(ignore_id))
+        self.emit_state_changed()
+        return {"ok": bool(removed), "state": self.build_state_payload()}
+
+    async def handle_music_react(
+        self,
+        *,
+        slug: str = "",
+        react_to_music: bool = True,
+        override_solar: bool | None = None,
+    ) -> dict[str, Any]:
+        """Toggle live music reactivity on a custom saved theme."""
+        theme = self.db.get_theme(slug.strip()) if slug.strip() else self.db.get_active_theme()
+        if theme is None or theme["kind"] != "custom":
+            return {
+                "ok": False,
+                "error": "Choose one of your saved themes to toggle live music reactivity.",
+                "state": self.build_state_payload(),
+            }
+        music_cfg = self._theme_music_cfg(theme)
+        music_cfg["react_to_music"] = bool(react_to_music)
+        if override_solar is not None:
+            music_cfg["override_solar"] = bool(override_solar)
+            cur_ovr = dict(music_cfg.get("mood_overrides") or {})
+            if override_solar:
+                cur_ovr["override_solar"] = True
+            else:
+                cur_ovr.pop("override_solar", None)
+            music_cfg["mood_overrides"] = cur_ovr
+        if not music_cfg.get("mode"):
+            music_cfg["mode"] = "linked" if react_to_music else "snapshot"
+        self._music_event_gen += 1
+        self.db.update_theme_music(theme["id"], music_cfg)
+        self.music.wake()
+        self._invalidate_queued_next()
+        active = self.db.get_active_theme()
+        if active["id"] == theme["id"]:
+            await self._reapply_current_palette()
+        else:
+            self.emit_state_changed()
+        self._prefetch_event.set()
+        return {"ok": True, "state": self.build_state_payload()}
+
+    async def handle_music_seed(
+        self,
+        *,
+        source: str = "current",
+        url: str = "",
+        name: str = "",
+        mode: str = "snapshot",
+    ) -> dict[str, Any]:
+        """Seed and activate a new theme from a Spotify URL or the currently playing music."""
+        norm_mode = "linked" if str(mode or "").strip().lower() == "linked" else "snapshot"
+        if source == "current" and not url.strip():
+            res = await self.handle_save_music_theme(
+                name=name,
+                mode=norm_mode,
+                react_to_music=(norm_mode == "linked"),
+                activate=True,
+            )
+            if res.get("ok"):
+                self._spawn_bg(self.rotate_now(skipped_early=False))
+            return res
+
+        link = url.strip()
+        if not link:
+            return {
+                "ok": False,
+                "error": "Enter a Spotify playlist, album, or track link.",
+                "state": self.build_state_payload(),
+            }
+        if self.session is None:
+            async with aiohttp.ClientSession() as tmp_sess:
+                seeded = await self.music.seed_from_spotify_url(tmp_sess, link)
+        else:
+            seeded = await self.music.seed_from_spotify_url(self.session, link)
+        if not seeded.get("ok"):
+            return {
+                "ok": False,
+                "error": str(seeded.get("error") or "Could not load Spotify metadata."),
+                "state": self.build_state_payload(),
+            }
+        mood = seeded["mood"]
+        chosen_name = " ".join(str(name or "").split()).strip() or str(seeded.get("title") or "Spotify Vibe")
+        motifs = [str(m).strip() for m in (mood.get("visual_motifs") or []) if str(m).strip()]
+        prompt_text = ", ".join(motifs[:4]) or str(mood.get("texture") or chosen_name)
+        music_cfg = {
+            "mode": norm_mode,
+            "react_to_music": (norm_mode == "linked"),
+            "source_type": str(seeded.get("source_type") or "playlist"),
+            "source_uri": str(seeded.get("uri") or link),
+            "source_name": str(seeded.get("title") or chosen_name),
+            "override_solar": False,
+            "mood_profile": dict(mood),
+            "mood_overrides": {},
+        }
+        subtitle = str(seeded.get("subtitle") or "").strip()
+        mood_label = str(mood.get("label") or chosen_name)
+        desc = f"{mood_label} scenes from {seeded.get('title') or chosen_name}" + (
+            f" ({subtitle})." if subtitle else "."
+        )
+        created = self.db.create_music_saved_theme(
+            name=chosen_name,
+            prompt=prompt_text,
+            queries=seeded["queries"],
+            taste_profile={},
+            music_cfg=music_cfg,
+            description=desc,
+            description_source="ai",
+            activate=True,
+        )
+        self._music_event_gen += 1
+        self._invalidate_queued_next()
+        self.music.wake()
+        self.emit_state_changed()
+        self._prefetch_event.set()
+        rot = await self.rotate_now(skipped_early=False)
+        return {"ok": True, "theme": created, "rotated": rot.get("ok", False), "state": self.build_state_payload()}
 
     async def handle_steer(self, instruction: str) -> dict[str, Any]:
         """Refine queries & taste for the active theme without changing the theme itself."""
@@ -3281,6 +4183,9 @@ class AuraDaemon:
             else dict(theme.get("taste_profile") or {})
         )
         queries = dict(theme.get("queries") or {})
+        music_reactive_turn = bool(self.config.music_enabled and self._is_music_reactive(theme))
+        music_state_now = self.music.get_state_payload() if music_reactive_turn else None
+        music_cfg_now = self._theme_music_cfg(theme) if music_reactive_turn else None
 
         if self.session is None:
             # Offline/test safety if session isn't started yet
@@ -3298,6 +4203,8 @@ class AuraDaemon:
                     is_dark=solar_state.is_dark,
                     chat_history=history_before,
                     ai_wallpapers_enabled=self.config.ai_wallpapers_enabled,
+                    music_state=music_state_now,
+                    music_config=music_cfg_now,
                 )
         else:
             curated = await run_curator_turn(
@@ -3313,12 +4220,53 @@ class AuraDaemon:
                 is_dark=solar_state.is_dark,
                 chat_history=history_before,
                 ai_wallpapers_enabled=self.config.ai_wallpapers_enabled,
+                music_state=music_state_now,
+                music_config=music_cfg_now,
             )
 
         if curated.get("ban_current") and current_wp is not None:
             await self.handle_vote(-1, cleaned)
         elif curated.get("favorite_current") and current_wp is not None:
             await self.handle_vote(1, cleaned)
+
+        if music_reactive_turn and curated.get("ignore_current_source"):
+            ign_res = await self.handle_music_ignore()
+            if not ign_res.get("ok") and ign_res.get("error"):
+                curated["reply"] = f"{curated['reply']} ({ign_res['error']})"
+
+        music_overrides = curated.get("music_overrides") if music_reactive_turn else None
+        music_bias_changed = False
+        if isinstance(music_overrides, dict) and music_overrides and theme["kind"] in ("music", "custom"):
+            m_cfg = self._theme_music_cfg(theme)
+            cur_ovr = dict(m_cfg.get("mood_overrides") or {})
+            for k, v in music_overrides.items():
+                if k == "shift_sensitivity":
+                    level: str | None = None
+                    if isinstance(v, str) and v.strip().lower() in VALID_MUSIC_SENSITIVITIES:
+                        level = v.strip().lower()
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        num = float(v)
+                        if num <= 0.35:
+                            level = "calm"
+                        elif num >= 0.70:
+                            level = "reactive"
+                        else:
+                            level = "smooth"
+                    if level is not None:
+                        self.config.music_shift_sensitivity = level
+                        save_config(self.config, self.paths.config_file)
+                        self.music.on_config_updated(self.config)
+                        cur_ovr["shift_sensitivity"] = level
+                elif k == "override_solar":
+                    m_cfg["override_solar"] = bool(v)
+                    cur_ovr["override_solar"] = bool(v)
+                    music_bias_changed = True
+                elif v is not None:
+                    cur_ovr[k] = v
+                    music_bias_changed = True
+            m_cfg["mood_overrides"] = cur_ovr
+            self.db.update_theme_music(theme["id"], m_cfg)
+            theme = self.db.get_theme(theme["id"]) or theme
 
         if theme["kind"] != "favorites":
             base_taste = {} if curated.get("reset_filters") else dict(taste)
@@ -3355,6 +4303,10 @@ class AuraDaemon:
             if theme["kind"] == "custom" and (curated["action"] != "none" or curated.get("reset_filters")):
                 # The chat changed the theme's direction: rewrite its brief and description.
                 self._spawn_bg(self._refresh_theme_card(theme["id"], rewrite_brief=True))
+
+        if music_bias_changed and curated["action"] not in ("refresh_picks", "broaden_search"):
+            self._invalidate_queued_next()
+            await self._reapply_current_palette()
 
         picks: list[dict[str, Any]] = []
         if curated["action"] in ("refresh_picks", "broaden_search"):
@@ -3410,6 +4362,21 @@ class AuraDaemon:
                 ):
                     curated["reply"] = f"{curated['reply']} ({self._last_ai_error})"
 
+        saved_theme_obj: dict[str, Any] | None = None
+        save_name = str(curated.get("save_theme_name") or "").strip() if music_reactive_turn else ""
+        if save_name:
+            save_mode = str(curated.get("save_theme_mode") or "snapshot").strip().lower()
+            save_res = await self.handle_save_music_theme(
+                name=save_name,
+                mode=save_mode,
+                react_to_music=(save_mode == "linked"),
+                activate=True,
+            )
+            if save_res.get("ok") and save_res.get("theme"):
+                saved_theme_obj = save_res["theme"]
+            elif save_res.get("error"):
+                curated["reply"] = str(save_res["error"])
+
         assistant_row = self.db.add_chat_message(
             theme["id"],
             "assistant",
@@ -3418,16 +4385,31 @@ class AuraDaemon:
             action=curated["action"],
             provider=curated["provider"],
         )
+        reply_theme_id = theme["id"]
+        if saved_theme_obj is not None and int(saved_theme_obj["id"]) != int(theme["id"]):
+            assistant_row = self.db.add_chat_message(
+                saved_theme_obj["id"],
+                "assistant",
+                curated["reply"],
+                picks=picks,
+                action=curated["action"],
+                provider=curated["provider"],
+            )
+            reply_theme_id = saved_theme_obj["id"]
+
         self.emit_state_changed()
         self._prefetch_event.set()
-        return {
+        result_payload: dict[str, Any] = {
             "ok": True,
             "user_message": user_msg_row,
             "message": assistant_row,
             "picks": picks,
-            "messages": self.db.get_chat_messages(theme["id"], limit=30),
+            "messages": self.db.get_chat_messages(reply_theme_id, limit=30),
             "state": self.build_state_payload(),
         }
+        if saved_theme_obj is not None:
+            result_payload["saved_theme"] = saved_theme_obj
+        return result_payload
 
     async def handle_edit_theme(
         self, slug: str, *, name: str | None = None, description: str | None = None
@@ -3535,7 +4517,7 @@ class AuraDaemon:
         self.config.solar_mode = mode
         self._invalidate_queued_next()
         save_config(self.config, self.paths.config_file)
-        solar_state = self.solar.current_state(solar_mode=self.config.solar_mode)
+        solar_state = self._effective_solar_state(self.db.get_active_theme())
         self._last_solar_phase = solar_state.phase
         self._last_solar_is_dark = solar_state.is_dark
         current_wp = self.db.get_current_wallpaper()
@@ -3578,6 +4560,7 @@ class AuraDaemon:
         return {"ok": True, "state": self.build_state_payload()}
 
     def handle_set_paused(self, minutes: int) -> dict[str, Any]:
+        self._music_event_gen += 1
         if minutes == 0:
             self.db.set_meta("paused_until", "0")
             if not self._stop_event.is_set():
@@ -3721,7 +4704,9 @@ class AuraDaemon:
                 self._next_rotation_at = now + remaining
             else:
                 self._next_rotation_at = now + self.config.interval_minutes * 60.0
+        self._music_event_gen += 1
         self.providers.refresh_config(self.config)
+        self.music.on_config_updated(self.config)
         self.solar.fallback_lat = self.config.fallback_lat
         self.solar.fallback_lon = self.config.fallback_lon
         self._ai_backoff_until = 0.0

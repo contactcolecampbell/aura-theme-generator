@@ -21,6 +21,7 @@ VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
 # Keys of aura.ai_image.LOCAL_MODELS (kept here so the config does not import the generators).
 # "auto" alternates the heavier models and learns from votes which one to use (aura.model_chooser).
 VALID_LOCAL_AI_MODELS = ("z-image-turbo", "krea2-turbo", "ernie-image-turbo", "auto")
+VALID_MUSIC_SENSITIVITIES = ("calm", "smooth", "reactive")
 
 
 @dataclass
@@ -103,6 +104,16 @@ class AuraConfig:
     overnight_ai_count: int = 4
     overnight_start_hour: int = 1
     overnight_end_hour: int = 6
+    music_enabled: bool = True
+    music_sources_apps: bool = True
+    music_sources_web_music: bool = True
+    music_sources_youtube: bool = True
+    music_pipewire_dsp: bool = True
+    music_shift_sensitivity: str = "smooth"
+    music_settle_seconds: int = 15
+    music_pause_grace_minutes: int = 15
+    music_override_solar: bool = False
+    spotify_client_id: str = ""
 
     def normalize(self) -> AuraConfig:
         """Clamp and normalize enum and numeric fields to safe bounds."""
@@ -186,6 +197,20 @@ class AuraConfig:
             0, min(95, int(self.pause_on_low_battery_pct))
         )
         self.api_port = max(1024, min(65535, int(self.api_port)))
+        self.music_enabled = bool(self.music_enabled)
+        self.music_sources_apps = bool(self.music_sources_apps)
+        self.music_sources_web_music = bool(self.music_sources_web_music)
+        self.music_sources_youtube = bool(self.music_sources_youtube)
+        self.music_pipewire_dsp = bool(self.music_pipewire_dsp)
+        self.music_shift_sensitivity = str(self.music_shift_sensitivity or "").strip().lower()
+        if self.music_shift_sensitivity not in VALID_MUSIC_SENSITIVITIES:
+            self.music_shift_sensitivity = "smooth"
+        self.music_settle_seconds = max(5, min(60, int(self.music_settle_seconds)))
+        self.music_pause_grace_minutes = max(1, min(120, int(self.music_pause_grace_minutes)))
+        self.music_override_solar = bool(self.music_override_solar)
+        self.spotify_client_id = "".join(
+            ch for ch in str(self.spotify_client_id or "") if ch.isalnum()
+        )[:64]
         return self
 
     def to_dict(self) -> dict[str, Any]:

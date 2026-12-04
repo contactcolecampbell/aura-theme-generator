@@ -21,6 +21,10 @@ KCM.SimpleKCM {
     property int pendingEdits: 0 // rows with a key typed but not saved yet
     readonly property bool unsavedChanges: pendingEdits > 0
     property string requestError: ""
+    // Spotify (optional): the Client ID lives in Aura's config; the connection in aurad.
+    property string spotifyClientId: ""
+    property var musicState: ({}) // /api/music/state (or /api/state's `music`)
+    readonly property bool spotifyConnected: !!page.musicState.spotify_connected
 
     signal commitAll()
 
@@ -98,7 +102,41 @@ KCM.SimpleKCM {
         return false;
     }
 
-    Component.onCompleted: request("GET", "/api/providers", null)
+    // /api/music/state, falling back to /api/state's `music` with an aurad that lacks the route.
+    function fetchMusicState() {
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", apiBase + "/api/music/state");
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) {
+                return;
+            }
+            try {
+                if (xhr.status === 200) {
+                    const res = JSON.parse(xhr.responseText || "{}") || {};
+                    page.musicState = res.music || res;
+                } else if (xhr.status !== 0) {
+                    page.request("GET", "/api/state", null, function(st) {
+                        page.musicState = st.music || {};
+                    });
+                }
+            } catch (e) {
+                // the dialog was closed before aurad answered
+            }
+        };
+        xhr.send();
+    }
+
+    function fetchSpotifyConfig() {
+        page.request("GET", "/api/config", null, function(cfg) {
+            page.spotifyClientId = String(cfg.spotify_client_id || "");
+        });
+    }
+
+    Component.onCompleted: {
+        request("GET", "/api/providers", null);
+        fetchSpotifyConfig();
+        fetchMusicState();
+    }
 
     ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
@@ -146,6 +184,13 @@ KCM.SimpleKCM {
                 model: page.services.filter(s => !s.llm)
                 delegate: KeyRow {}
             }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: "Music (Optional)"
+            }
+
+            SpotifyRow {}
         }
     }
 
@@ -385,6 +430,180 @@ KCM.SimpleKCM {
             text: "Free: about 6 photoreal FLUX.2 wallpapers a day, tried after Gemini and OpenAI. "
                   + "<a href=\"https://dash.cloudflare.com/profile/api-tokens\">Create a token</a> "
                   + "with Workers AI access; your account ID is on the Cloudflare dashboard."
+            onLinkActivated: link => Qt.openUrlExternally(link)
+        }
+    }
+
+    // Spotify Web API: optional. Spotify (desktop or web) and YouTube already work through the
+    // local media controls; connecting only adds playlist/album seeding and Spotify Connect playback.
+    component SpotifyRow: ColumnLayout {
+        id: sp
+        property bool editing: false
+        property bool awaitingAuth: false // the browser is open on Spotify's sign-in page
+        readonly property bool hasClientId: page.spotifyClientId !== "" || !!page.musicState.spotify_client_id_set
+        readonly property bool pending: sp.editing && clientField.text.trim() !== page.spotifyClientId
+
+        Kirigami.FormData.label: "Spotify Web API:"
+        Kirigami.FormData.labelAlignment: Qt.AlignTop
+        spacing: Kirigami.Units.smallSpacing
+
+        onPendingChanged: page.pendingEdits += pending ? 1 : -1
+
+        Connections {
+            target: page
+            function onCommitAll() {
+                if (sp.pending) {
+                    sp.commit();
+                }
+            }
+            function onSpotifyConnectedChanged() {
+                if (page.spotifyConnected) {
+                    sp.awaitingAuth = false;
+                }
+            }
+        }
+
+        // While you sign in to Spotify in the browser, check every few seconds (for up to 3 minutes).
+        Timer {
+            interval: 3000
+            repeat: true
+            running: sp.awaitingAuth
+            property int ticks: 0
+            onRunningChanged: ticks = 0
+            onTriggered: {
+                ticks += 1;
+                page.fetchMusicState();
+                if (ticks >= 60) {
+                    sp.awaitingAuth = false;
+                }
+            }
+        }
+
+        function commit() {
+            page.requestError = "";
+            const id = clientField.text.trim();
+            page.request("POST", "/api/config", {spotify_client_id: id}, function(res) {
+                page.spotifyClientId = String((res.config && res.config.spotify_client_id) || id);
+                page.fetchMusicState();
+            });
+            sp.editing = false;
+        }
+
+        function connect() {
+            page.requestError = "";
+            page.request("POST", "/api/music/spotify/auth_start", {}, function(res) {
+                if (res.ok !== false && res.auth_url) {
+                    sp.awaitingAuth = true;
+                    Qt.openUrlExternally(res.auth_url);
+                }
+            });
+        }
+
+        function disconnect() {
+            page.requestError = "";
+            page.request("POST", "/api/music/spotify/disconnect", {}, function(res) {
+                if (res.state && res.state.music) {
+                    page.musicState = res.state.music;
+                } else {
+                    page.fetchMusicState();
+                }
+            });
+        }
+
+        RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                visible: !sp.editing
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 7
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "checkmark-symbolic"
+                    color: Kirigami.Theme.positiveTextColor
+                    isMask: true
+                    opacity: page.spotifyConnected ? 1 : 0
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: page.spotifyConnected ? "Connected"
+                          : (sp.awaitingAuth ? "Waiting for Spotify…" : (sp.hasClientId ? "Not connected" : "Not set"))
+                    opacity: page.spotifyConnected ? 1.0 : 0.6
+                    elide: Text.ElideRight
+                }
+            }
+
+            QQC2.TextField {
+                id: clientField
+                visible: sp.editing
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 14
+                placeholderText: "Client ID of your Spotify app"
+                onAccepted: sp.commit()
+            }
+
+            QQC2.Button {
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+                visible: sp.editing || !sp.hasClientId || page.spotifyConnected
+                text: sp.editing ? "Save" : (page.spotifyConnected ? "Disconnect" : "Add…")
+                icon.name: sp.editing ? "document-save-symbolic" : (page.spotifyConnected ? "network-disconnect-symbolic" : "")
+                onClicked: {
+                    if (sp.editing) {
+                        sp.commit();
+                    } else if (page.spotifyConnected) {
+                        sp.disconnect();
+                    } else {
+                        clientField.text = page.spotifyClientId;
+                        sp.editing = true;
+                        clientField.forceActiveFocus();
+                    }
+                }
+            }
+
+            QQC2.Button {
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+                visible: !sp.editing && sp.hasClientId && !page.spotifyConnected
+                text: "Connect Spotify"
+                icon.name: "network-connect-symbolic"
+                enabled: !sp.awaitingAuth
+                onClicked: sp.connect()
+            }
+
+            QQC2.ToolButton {
+                // keep the slot so this row lines up with the key rows above
+                opacity: (sp.editing || (sp.hasClientId && !page.spotifyConnected)) ? 1 : 0
+                enabled: sp.editing || (sp.hasClientId && !page.spotifyConnected)
+                icon.name: sp.editing ? "dialog-cancel-symbolic" : "document-edit-symbolic"
+                text: sp.editing ? "Cancel" : "Change Client ID"
+                display: QQC2.AbstractButton.IconOnly
+                QQC2.ToolTip.text: text
+                QQC2.ToolTip.visible: hovered
+                onClicked: {
+                    if (sp.editing) {
+                        clientField.text = page.spotifyClientId;
+                        sp.editing = false;
+                    } else {
+                        clientField.text = page.spotifyClientId;
+                        sp.editing = true;
+                        clientField.forceActiveFocus();
+                    }
+                }
+            }
+        }
+
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            textFormat: Text.StyledText
+            text: "Not needed for live music: Spotify (desktop or web) and YouTube already work on this computer "
+                  + "with no keys. Connecting only adds themes from a playlist or album link and Spotify Connect playback. "
+                  + (page.spotifyConnected ? ""
+                     : "<a href=\"https://developer.spotify.com/dashboard\">Create an app</a> and paste its Client ID.")
             onLinkActivated: link => Qt.openUrlExternally(link)
         }
     }

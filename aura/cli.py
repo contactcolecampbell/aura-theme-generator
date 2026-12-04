@@ -95,6 +95,83 @@ def _fmt_time(ts: float) -> str:
     return datetime.fromtimestamp(ts).astimezone().strftime("%H:%M")
 
 
+def _music_summary_line(music: dict[str, Any]) -> str:
+    """Compact one-line description of live music tracking state."""
+    if not music or not music.get("enabled", True):
+        return "disabled"
+    status = str(music.get("status") or "idle")
+    status_label = {
+        "listening": "Listening",
+        "settling": "Settling",
+        "paused_grace": "Paused grace",
+        "ignored": "Ignored",
+        "non_music": "Filtered (non-music)",
+        "idle": "Idle",
+        "disabled": "Disabled",
+    }.get(status, status)
+    track = music.get("track") or {}
+    mood = music.get("mood") or {}
+    title = str(track.get("title") or "").strip()
+    artist = str(track.get("artist") or "").strip()
+    player = str(music.get("player_name") or "").strip()
+    mood_label = str(mood.get("label") or "").strip()
+    parts: list[str] = [status_label]
+    if title:
+        track_str = f"{title} - {artist}" if artist else title
+        parts.append(track_str)
+    elif player:
+        parts.append(player)
+    if mood_label:
+        parts.append(f"[{mood_label}]")
+    if title and player:
+        parts.append(f"({player})")
+    return ": ".join([parts[0], " ".join(parts[1:])]) if len(parts) > 1 else parts[0]
+
+
+def _print_music_status(music: dict[str, Any]) -> None:
+    """Print detailed live music tracker state."""
+    print(f"Music:       {_music_summary_line(music)}")
+    track = music.get("track") or {}
+    if track.get("title"):
+        album = str(track.get("album") or "").strip()
+        kind = str(track.get("content_kind") or "unknown")
+        conf = float(track.get("confidence") or 0.0)
+        extra = f" | album={album}" if album else ""
+        print(f"Track:       {track.get('title')} - {track.get('artist') or '-'}{extra} [{kind}, conf={conf:.2f}]")
+    playlist = music.get("playlist_context") or {}
+    if playlist.get("name"):
+        print(f"Context:     {playlist.get('type') or 'playlist'}: {playlist.get('name')}")
+    mood = music.get("mood") or {}
+    if mood.get("label"):
+        hue_val = mood.get("hue_bias_deg")
+        hue_part = f", hue={float(hue_val):+.0f}deg" if hue_val is not None else ""
+        print(
+            f"Mood:        {mood.get('label')} "
+            f"(energy={float(mood.get('energy') or 0):.2f}, "
+            f"valence={float(mood.get('valence') or 0):.2f}, "
+            f"warmth={float(mood.get('warmth') or 0):.2f}{hue_part})"
+        )
+    dsp = music.get("dsp") or {}
+    dsp_str = (
+        f"active (rms={float(dsp.get('rms_energy') or 0):.2f}, brightness={float(dsp.get('brightness') or 0):.2f})"
+        if dsp.get("active")
+        else "inactive"
+    )
+    spotify_str = (
+        "connected"
+        if music.get("spotify_connected")
+        else ("configured" if music.get("spotify_client_id_set") else "not configured")
+    )
+    print(
+        f"Settings:    sensitivity={music.get('sensitivity', 'smooth')} | "
+        f"DSP={dsp_str} | Spotify={spotify_str}"
+    )
+    ignored = music.get("ignored_sources") or []
+    if ignored:
+        summary = ", ".join(f"#{row.get('id')} {row.get('label') or row.get('match_value')}" for row in ignored)
+        print(f"Ignored:     {summary}")
+
+
 def _print_status(state: dict[str, Any]) -> None:
     theme = state.get("active_theme") or {}
     wp = state.get("current_wallpaper")
@@ -105,6 +182,16 @@ def _print_status(state: dict[str, Any]) -> None:
     steers = theme.get("steering_notes") or []
     if steers:
         print(f"Steer:     {' | '.join(str(s) for s in steers)}")
+    music = state.get("music") or {}
+    theme_music = theme.get("music") or {}
+    music_status = str(music.get("status") or "idle")
+    if (
+        music.get("active")
+        or music_status in ("settling", "listening", "paused_grace")
+        or theme.get("kind") == "music"
+        or theme_music.get("react_to_music")
+    ):
+        print(f"Music:     {_music_summary_line(music)}")
     print(
         f"Solar:     {solar.get('phase')} | {'Dark' if solar.get('is_dark') else 'Light'} "
         f"(mode={solar.get('mode')}, {solar.get('next_transition_label')})"
@@ -217,6 +304,33 @@ def build_parser() -> argparse.ArgumentParser:
         "value", nargs="?", help="Level for imagination, model key for model, or a count / off for overnight"
     )
     ai_p.add_argument("hours", nargs="?", help="Overnight hours as START-END in local time, e.g. 1-6")
+
+    music_p = sub.add_parser(
+        "music",
+        help="Live music tracking, saved music themes, ignore rules, and Spotify seeding",
+    )
+    music_sub = music_p.add_subparsers(dest="music_cmd")
+    music_sub.add_parser("status", help="Show live music tracking status")
+
+    music_save = music_sub.add_parser("save", help="Save the active music vibe as a named Aura theme")
+    music_save.add_argument("name", nargs="*", help="Theme name (optional; defaults to current music context)")
+    music_save.add_argument("--linked", action="store_true", help="Keep following live music when activated")
+
+    music_sub.add_parser("ignore", help="Ignore the currently playing music source")
+
+    music_unignore = music_sub.add_parser("unignore", help="Remove a music ignore rule by ID")
+    music_unignore.add_argument("id", type=int, help="Ignore rule ID")
+
+    music_react = music_sub.add_parser("react", help="Toggle live music reactivity on the active custom theme")
+    music_react.add_argument("state", choices=["on", "off"], help="Turn music reactivity on or off")
+
+    music_sens = music_sub.add_parser("sensitivity", help="Set live music shift sensitivity")
+    music_sens.add_argument("level", choices=["calm", "smooth", "reactive"], help="Sensitivity profile")
+
+    music_seed = music_sub.add_parser("seed", help="Seed a new theme from a Spotify URL or 'current'")
+    music_seed.add_argument("url", help="Spotify playlist/album/track URL or 'current'")
+    music_seed.add_argument("name", nargs="*", help="Theme name (optional)")
+    music_seed.add_argument("--linked", action="store_true", help="Keep following live music when activated")
 
     sub.add_parser("restore", help="Restore original desktop wallpaper and color scheme")
     return p
@@ -418,6 +532,83 @@ def main(argv: list[str] | None = None) -> int:
                         f"AI-generated wallpaper mixing is now {'ON' if enabled else 'OFF'}."
                     )
                     return 0
+        elif args.cmd == "music":
+            mcmd = args.music_cmd or "status"
+            if mcmd == "status":
+                res = await _call_daemon("get_music_state")
+                if not args.json:
+                    _print_music_status(res if isinstance(res, dict) else {})
+                    return 0
+            elif mcmd == "save":
+                name = " ".join(args.name).strip()
+                mode = "linked" if args.linked else "snapshot"
+                res = await _call_daemon("save_music_theme", name, mode, bool(args.linked))
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        msg = res.get("error") if isinstance(res, dict) else "Could not save music theme."
+                        print(msg or "Could not save music theme.", file=sys.stderr)
+                        return 1
+                    saved = res.get("theme") or {}
+                    print(f"Saved theme: {saved.get('name')} [{saved.get('slug')}] ({mode})")
+                    if "state" in res:
+                        _print_status(res["state"])
+                    return 0
+            elif mcmd == "ignore":
+                res = await _call_daemon("ignore_music_source", "", "", "")
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        msg = res.get("error") if isinstance(res, dict) else "No active music source to ignore."
+                        print(msg or "No active music source to ignore.", file=sys.stderr)
+                        return 1
+                    ign = res.get("ignored") or {}
+                    label = ign.get("label") or ign.get("match_value") or "source"
+                    print(f"Ignored music source #{ign.get('id')}: {label} (undo: aura music unignore {ign.get('id')})")
+                    return 0
+            elif mcmd == "unignore":
+                res = await _call_daemon("unignore_music_source", int(args.id))
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        print(f"Music ignore rule #{args.id} not found.", file=sys.stderr)
+                        return 1
+                    print(f"Removed music ignore rule #{args.id}.")
+                    return 0
+            elif mcmd == "react":
+                react = args.state == "on"
+                cur_state = await _call_daemon("get_state")
+                active = (cur_state.get("active_theme") or {}) if isinstance(cur_state, dict) else {}
+                override_solar = bool((active.get("music") or {}).get("override_solar", False))
+                res = await _call_daemon("set_theme_music_react", "", react, override_solar)
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        msg = res.get("error") if isinstance(res, dict) else "Could not update music reactivity."
+                        print(msg or "Could not update music reactivity.", file=sys.stderr)
+                        return 1
+            elif mcmd == "sensitivity":
+                res = await _call_daemon(
+                    "update_config",
+                    json.dumps({"music_shift_sensitivity": args.level}),
+                )
+                if not args.json and isinstance(res, dict) and res.get("ok"):
+                    print(
+                        f"Music shift sensitivity: {(res.get('config') or {}).get('music_shift_sensitivity')}"
+                    )
+                    return 0
+            elif mcmd == "seed":
+                name = " ".join(args.name).strip()
+                mode = "linked" if args.linked else "snapshot"
+                res = await _call_daemon("seed_music_theme", args.url.strip(), name, mode)
+                if not args.json:
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        msg = res.get("error") if isinstance(res, dict) else "Could not seed music theme."
+                        print(msg or "Could not seed music theme.", file=sys.stderr)
+                        return 1
+                    saved = res.get("theme") or {}
+                    print(f"Seeded theme: {saved.get('name')} [{saved.get('slug')}] ({mode})")
+                    if "state" in res:
+                        _print_status(res["state"])
+                    return 0
+            else:
+                return 2
         elif args.cmd == "restore":
             res = await _call_daemon("restore_desktop")
         else:

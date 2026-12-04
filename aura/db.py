@@ -64,11 +64,14 @@ class AuraDB:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT UNIQUE NOT NULL,
                 name TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('custom', 'favorites', 'discover')),
+                kind TEXT NOT NULL CHECK(kind IN ('custom', 'favorites', 'discover', 'music')),
                 prompt TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 0,
                 queries_json TEXT NOT NULL DEFAULT '{}',
                 taste_profile_json TEXT NOT NULL DEFAULT '{}',
+                description TEXT NOT NULL DEFAULT '',
+                description_source TEXT NOT NULL DEFAULT '',
+                music_json TEXT NOT NULL DEFAULT '{}',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -178,6 +181,28 @@ class AuraDB:
                 source TEXT NOT NULL DEFAULT 'vote',
                 created_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS track_mood_cache (
+                cache_key TEXT PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                artist TEXT NOT NULL DEFAULT '',
+                album TEXT NOT NULL DEFAULT '',
+                is_music INTEGER NOT NULL DEFAULT 0,
+                content_kind TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                mood_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ignored_music_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_kind TEXT NOT NULL CHECK(match_kind IN ('channel', 'artist', 'domain', 'player', 'title')),
+                match_value TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                UNIQUE(match_kind, match_value)
+            );
             """
         )
         # Where a "Why?" note applies: 'theme', 'global' or 'both' (added after release 1).
@@ -194,6 +219,73 @@ class AuraDB:
             self.conn.execute(
                 "ALTER TABLE themes ADD COLUMN description_source TEXT NOT NULL DEFAULT ''"
             )
+        if "music_json" not in theme_columns:
+            self.conn.execute(
+                "ALTER TABLE themes ADD COLUMN music_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        self.conn.commit()
+
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'themes'"
+        ).fetchone()
+        theme_ddl = str(row["sql"] or "") if row else ""
+        if "'music'" not in theme_ddl:
+            self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys = OFF")
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute(
+                    """
+                    CREATE TABLE themes_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        slug TEXT UNIQUE NOT NULL,
+                        name TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('custom', 'favorites', 'discover', 'music')),
+                        prompt TEXT NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 0,
+                        queries_json TEXT NOT NULL DEFAULT '{}',
+                        taste_profile_json TEXT NOT NULL DEFAULT '{}',
+                        description TEXT NOT NULL DEFAULT '',
+                        description_source TEXT NOT NULL DEFAULT '',
+                        music_json TEXT NOT NULL DEFAULT '{}',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO themes_new (
+                        id, slug, name, kind, prompt, is_active,
+                        queries_json, taste_profile_json,
+                        description, description_source, music_json,
+                        created_at, updated_at
+                    )
+                    SELECT
+                        id, slug, name, kind, prompt, is_active,
+                        queries_json, taste_profile_json,
+                        description, description_source, music_json,
+                        created_at, updated_at
+                    FROM themes
+                    """
+                )
+                self.conn.execute("DROP TABLE themes")
+                self.conn.execute("ALTER TABLE themes_new RENAME TO themes")
+                fk_errors = [
+                    row
+                    for row in self.conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if len(row) >= 3 and (str(row[0]) == "themes" or str(row[2]) == "themes")
+                ]
+                if fk_errors:
+                    raise sqlite3.IntegrityError(
+                        f"Foreign key check failed after themes migration: {len(fk_errors)} violations"
+                    )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+            finally:
+                self.conn.execute("PRAGMA foreign_keys = ON")
         # The scene an AI wallpaper was generated from (added with the art director).
         wp_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(wallpapers)")}
         if "gen_prompt" not in wp_columns:
@@ -215,6 +307,29 @@ class AuraDB:
     def _seed_defaults(self) -> None:
         now = time.time()
         with self.conn:
+            has_music_kind = (
+                self.conn.execute("SELECT 1 FROM themes WHERE kind = 'music' LIMIT 1").fetchone()
+                is not None
+            )
+            if not has_music_kind:
+                clash = self.conn.execute(
+                    "SELECT id FROM themes WHERE slug = 'music' AND kind != 'music' LIMIT 1"
+                ).fetchone()
+                if clash is not None:
+                    alt_slug = "music-custom"
+                    suffix = 2
+                    while (
+                        self.conn.execute(
+                            "SELECT 1 FROM themes WHERE slug = ? LIMIT 1", (alt_slug,)
+                        ).fetchone()
+                        is not None
+                    ):
+                        alt_slug = f"music-custom-{suffix}"
+                        suffix += 1
+                    self.conn.execute(
+                        "UPDATE themes SET slug = ? WHERE id = ?",
+                        (alt_slug, int(clash[0])),
+                    )
             for slug, name, kind, prompt in (
                 (
                     "favorites",
@@ -227,6 +342,12 @@ class AuraDB:
                     "Discover",
                     "discover",
                     "All new wallpapers inspired by your favorites",
+                ),
+                (
+                    "music",
+                    "Live Music",
+                    "music",
+                    "Atmospheric scenes shifting with your live music",
                 ),
             ):
                 self.conn.execute(
@@ -338,6 +459,11 @@ class AuraDB:
             d["taste_profile"] = json.loads(d.pop("taste_profile_json") or "{}")
         except json.JSONDecodeError:
             d["taste_profile"] = {}
+        try:
+            parsed_music = json.loads(d.pop("music_json", "{}") or "{}")
+            d["music"] = parsed_music if isinstance(parsed_music, dict) else {}
+        except json.JSONDecodeError:
+            d["music"] = {}
         return d
 
     def get_active_theme(self) -> dict[str, Any]:
@@ -366,8 +492,19 @@ class AuraDB:
             key = identifier.strip()
             slug_key = slugify(key)
             row = self.conn.execute(
-                "SELECT * FROM themes WHERE lower(slug) = lower(?) OR lower(name) = lower(?) OR lower(slug) = lower(?) LIMIT 1",
-                (key, key, slug_key),
+                """
+                SELECT * FROM themes
+                WHERE lower(slug) = lower(?) OR lower(name) = lower(?) OR lower(slug) = lower(?)
+                ORDER BY
+                    CASE
+                        WHEN lower(slug) = lower(?) THEN 0
+                        WHEN lower(slug) = lower(?) THEN 1
+                        ELSE 2
+                    END,
+                    id ASC
+                LIMIT 1
+                """,
+                (key, key, slug_key, key, slug_key),
             ).fetchone()
         return self._row_to_theme(row)
 
@@ -376,7 +513,7 @@ class AuraDB:
             """
             SELECT * FROM themes
             ORDER BY
-                CASE kind WHEN 'favorites' THEN 0 WHEN 'discover' THEN 1 ELSE 2 END,
+                CASE kind WHEN 'favorites' THEN 0 WHEN 'discover' THEN 1 WHEN 'music' THEN 2 ELSE 3 END,
                 updated_at DESC
             """
         ).fetchall()
@@ -514,6 +651,93 @@ class AuraDB:
                 "UPDATE themes SET taste_profile_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(taste_profile), ts, theme_id),
             )
+
+    def update_theme_music(
+        self, theme_id: int, music_cfg: dict[str, Any], *, now: float | None = None
+    ) -> None:
+        ts = now if now is not None else time.time()
+        payload = music_cfg if isinstance(music_cfg, dict) else {}
+        with self.conn:
+            self.conn.execute(
+                "UPDATE themes SET music_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(payload), ts, int(theme_id)),
+            )
+
+    def create_music_saved_theme(
+        self,
+        *,
+        name: str,
+        prompt: str,
+        queries: dict[str, Any],
+        taste_profile: dict[str, Any],
+        music_cfg: dict[str, Any],
+        description: str = "",
+        description_source: str = "ai",
+        activate: bool = True,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a saved custom theme seeded from music mood and steering rules."""
+        ts = now if now is not None else time.time()
+        base_display = clean_name(name) or "Music Vibe"
+        display_name = base_display
+        name_suffix = 2
+        while (
+            self.conn.execute(
+                "SELECT 1 FROM themes WHERE lower(name) = lower(?)", (display_name,)
+            ).fetchone()
+            is not None
+        ):
+            suffix_str = f" {name_suffix}"
+            display_name = f"{base_display[: max(1, 40 - len(suffix_str))].rstrip()}{suffix_str}"
+            name_suffix += 1
+
+        base_slug = slugify(display_name)
+        slug = base_slug
+        slug_suffix = 2
+        while (
+            self.conn.execute(
+                "SELECT 1 FROM themes WHERE slug = ?", (slug,)
+            ).fetchone()
+            is not None
+        ):
+            slug = f"{base_slug[:42]}-{slug_suffix}"
+            slug_suffix += 1
+
+        clean_prompt = " ".join(str(prompt or "").split())[:140] or display_name
+        clean_desc = " ".join(str(description or "").split())[:240]
+        clean_desc_src = description_source if (clean_desc and description_source in ("ai", "user")) else ""
+
+        with self.conn:
+            if activate:
+                self.conn.execute("UPDATE themes SET is_active = 0")
+            cur = self.conn.execute(
+                """
+                INSERT INTO themes (
+                    slug, name, kind, prompt, is_active,
+                    queries_json, taste_profile_json,
+                    description, description_source, music_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    slug,
+                    display_name,
+                    clean_prompt,
+                    1 if activate else 0,
+                    json.dumps(queries or {}),
+                    json.dumps(taste_profile or {}),
+                    clean_desc,
+                    clean_desc_src,
+                    json.dumps(music_cfg or {}),
+                    ts,
+                    ts,
+                ),
+            )
+            new_id = int(cur.lastrowid)
+        created = self.get_theme(new_id)
+        assert created is not None
+        return created
 
     def delete_custom_theme(self, identifier: int | str) -> bool:
         theme = self.get_theme(identifier)
@@ -1618,3 +1842,176 @@ class AuraDB:
             (int(wp_id),),
         )
         self.conn.commit()
+
+    # ---- Music mood cache & ignored sources ----
+
+    def get_track_mood_cache(self, cache_key: str) -> dict[str, Any] | None:
+        """Return cached music classification & mood payload for `cache_key`, if present."""
+        key = str(cache_key or "").strip()
+        if not key:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM track_mood_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["is_music"] = bool(d.get("is_music"))
+        d["confidence"] = float(d.get("confidence") or 0.0)
+        d["updated_at"] = float(d.get("updated_at") or 0.0)
+        try:
+            mood = json.loads(d.pop("mood_json") or "{}")
+            d["mood"] = mood if isinstance(mood, dict) else {}
+        except json.JSONDecodeError:
+            d["mood"] = {}
+        return d
+
+    def upsert_track_mood_cache(
+        self,
+        cache_key: str,
+        *,
+        source: str,
+        title: str,
+        artist: str,
+        album: str,
+        is_music: bool,
+        content_kind: str,
+        confidence: float,
+        mood: dict[str, Any],
+        now: float | None = None,
+    ) -> None:
+        """Insert or update cached music classification and mood vector."""
+        key = str(cache_key or "").strip()
+        if not key:
+            return
+        ts = now if now is not None else time.time()
+        cutoff = ts - 30.0 * 86400.0
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM track_mood_cache WHERE updated_at < ?",
+                (cutoff,),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO track_mood_cache (
+                    cache_key, source, title, artist, album,
+                    is_music, content_kind, confidence, mood_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    source = excluded.source,
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    album = excluded.album,
+                    is_music = excluded.is_music,
+                    content_kind = excluded.content_kind,
+                    confidence = excluded.confidence,
+                    mood_json = excluded.mood_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key,
+                    str(source or ""),
+                    str(title or ""),
+                    str(artist or ""),
+                    str(album or ""),
+                    1 if is_music else 0,
+                    str(content_kind or ""),
+                    float(confidence),
+                    json.dumps(mood if isinstance(mood, dict) else {}),
+                    ts,
+                ),
+            )
+
+    def list_ignored_music_sources(self) -> list[dict[str, Any]]:
+        """List user-ignored non-music sources newest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM ignored_music_sources ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_ignored_music_source(
+        self,
+        match_kind: str,
+        match_value: str,
+        label: str = "",
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Add or update an ignored music source rule."""
+        kind = str(match_kind or "").strip().lower()
+        if kind not in ("channel", "artist", "domain", "player", "title"):
+            raise ValueError(f"Unsupported match_kind: {match_kind!r}")
+        val = " ".join(str(match_value or "").split()).strip().lower()
+        if not val:
+            raise ValueError("match_value must not be empty")
+        clean_label = " ".join(str(label or "").split()).strip()[:120] or val
+        ts = now if now is not None else time.time()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO ignored_music_sources (match_kind, match_value, label, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(match_kind, match_value) DO UPDATE SET
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE ignored_music_sources.label END
+                """,
+                (kind, val, clean_label, ts),
+            )
+        row = self.conn.execute(
+            "SELECT * FROM ignored_music_sources WHERE match_kind = ? AND match_value = ?",
+            (kind, val),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def remove_ignored_music_source(self, ignore_id: int) -> bool:
+        """Delete an ignored music source rule by ID."""
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM ignored_music_sources WHERE id = ?", (int(ignore_id),)
+            )
+        return int(cur.rowcount) > 0
+
+    def is_music_source_ignored(
+        self,
+        *,
+        player: str = "",
+        domain: str = "",
+        channel: str = "",
+        artist: str = "",
+        title: str = "",
+    ) -> bool:
+        """Check whether a track/player matches any ignored music source rule."""
+        raw_domain = " ".join(str(domain or "").split()).strip().lower()
+        norm = {
+            "player": " ".join(str(player or "").split()).strip().lower(),
+            "domain": raw_domain.removeprefix("www."),
+            "channel": " ".join(str(channel or "").split()).strip().lower(),
+            "artist": " ".join(str(artist or "").split()).strip().lower(),
+            "title": " ".join(str(title or "").split()).strip().lower(),
+        }
+        if not any(norm.values()) and not raw_domain:
+            return False
+
+        rows = self.conn.execute(
+            "SELECT match_kind, match_value FROM ignored_music_sources"
+        ).fetchall()
+        for row in rows:
+            kind = str(row["match_kind"])
+            val = str(row["match_value"] or "").strip().lower()
+            if not val:
+                continue
+            if kind == "domain":
+                dom = raw_domain or norm["domain"]
+                if dom and (dom == val or dom.endswith("." + val) or norm["domain"] == val):
+                    return True
+            elif kind == "channel":
+                if norm["channel"] == val or (norm["artist"] and norm["artist"] == val):
+                    return True
+            elif kind == "artist":
+                if norm["artist"] == val or (norm["channel"] and norm["channel"] == val):
+                    return True
+            elif norm.get(kind) == val:
+                return True
+        return False

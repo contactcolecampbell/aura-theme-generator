@@ -35,6 +35,59 @@ PlasmoidItem {
     property string noteConfirmation: ""
     property real _shownNoteAt: 0
 
+    // ---- Live music ----
+    // auraState.music, or null with an older aurad.
+    readonly property var musicState: (auraState && auraState.music) ? auraState.music : null
+    // The active theme as listed in auraState.themes (that entry carries `music`), else active_theme.
+    readonly property var activeThemeFull: {
+        const st = auraState;
+        if (!st || !st.active_theme) {
+            return null;
+        }
+        const slug = String(st.active_theme.slug || "");
+        const list = st.themes || [];
+        for (let i = 0; i < list.length; i++) {
+            if (list[i] && String(list[i].slug || "") === slug) {
+                return list[i];
+            }
+        }
+        return st.active_theme;
+    }
+    readonly property bool musicReactive: isMusicReactiveTheme(activeThemeFull)
+    // Something is playing (or just paused) and the active theme follows it.
+    readonly property bool musicLive: {
+        const m = musicState;
+        if (!musicReactive || !m || m.enabled === false) {
+            return false;
+        }
+        return !!m.active || ["listening", "paused_grace", "settling"].indexOf(String(m.status || "")) >= 0;
+    }
+    // A short confirmation after a music action ("Saved “Night Drive”"), cleared after a few seconds.
+    property string musicNotice: ""
+    // Last "Not music" ({id, label}), kept briefly so the popup can offer Undo.
+    property var lastMusicIgnore: null
+
+    function isMusicReactiveTheme(theme) {
+        return !!(theme && (theme.kind === "music" || (theme.music && theme.music.react_to_music)));
+    }
+
+    function flashMusicNotice(text) {
+        musicNotice = String(text || "");
+        musicNoticeTimer.restart();
+    }
+
+    Timer {
+        id: musicNoticeTimer
+        interval: 6000
+        onTriggered: root.musicNotice = ""
+    }
+
+    Timer {
+        id: musicIgnoreTimer
+        interval: 10000
+        onTriggered: root.lastMusicIgnore = null
+    }
+
     onAuraStateChanged: {
         const note = auraState ? auraState.last_note : null;
         if (!note || Number(note.at) <= _shownNoteAt) {
@@ -75,7 +128,12 @@ PlasmoidItem {
             return "Click to open controls";
         }
         const wp = auraState.current_wallpaper;
-        return wp && wp.title ? wp.title : "Ready";
+        const wpLine = wp && wp.title ? wp.title : "Ready";
+        const track = (musicLive && musicState && musicState.track) ? musicState.track : null;
+        if (!track || !track.title) {
+            return wpLine;
+        }
+        return wpLine + "\n♪ " + track.title + (track.artist ? " — " + track.artist : "");
     }
 
     function applyStatePayload(obj) {
@@ -295,6 +353,94 @@ PlasmoidItem {
         id: undoTimer
         interval: 10000
         onTriggered: root.lastBan = null
+    }
+
+    // ---- Live music actions (aurad /api/music/*) ----
+
+    // POST a music action; an {ok: false} answer shows its error as the music notice.
+    function postMusic(path, payload, onDone) {
+        postApi(path, payload, false, function(res) {
+            if (res && res.ok === false) {
+                flashMusicNotice(res.error ? String(res.error) : "Aura could not do that.");
+            } else if (onDone) {
+                onDone(res || {});
+            }
+        });
+    }
+
+    // mode: "snapshot" freezes the current mood; "linked" keeps following live music.
+    function saveMusicTheme(name, mode, reactToMusic, activate) {
+        const payload = {
+            mode: mode === "linked" ? "linked" : "snapshot",
+            react_to_music: !!reactToMusic
+        };
+        const cleaned = String(name || "").trim();
+        if (cleaned) {
+            payload.name = cleaned;
+        }
+        if (activate !== undefined) {
+            payload.activate = !!activate;
+        }
+        postMusic("/api/music/save_theme", payload, function(res) {
+            const saved = (res.theme && res.theme.name) ? String(res.theme.name) : cleaned;
+            flashMusicNotice(saved ? ("Saved “" + saved + "”") : "Saved as a theme");
+        });
+    }
+
+    // "Not music": ignores the source, channel or artist playing now.
+    function ignoreCurrentMusic() {
+        const m = musicState;
+        const track = (m && m.track) ? m.track : null;
+        const label = (track && (track.artist || track.title)) ? String(track.artist || track.title)
+                                                               : String((m && m.player_name) || "this source");
+        postMusic("/api/music/ignore", {}, function(res) {
+            const ign = res.ignored || null;
+            if (ign && ign.id !== undefined) {
+                lastMusicIgnore = {id: ign.id, label: String(ign.label || label)};
+                musicIgnoreTimer.restart();
+            }
+            flashMusicNotice("Not treating " + label + " as music");
+        });
+    }
+
+    function unignoreMusicSource(id) {
+        if (lastMusicIgnore && String(lastMusicIgnore.id) === String(id)) {
+            lastMusicIgnore = null;
+            musicIgnoreTimer.stop();
+        }
+        postMusic("/api/music/unignore", {id: id});
+    }
+
+    // overrideSolar is optional; leave it out to keep the theme's current setting.
+    function setThemeMusicReact(slug, react, overrideSolar) {
+        const payload = {react_to_music: !!react};
+        if (slug) {
+            payload.slug = String(slug);
+        }
+        if (typeof overrideSolar === "boolean") {
+            payload.override_solar = overrideSolar;
+        }
+        postMusic("/api/music/react", payload);
+    }
+
+    // With a URL, seeds a theme from a Spotify playlist or album; without one, from what plays now.
+    function seedMusicTheme(url, name, mode) {
+        const link = String(url || "").trim();
+        const payload = {
+            source: link ? "spotify_url" : "current",
+            mode: mode === "linked" ? "linked" : "snapshot"
+        };
+        if (link) {
+            payload.url = link;
+        }
+        const cleaned = String(name || "").trim();
+        if (cleaned) {
+            payload.name = cleaned;
+        }
+        postMusic("/api/music/seed", payload, function(res) {
+            const made = (res.theme && res.theme.name) ? String(res.theme.name) : cleaned;
+            flashMusicNotice(made ? ("Created “" + made + "”") : "Created a theme from that music");
+        });
     }
 
     onActiveTabChanged: {

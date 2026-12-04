@@ -34,6 +34,105 @@ PlasmaExtras.Representation {
     property string themeEditError: ""
     readonly property bool activeIsCustom: !!(activeThemeObj && activeThemeObj.kind === "custom")
 
+    // ---- Live music ----
+    readonly property var music: plasmoidRoot.musicState
+    readonly property var musicTrack: (music && music.track) ? music.track : null
+    readonly property var musicMood: (music && music.mood) ? music.mood : null
+    readonly property string musicStatus: music ? String(music.status || "") : ""
+    readonly property bool musicOff: !!(music && music.enabled === false)
+    readonly property bool activeIsMusic: !!(activeThemeObj && activeThemeObj.kind === "music")
+    // `music` of the active theme (saved music themes), from the full theme list.
+    readonly property var activeThemeMusic: (plasmoidRoot.activeThemeFull && plasmoidRoot.activeThemeFull.music)
+                                            ? plasmoidRoot.activeThemeFull.music : null
+    property bool musicSaveOpen: false // the card's inline "Save theme" drawer
+    property bool musicSeedOpen: false // the idle row's "From Spotify URL" field
+
+    // "Spotify", "YouTube Music", "YouTube", … from the player and track URL.
+    function musicSourceLabel() {
+        const m = music;
+        if (!m) {
+            return "";
+        }
+        const url = String((musicTrack && musicTrack.url) || "").toLowerCase();
+        const player = String(m.player_name || "");
+        const bus = String(m.player_bus || "").toLowerCase();
+        if (bus.indexOf("spotify") >= 0 || player.toLowerCase() === "spotify" || url.indexOf("spotify.com") >= 0) {
+            return "Spotify";
+        }
+        if (url.indexOf("music.youtube.com") >= 0) {
+            return "YouTube Music";
+        }
+        if (url.indexOf("youtube.com") >= 0 || url.indexOf("youtu.be") >= 0) {
+            return "YouTube";
+        }
+        if (url.indexOf("bandcamp.com") >= 0) {
+            return "Bandcamp";
+        }
+        if (url.indexOf("soundcloud.com") >= 0) {
+            return "SoundCloud";
+        }
+        if (player) {
+            return player.charAt(0).toUpperCase() + player.slice(1);
+        }
+        const tier = String(m.source_tier || "");
+        return tier ? tier.charAt(0).toUpperCase() + tier.slice(1).replace(/_/g, " ") : "";
+    }
+
+    // "Artist · Spotify", prefixed with "Paused" or "Listening…" when that is the state.
+    function musicSubtitle() {
+        const parts = [];
+        if (musicStatus === "paused_grace") {
+            parts.push("Paused");
+        } else if (musicStatus === "settling") {
+            parts.push("Listening…");
+        }
+        if (musicTrack && musicTrack.artist) {
+            parts.push(String(musicTrack.artist));
+        }
+        const src = musicSourceLabel();
+        if (src) {
+            parts.push(src);
+        }
+        return parts.join(" · ");
+    }
+
+    // One line for the header tooltip and the Chat tab: "♪ Title · Mood".
+    function musicSummary() {
+        if (plasmoidRoot.musicNotice !== "") {
+            return plasmoidRoot.musicNotice;
+        }
+        if (musicOff) {
+            return "Live music is off";
+        }
+        if (!plasmoidRoot.musicLive) {
+            return musicStatus === "ignored" ? "Ignoring what plays now" : "Live music idle";
+        }
+        const title = (musicTrack && musicTrack.title) ? String(musicTrack.title) : "Live music";
+        const mood = (musicMood && musicMood.label) ? (" · " + musicMood.label) : "";
+        return "♪ " + title + mood + (musicStatus === "paused_grace" ? " · Paused" : "");
+    }
+
+    // A mood value (0…1) clamped for the bars; missing values read as 0.
+    function moodValue(key) {
+        const v = musicMood ? Number(musicMood[key]) : NaN;
+        return isNaN(v) ? 0 : Math.max(0, Math.min(1, v));
+    }
+
+    function openMusicSave() {
+        const mood = (musicMood && musicMood.label) ? String(musicMood.label) : "";
+        musicSaveName.text = mood;
+        musicSaveMode.currentIndex = 0;
+        musicSaveOpen = true;
+        musicSaveName.forceActiveFocus();
+        musicSaveName.selectAll();
+    }
+
+    // From the Chat tab: switch to Controls and open the card's Save drawer.
+    function saveMusicFromChat() {
+        plasmoidRoot.activeTab = "controls";
+        Qt.callLater(openMusicSave);
+    }
+
     property int nowTickSec: Math.floor(Date.now() / 1000)
 
     // "ai_gen" -> "AI generated", "unsplash" -> "Unsplash"
@@ -125,6 +224,11 @@ PlasmaExtras.Representation {
         function onAuraStateChanged() {
             rep.syncControlsFromState();
         }
+        function onMusicLiveChanged() {
+            if (!rep.plasmoidRoot.musicLive) {
+                rep.musicSaveOpen = false;
+            }
+        }
     }
 
     header: PlasmaExtras.PlasmoidHeading {
@@ -148,6 +252,22 @@ PlasmaExtras.Representation {
                     font: Kirigami.Theme.smallFont
                     opacity: 0.78
                     elide: Text.ElideRight
+                }
+
+                // Live music on a music theme: a quiet note beside the solar line (details on hover),
+                // so the subtitle itself stays short and never clips.
+                Kirigami.Icon {
+                    visible: rep.plasmoidRoot.musicLive
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "music-note-16th"
+                    isMask: true
+                    color: Kirigami.Theme.textColor
+                    opacity: rep.musicStatus === "paused_grace" ? 0.45 : 0.78
+
+                    HoverHandler { id: headerMusicHover }
+                    PlasmaComponents3.ToolTip.visible: headerMusicHover.hovered
+                    PlasmaComponents3.ToolTip.text: rep.musicSummary()
                 }
 
                 PlasmaComponents3.ToolButton {
@@ -328,6 +448,302 @@ PlasmaExtras.Representation {
                 }
             }
 
+            // Now Playing & Mood: only on Live Music or a saved theme that follows music.
+            ColumnLayout {
+                id: musicCard
+                Layout.fillWidth: true
+                visible: rep.activeIsMusic || !!(rep.activeThemeMusic && rep.activeThemeMusic.react_to_music)
+                spacing: Kirigami.Units.smallSpacing
+
+                // Playing: artwork, track, mood, and the two actions.
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: rep.plasmoidRoot.musicLive
+                    spacing: Kirigami.Units.mediumSpacing
+
+                    Rectangle {
+                        id: musicArtBox
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 3
+                        Layout.preferredHeight: Kirigami.Units.gridUnit * 3
+                        Layout.alignment: Qt.AlignTop
+                        radius: Kirigami.Units.cornerRadius
+                        color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
+                        clip: true
+
+                        Image {
+                            id: musicArt
+                            anchors.fill: parent
+                            source: (rep.musicTrack && rep.musicTrack.art_url) ? String(rep.musicTrack.art_url) : ""
+                            sourceSize: Qt.size(128, 128)
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            smooth: true
+                            opacity: rep.musicStatus === "paused_grace" ? 0.55 : 1.0
+                        }
+
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: Kirigami.Units.iconSizes.medium
+                            height: width
+                            visible: musicArt.status !== Image.Ready
+                            source: "media-album-cover-symbolic"
+                            isMask: true
+                            color: Kirigami.Theme.textColor
+                            opacity: 0.45
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+
+                            PlasmaComponents3.Label {
+                                Layout.fillWidth: true
+                                text: (rep.musicTrack && rep.musicTrack.title) ? String(rep.musicTrack.title) : "Live music"
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                visible: !!(rep.music && rep.music.dsp && rep.music.dsp.active)
+                                implicitWidth: dspLabel.implicitWidth + Kirigami.Units.smallSpacing * 2
+                                implicitHeight: dspLabel.implicitHeight + 2
+                                radius: height / 2
+                                color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g,
+                                               Kirigami.Theme.highlightColor.b, 0.18)
+
+                                PlasmaComponents3.Label {
+                                    id: dspLabel
+                                    anchors.centerIn: parent
+                                    text: "Live DSP"
+                                    font: Kirigami.Theme.smallFont
+                                    opacity: 0.85
+                                }
+
+                                HoverHandler { id: dspHover }
+                                PlasmaComponents3.ToolTip.visible: dspHover.hovered
+                                PlasmaComponents3.ToolTip.text: "The mood also follows the sound itself (PipeWire)"
+                            }
+                        }
+
+                        PlasmaComponents3.Label {
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: rep.musicSubtitle()
+                            font: Kirigami.Theme.smallFont
+                            opacity: 0.7
+                            elide: Text.ElideRight
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.mediumSpacing
+
+                            PlasmaComponents3.Label {
+                                Layout.fillWidth: true
+                                text: (rep.musicMood && rep.musicMood.label) ? String(rep.musicMood.label) : "Reading the mood…"
+                                font: Kirigami.Theme.smallFont
+                                opacity: (rep.musicMood && rep.musicMood.label) ? 0.9 : 0.55
+                                elide: Text.ElideRight
+                            }
+                            MoodBar { label: "Energy"; value: rep.moodValue("energy") }
+                            MoodBar { label: "Valence"; value: rep.moodValue("valence") }
+                            MoodBar { label: "Warmth"; value: rep.moodValue("warmth") }
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 0
+
+                        PlasmaComponents3.ToolButton {
+                            Layout.fillWidth: true
+                            icon.name: "document-save-symbolic"
+                            text: "Save theme"
+                            checked: rep.musicSaveOpen // shown pressed while the drawer is open
+                            PlasmaComponents3.ToolTip.text: "Keep this look as a theme of its own"
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            onClicked: rep.musicSaveOpen ? (rep.musicSaveOpen = false) : rep.openMusicSave()
+                        }
+                        PlasmaComponents3.ToolButton {
+                            Layout.fillWidth: true
+                            icon.name: "dialog-cancel-symbolic"
+                            text: "Not music"
+                            opacity: 0.75
+                            PlasmaComponents3.ToolTip.text: "Stop following this source, channel or artist (you can undo)"
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            onClicked: rep.plasmoidRoot.ignoreCurrentMusic()
+                        }
+                    }
+                }
+
+                // Inline "Save theme" drawer: a name and whether the theme keeps following music.
+                ColumnLayout {
+                    id: musicSaveDrawer
+                    Layout.fillWidth: true
+                    visible: rep.musicSaveOpen && rep.plasmoidRoot.musicLive
+                    spacing: Kirigami.Units.smallSpacing
+
+                    function save() {
+                        rep.plasmoidRoot.saveMusicTheme(musicSaveName.text,
+                                                        musicSaveMode.currentIndex === 1 ? "linked" : "snapshot",
+                                                        musicSaveMode.currentIndex === 1);
+                        rep.musicSaveOpen = false;
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        PlasmaComponents3.TextField {
+                            id: musicSaveName
+                            Layout.fillWidth: true
+                            maximumLength: 40
+                            placeholderText: "Name, e.g. Night Drive"
+                            onAccepted: musicSaveDrawer.save()
+                        }
+                        PlasmaComponents3.ComboBox {
+                            id: musicSaveMode
+                            implicitWidth: Kirigami.Units.gridUnit * 8.5 // fixed: avoids an implicitWidth binding loop
+                            model: ["Snapshot", "Follow live music"]
+                        }
+                        PlasmaComponents3.Button {
+                            icon.name: "dialog-ok-apply"
+                            text: "Save"
+                            onClicked: musicSaveDrawer.save()
+                        }
+                        PlasmaComponents3.ToolButton {
+                            icon.name: "dialog-cancel"
+                            text: "Cancel"
+                            display: QQC2.AbstractButton.IconOnly
+                            PlasmaComponents3.ToolTip.text: text
+                            PlasmaComponents3.ToolTip.visible: hovered
+                            onClicked: rep.musicSaveOpen = false
+                        }
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        font: Kirigami.Theme.smallFont
+                        opacity: 0.65
+                        elide: Text.ElideRight
+                        text: musicSaveMode.currentIndex === 1
+                              ? "Keeps this style and shifts with whatever you play next."
+                              : "Keeps this mood exactly as it is now."
+                    }
+                }
+
+                // Idle or off: one quiet line.
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !rep.plasmoidRoot.musicLive
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Kirigami.Icon {
+                        implicitWidth: Kirigami.Units.iconSizes.small
+                        implicitHeight: Kirigami.Units.iconSizes.small
+                        source: "music-note-16th"
+                        isMask: true
+                        color: Kirigami.Theme.textColor
+                        opacity: 0.45
+                    }
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        font: Kirigami.Theme.smallFont
+                        opacity: 0.7
+                        elide: Text.ElideRight
+                        text: rep.musicOff ? "Live music is turned off in Settings"
+                              : (rep.musicStatus === "ignored"
+                                 ? "Ignoring what plays now — play something else to follow it"
+                                 : "Waiting for live music — play Spotify, YouTube Music, or a music stream")
+                    }
+
+                    PlasmaComponents3.ToolButton {
+                        visible: rep.musicOff
+                        icon.name: "configure"
+                        text: "Settings…"
+                        font: Kirigami.Theme.smallFont
+                        onClicked: Plasmoid.internalAction("configure").trigger()
+                    }
+
+                    PlasmaComponents3.ToolButton {
+                        visible: !rep.musicOff && !!(rep.music && (rep.music.spotify_connected || rep.music.spotify_client_id_set))
+                        icon.name: "link-symbolic"
+                        text: "From Spotify URL"
+                        font: Kirigami.Theme.smallFont
+                        checked: rep.musicSeedOpen // shown pressed while the field is open
+                        onClicked: {
+                            rep.musicSeedOpen = !rep.musicSeedOpen;
+                            if (rep.musicSeedOpen) {
+                                musicSeedUrl.forceActiveFocus();
+                            }
+                        }
+                    }
+                }
+
+                // Seed a theme from a Spotify playlist or album link.
+                RowLayout {
+                    id: musicSeedRow
+                    Layout.fillWidth: true
+                    visible: rep.musicSeedOpen && !rep.plasmoidRoot.musicLive && !rep.musicOff
+                    spacing: Kirigami.Units.smallSpacing
+
+                    readonly property bool valid: /^(https?:\/\/open\.spotify\.com\/|spotify:)(.*)(playlist|album)/.test(musicSeedUrl.text.trim())
+
+                    function seed() {
+                        if (!valid) {
+                            return;
+                        }
+                        rep.plasmoidRoot.seedMusicTheme(musicSeedUrl.text, "", "snapshot");
+                        musicSeedUrl.text = "";
+                        rep.musicSeedOpen = false;
+                    }
+
+                    PlasmaComponents3.TextField {
+                        id: musicSeedUrl
+                        Layout.fillWidth: true
+                        placeholderText: "https://open.spotify.com/playlist/…"
+                        onAccepted: musicSeedRow.seed()
+                    }
+                    PlasmaComponents3.Button {
+                        icon.name: "list-add"
+                        text: "Create theme"
+                        enabled: musicSeedRow.valid
+                        onClicked: musicSeedRow.seed()
+                    }
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: rep.plasmoidRoot.lastMusicIgnore !== null
+                    type: Kirigami.MessageType.Information
+                    text: rep.plasmoidRoot.lastMusicIgnore
+                          ? ("Not treating " + rep.plasmoidRoot.lastMusicIgnore.label + " as music")
+                          : ""
+                    actions: [
+                        Kirigami.Action {
+                            text: "Undo"
+                            icon.name: "edit-undo-symbolic"
+                            onTriggered: rep.plasmoidRoot.unignoreMusicSource(rep.plasmoidRoot.lastMusicIgnore.id)
+                        }
+                    ]
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    visible: rep.plasmoidRoot.musicNotice !== "" && rep.plasmoidRoot.lastMusicIgnore === null
+                    text: rep.plasmoidRoot.musicNotice
+                    font: Kirigami.Theme.smallFont
+                    opacity: 0.75
+                    elide: Text.ElideRight
+                }
+            }
+
             // (The "Why?" note with Save / Never show used to sit here too. Cole, 2026-12-04: keep it
             // on the Chat tab only.)
 
@@ -347,7 +763,12 @@ PlasmaExtras.Representation {
                     delegate: Kirigami.Chip {
                         required property var modelData
                         text: modelData.name
-                        icon.name: modelData.kind === "favorites" ? "starred-symbolic" : (modelData.kind === "discover" ? "tools-wizard" : "")
+                        // Live Music gets a note; saved themes that follow music get a quieter one.
+                        icon.name: modelData.kind === "favorites" ? "starred-symbolic"
+                                   : (modelData.kind === "discover" ? "tools-wizard"
+                                   : (modelData.kind === "music" ? "music-note-16th"
+                                   : ((modelData.music && (modelData.music.react_to_music || modelData.music.source_type))
+                                      ? "emblem-music-symbolic" : "")))
                         checkable: true
                         checked: !!modelData.is_active
                         closable: modelData.kind === "custom"
@@ -420,6 +841,7 @@ PlasmaExtras.Representation {
                     onClicked: {
                         themeNameField.text = rep.activeThemeObj.name || "";
                         themeDescField.text = rep.activeThemeObj.description || "";
+                        themeMusicReactCheck.checked = !!(rep.activeThemeMusic && rep.activeThemeMusic.react_to_music);
                         rep.themeEditError = "";
                         rep.editingTheme = true;
                         themeNameField.forceActiveFocus();
@@ -434,8 +856,13 @@ PlasmaExtras.Representation {
                 spacing: Kirigami.Units.smallSpacing
 
                 function save() {
+                    const slug = rep.activeThemeObj.slug;
+                    const wasReact = !!(rep.activeThemeMusic && rep.activeThemeMusic.react_to_music);
+                    if (themeMusicReactCheck.checked !== wasReact) {
+                        rep.plasmoidRoot.setThemeMusicReact(slug, themeMusicReactCheck.checked);
+                    }
                     rep.plasmoidRoot.postApi("/api/theme/edit", {
-                        slug: rep.activeThemeObj.slug,
+                        slug: slug,
                         name: themeNameField.text,
                         description: themeDescField.text
                     }, false, function(res) {
@@ -489,6 +916,16 @@ PlasmaExtras.Representation {
                             : "Aura wrote this description from your chat; edit it to make it yours.";
                         return who + " Looking for: " + (t.prompt || "");
                     }
+                }
+
+                PlasmaComponents3.CheckBox {
+                    id: themeMusicReactCheck
+                    text: "React to live music mood"
+                    PlasmaComponents3.ToolTip.text: rep.musicOff
+                                                    ? "Live music is turned off in Settings; this takes effect once it is on."
+                                                    : "While music plays, this theme's colors and picks lean toward its mood."
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
 
                 PlasmaComponents3.Label {
@@ -1141,6 +1578,40 @@ PlasmaExtras.Representation {
                 ]
             }
 
+            // On a music theme: what is playing, in one slim row, with a quick Save.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: rep.plasmoidRoot.musicReactive
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: "music-note-16th"
+                    isMask: true
+                    color: Kirigami.Theme.textColor
+                    opacity: rep.plasmoidRoot.musicLive ? 0.78 : 0.4
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: rep.musicSummary()
+                    font: Kirigami.Theme.smallFont
+                    opacity: 0.75
+                    elide: Text.ElideRight
+                }
+
+                PlasmaComponents3.ToolButton {
+                    visible: rep.plasmoidRoot.musicLive
+                    icon.name: "document-save-symbolic"
+                    text: "Save theme"
+                    font: Kirigami.Theme.smallFont
+                    PlasmaComponents3.ToolTip.text: "Name this look in Controls and keep it as a theme"
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    onClicked: rep.saveMusicFromChat()
+                }
+            }
+
             ListView {
                 id: chatList
                 Layout.fillWidth: true
@@ -1162,7 +1633,9 @@ PlasmaExtras.Representation {
                     visible: chatList.count === 0
                     iconName: "dialog-messages"
                     text: "Steer your wallpapers"
-                    explanation: "Describe a mood, critique the current wallpaper, or ask for a few picks."
+                    explanation: rep.activeIsMusic
+                                 ? "Aura follows what you play. Describe places or colors to lean toward, or ask it to shift faster or slower."
+                                 : "Describe a mood, critique the current wallpaper, or ask for a few picks."
                 }
 
                 delegate: ColumnLayout {
@@ -1285,14 +1758,25 @@ PlasmaExtras.Representation {
                 spacing: Kirigami.Units.smallSpacing
 
                 Repeater {
-                    model: ["Show 4 fresh picks", "Darker & moodier", "Less cluttered", "Broaden variety"]
+                    model: rep.activeIsMusic
+                           ? ["Rainy Japanese cities", "Warmer accents", "Shift faster with music", "Save this vibe"]
+                           : ["Show 4 fresh picks", "Darker & moodier", "Less cluttered", "Broaden variety"]
                     delegate: PlasmaComponents3.Button {
                         required property string modelData
+                        readonly property bool isSave: modelData === "Save this vibe"
                         text: modelData
-                        enabled: !rep.plasmoidRoot.chatBusy
-                        onClicked: rep.plasmoidRoot.sendChat(modelData === "Broaden variety"
-                                                             ? "Reset narrow filters and broaden variety for this theme"
-                                                             : modelData)
+                        icon.name: isSave ? "document-save-symbolic" : ""
+                        // Saving needs something playing; the rest are ordinary chat requests.
+                        enabled: isSave ? rep.plasmoidRoot.musicLive : !rep.plasmoidRoot.chatBusy
+                        onClicked: {
+                            if (isSave) {
+                                rep.saveMusicFromChat();
+                            } else {
+                                rep.plasmoidRoot.sendChat(modelData === "Broaden variety"
+                                                          ? "Reset narrow filters and broaden variety for this theme"
+                                                          : modelData);
+                            }
+                        }
                     }
                 }
             }
@@ -1378,6 +1862,42 @@ PlasmaExtras.Representation {
             }
         }
 
+    }
+
+    // A slim 0…1 bar for the music card (Energy / Valence / Warmth); the exact value is on hover.
+    component MoodBar: RowLayout {
+        id: moodBar
+        required property string label
+        required property real value
+        spacing: Kirigami.Units.smallSpacing
+
+        PlasmaComponents3.Label {
+            text: moodBar.label
+            font: Kirigami.Theme.smallFont
+            opacity: 0.6
+        }
+
+        Rectangle {
+            implicitWidth: Kirigami.Units.gridUnit * 2
+            implicitHeight: 4
+            Layout.alignment: Qt.AlignVCenter
+            radius: 2
+            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
+
+            Rectangle {
+                width: parent.width * moodBar.value
+                height: parent.height
+                radius: 2
+                color: Kirigami.Theme.highlightColor
+                Behavior on width {
+                    NumberAnimation { duration: Kirigami.Units.longDuration }
+                }
+            }
+        }
+
+        HoverHandler { id: moodHover }
+        PlasmaComponents3.ToolTip.visible: moodHover.hovered
+        PlasmaComponents3.ToolTip.text: moodBar.label + ": " + Math.round(moodBar.value * 100) + "%"
     }
 
     // Optional "Why?" note, then Save / Never show. The note goes with whichever button is pressed;

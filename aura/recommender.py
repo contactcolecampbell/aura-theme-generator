@@ -127,6 +127,77 @@ def build_visual_preference(samples: list[dict[str, Any]]) -> VisualPreference:
     )
 
 
+MUSIC_MOOD_SCORE_LIMIT = 0.65
+
+
+def _mood_unit(mood_target: dict[str, Any], key: str, default: float) -> float:
+    raw = mood_target.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, min(1.0, val))
+
+
+def music_mood_score(
+    features: ImageFeatures,
+    *,
+    tags: list[str],
+    title: str,
+    mood_target: dict[str, Any],
+) -> float:
+    """Bounded score in [-0.65, +0.65] aligning a wallpaper with live music energy/valence/hue/keywords."""
+    energy = _mood_unit(mood_target, "energy", 0.5)
+    valence = _mood_unit(mood_target, "valence", 0.5)
+    total = 0.0
+
+    # Saturation follows energy/valence
+    target_sat = 0.15 + 0.55 * (0.6 * energy + 0.4 * valence)
+    total += max(-0.25, min(0.25, 0.25 - 1.0 * abs(features.saturation - target_sat)))
+
+    # Busyness: calm music prefers calm images, energetic music tolerates busier ones
+    target_busy = 0.12 + 0.6 * energy
+    busy_term = 0.2 - 0.8 * abs(features.busyness - target_busy)
+    if energy < 0.35 and features.busyness > target_busy:
+        busy_term -= 0.5 * (features.busyness - target_busy)
+    total += max(-0.25, min(0.2, busy_term))
+
+    # Circular hue proximity (only when the wallpaper actually has a meaningful hue)
+    hue_bias = mood_target.get("hue_bias_deg")
+    if hue_bias is not None and not isinstance(hue_bias, bool):
+        try:
+            hue_target = float(hue_bias) % 360.0
+        except (TypeError, ValueError):
+            hue_target = None
+        wp_hue = features.dominant_hue_deg
+        if (
+            hue_target is not None
+            and wp_hue is not None
+            and math.isfinite(float(wp_hue))
+            and features.saturation >= 0.08
+        ):
+            diff = abs(((float(wp_hue) - hue_target + 540.0) % 360.0) - 180.0)
+            total += max(-0.2, min(0.2, 0.2 - 0.4 * (diff / 180.0) * 1.5))
+
+    # Keyword / visual-motif overlap with title + tags
+    terms: list[str] = []
+    for key in ("keywords", "visual_motifs"):
+        raw = mood_target.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            terms.extend(str(t).strip().lower() for t in raw if str(t).strip())
+    if terms:
+        haystack = " ".join([title.lower()] + [str(t).lower() for t in tags])
+        hits = sum(1 for t in dict.fromkeys(terms) if t in haystack)
+        total += min(0.2, 0.08 * hits)
+
+    limit = MUSIC_MOOD_SCORE_LIMIT
+    return float(max(-limit, min(limit, total)))
+
+
 def score_candidate(
     features: ImageFeatures,
     *,
@@ -142,8 +213,12 @@ def score_candidate(
     visual_pref: VisualPreference | None = None,
     recent_sources: list[str] | None = None,
     jitter: float = 0.0,
+    mood_target: dict[str, Any] | None = None,
 ) -> float:
-    """Score a wallpaper candidate from solar luma fit, display fit, tags, and taste."""
+    """Score a wallpaper candidate from solar luma fit, display fit, tags, and taste.
+
+    ``mood_target`` (live music mood) adds a bounded +/-0.65 bonus so solar luma fit stays dominant.
+    """
     score = 1.0
 
     # 1. Solar luminance fit (dominant factor so daytime/nighttime photos don't mix)
@@ -205,6 +280,10 @@ def score_candidate(
     # 5. Source diversity bonus
     if recent_sources and source not in recent_sources[:3]:
         score += 0.12
+
+    # 6. Live music mood alignment (bounded; None keeps legacy behavior exactly)
+    if mood_target:
+        score += music_mood_score(features, tags=tags, title=title, mood_target=mood_target)
 
     return float(score + jitter)
 
@@ -275,6 +354,7 @@ def select_next_wallpaper(
     now: float | None = None,
     rng: random.Random | None = None,
     allow_luma_fallback: bool = False,
+    mood_target: dict[str, Any] | None = None,
 ) -> SelectionDecision:
     """Select the next wallpaper according to theme kind, solar phase, bans, and replay math."""
     ts = now if now is not None else time.time()
@@ -432,6 +512,7 @@ def select_next_wallpaper(
                 visual_pref=vis_pref,
                 recent_sources=recent_sources,
                 jitter=rand.uniform(0.0, 0.04),
+                mood_target=mood_target,
             )
             # Blend with DB match_score
             total_sc = 0.5 * float(wp.get("match_score") or 0.0) + sc
@@ -527,10 +608,39 @@ def select_next_wallpaper(
             return SelectionDecision(fresh_candidates[0], False, "theme_fallback")
         # Pick highest match_score among top candidates, interleaving AI picks with real photos
         recent_sources = [str(h.get("source") or "") for h in db.get_recent_history(3)]
-        top = fresh_candidates[:4]
+        # Music mood widens the pool slightly so mood alignment can actually influence the pick
+        top = fresh_candidates[: (10 if mood_target else 4)]
+
+        def _mood_rank(wp: dict[str, Any]) -> float:
+            feats = features_from_dict(
+                {
+                    "mean_luma": wp.get("mean_luma"),
+                    "saturation": wp.get("saturation"),
+                    "busyness": wp.get("busyness"),
+                    "dominant_hue_deg": wp.get("dominant_hue"),
+                },
+                width=int(wp.get("width") or 0),
+                height=int(wp.get("height") or 0),
+                phash=int(wp.get("phash") or 0),
+            )
+            return 0.5 * score_candidate(
+                feats,
+                tags=wp.get("tags") or [],
+                title=str(wp.get("title") or ""),
+                source=str(wp.get("source") or ""),
+                target_luma_range=solar_state.target_luma_range,
+                display_w=2560,
+                display_h=1600,
+                prompt_terms=[],
+                boost_tags=[],
+                avoid_tags=[],
+                mood_target=mood_target,
+            )
 
         def _fresh_rank(wp: dict[str, Any]) -> float:
             sc = float(wp.get("match_score") or 0.0) + rand.uniform(0.0, 0.03)
+            if mood_target:
+                sc += _mood_rank(wp)
             if config.ai_wallpapers_enabled and config.ai_wallpaper_ratio > 0.0:
                 is_ai = wp.get("source") == "ai_gen"
                 if recent_sources[:1] == ["ai_gen"] and not is_ai:

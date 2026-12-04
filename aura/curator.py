@@ -38,6 +38,195 @@ _PICK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SAVE_THEME_RE = re.compile(
+    r"\bsave\s+(?:this(?:\s+vibe)?|the\s+(?:current\s+)?vibe|(?:this\s+|the\s+|current\s+)?vibe)?\s*as\s+(?P<name>[^,.;!?\n(]+)",
+    re.IGNORECASE,
+)
+_SAVE_LINKED_RE = re.compile(r"\b(?:playlist|album|follow(?:ing)?)\b", re.IGNORECASE)
+_IGNORE_SOURCE_RE = re.compile(
+    r"\b(?:not\s+music|ignore\s+this\s+(?:channel|source|track|tab|app)|stop\s+syncing\s+(?:to|with)\s+this)\b",
+    re.IGNORECASE,
+)
+_WARMER_RE = re.compile(r"\b(?:warmer|more\s+warm(?:th)?)\b", re.IGNORECASE)
+_COOLER_RE = re.compile(r"\b(?:cooler|more\s+cool)\b", re.IGNORECASE)
+_MORE_ENERGY_RE = re.compile(r"\b(?:more\s+energetic|more\s+energy|energi[sz]e)\b", re.IGNORECASE)
+_CALMER_RE = re.compile(r"\b(?:calmer|less\s+energetic|less\s+energy)\b", re.IGNORECASE)
+_SHIFT_FAST_RE = re.compile(r"\b(?:shift\s+faster|react\s+faster|reactive|more\s+reactive)\b", re.IGNORECASE)
+_SHIFT_SLOW_RE = re.compile(
+    r"\b(?:shift\s+slower|react\s+slower|less\s+reactive|slower|keep\s+it\s+calm|stay\s+calm)\b",
+    re.IGNORECASE,
+)
+_IGNORE_SOLAR_RE = re.compile(r"\b(?:ignore\s+(?:the\s+)?time\s+of\s+day|follow\s+(?:the\s+)?music\s+light)\b", re.IGNORECASE)
+_FOLLOW_SOLAR_RE = re.compile(r"\b(?:follow|respect|use)\s+(?:the\s+)?(?:time\s+of\s+day|sun(?:light)?)\b", re.IGNORECASE)
+_MUSIC_FILLER = frozenset(
+    "make set please the accents accent and a bit little more it this them colors colours palette lot to be feel "
+    "feeling can you could now just also but then".split()
+)
+_MUSIC_STEP = 0.2
+
+
+def _clamp_num(val: Any, lo: float, hi: float) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return None
+    if x != x or x in (float("inf"), float("-inf")):
+        return None
+    return max(lo, min(hi, x))
+
+
+def _sanitize_music_overrides(raw: Any) -> dict[str, Any]:
+    """Clamp/validate steering overrides for live music styling."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, lo, hi in (
+        ("warmth_bias", -0.5, 0.5),
+        ("energy_bias", -0.5, 0.5),
+        ("shift_sensitivity", 0.0, 1.0),
+        ("album_art_weight", 0.0, 1.0),
+    ):
+        val = _clamp_num(raw.get(key), lo, hi)
+        if val is not None:
+            out[key] = round(val, 3)
+    solar = raw.get("override_solar")
+    if isinstance(solar, bool):
+        out["override_solar"] = solar
+    elif isinstance(solar, str) and solar.strip().lower() in ("true", "false"):
+        out["override_solar"] = solar.strip().lower() == "true"
+    return out
+
+
+def _current_music_overrides(music_config: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(music_config, dict):
+        return {}
+    nested = music_config.get("music_overrides")
+    return _sanitize_music_overrides(nested if isinstance(nested, dict) else music_config)
+
+
+def _clean_theme_name(raw: Any) -> str:
+    name = re.sub(r"\s+", " ", str(raw or "")).strip(" \t\"'`.,;:!?")
+    return name[:60].strip()
+
+
+def _parse_music_commands(msg: str, music_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Deterministically parse live-music steering phrases; returns overrides, save/ignore flags and leftover text."""
+    base = _current_music_overrides(music_config)
+    overrides: dict[str, Any] = {}
+    remainder = msg
+    notes: list[str] = []
+
+    def _strip(rx: re.Pattern[str]) -> None:
+        nonlocal remainder
+        remainder = rx.sub(" ", remainder)
+
+    ignore = bool(_IGNORE_SOURCE_RE.search(msg))
+    if ignore:
+        _strip(_IGNORE_SOURCE_RE)
+        notes.append("stop syncing to this source")
+
+    save_name = ""
+    save_mode = ""
+    save_m = _SAVE_THEME_RE.search(msg)
+    if save_m:
+        candidate_name = _clean_theme_name(save_m.group("name"))
+        if candidate_name.lower() not in {
+            "favorite",
+            "favourite",
+            "favorites",
+            "favourites",
+            "a favorite",
+            "a favourite",
+        }:
+            save_name = candidate_name
+        if save_name:
+            save_mode = "linked" if _SAVE_LINKED_RE.search(msg) else "snapshot"
+            remainder = remainder.replace(save_m.group(0), " ")
+            notes.append(f"save this vibe as '{save_name}'")
+
+    def _bump(key: str, delta: float, lo: float, hi: float) -> float:
+        current = overrides.get(key, base.get(key, 0.0 if lo < 0 else 0.5))
+        return round(max(lo, min(hi, float(current) + delta)), 3)
+
+    if _WARMER_RE.search(msg) and not _COOLER_RE.search(msg):
+        overrides["warmth_bias"] = _bump("warmth_bias", _MUSIC_STEP, -0.5, 0.5)
+        notes.append("warmer accents")
+        _strip(_WARMER_RE)
+    elif _COOLER_RE.search(msg) and not _WARMER_RE.search(msg):
+        overrides["warmth_bias"] = _bump("warmth_bias", -_MUSIC_STEP, -0.5, 0.5)
+        notes.append("cooler accents")
+        _strip(_COOLER_RE)
+
+    if _MORE_ENERGY_RE.search(msg) and not _CALMER_RE.search(msg):
+        overrides["energy_bias"] = _bump("energy_bias", _MUSIC_STEP, -0.5, 0.5)
+        notes.append("more energetic")
+        _strip(_MORE_ENERGY_RE)
+    elif _CALMER_RE.search(msg) and not _MORE_ENERGY_RE.search(msg):
+        overrides["energy_bias"] = _bump("energy_bias", -_MUSIC_STEP, -0.5, 0.5)
+        notes.append("calmer")
+        _strip(_CALMER_RE)
+
+    if _SHIFT_FAST_RE.search(msg):
+        overrides["shift_sensitivity"] = 0.85
+        notes.append("shift faster with the music")
+        _strip(_SHIFT_FAST_RE)
+    elif _SHIFT_SLOW_RE.search(msg):
+        overrides["shift_sensitivity"] = 0.25
+        notes.append("shift more slowly")
+        _strip(_SHIFT_SLOW_RE)
+
+    if _IGNORE_SOLAR_RE.search(msg):
+        overrides["override_solar"] = True
+        notes.append("follow music light over time of day")
+        _strip(_IGNORE_SOLAR_RE)
+    elif _FOLLOW_SOLAR_RE.search(msg):
+        overrides["override_solar"] = False
+        notes.append("follow time of day")
+        _strip(_FOLLOW_SOLAR_RE)
+
+    tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z'-]*", remainder) if t.lower() not in _MUSIC_FILLER]
+    leftover = " ".join(tokens) if tokens else ""
+    found = bool(overrides or save_name or ignore)
+    return {
+        "found": found,
+        "overrides": overrides,
+        "save_theme_name": save_name,
+        "save_theme_mode": save_mode,
+        "ignore_current_source": ignore,
+        "visual_message": leftover if found else msg,
+        "notes": notes,
+    }
+
+
+def _music_active(
+    theme: dict[str, Any] | None,
+    music_state: dict[str, Any] | None,
+) -> bool:
+    if isinstance(music_state, dict) and music_state.get("enabled") is False:
+        return False
+    th = theme or {}
+    if str(th.get("kind") or "") == "music":
+        return True
+    mcfg = th.get("music")
+    return isinstance(mcfg, dict) and bool(mcfg.get("react_to_music"))
+
+
+def _compact_music_context(obj: Any, depth: int = 0) -> Any:
+    """Shrink music state/config into small JSON-safe context for the LLM."""
+    if isinstance(obj, dict):
+        if depth >= 2:
+            return None
+        return {str(k)[:40]: _compact_music_context(v, depth + 1) for k, v in list(obj.items())[:20]}
+    if isinstance(obj, (list, tuple, set)):
+        return [_compact_music_context(v, depth + 1) for v in list(obj)[:8]]
+    if isinstance(obj, float):
+        return round(obj, 3)
+    if isinstance(obj, (int, bool)) or obj is None:
+        return obj
+    return str(obj)[:120]
+
 
 def _clean_str_list(raw: Any, limit: int = 8) -> list[str]:
     if not isinstance(raw, list):
@@ -87,10 +276,53 @@ def _deterministic_curator_fallback(
     theme_prompt: str,
     taste: dict[str, Any],
     queries: dict[str, Any],
+    music_active: bool = False,
+    music_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     msg = user_message.strip()
+    music_cmd: dict[str, Any] = {
+        "found": False,
+        "overrides": {},
+        "save_theme_name": "",
+        "save_theme_mode": "",
+        "ignore_current_source": False,
+        "visual_message": msg,
+        "notes": [],
+    }
+    if music_active:
+        music_cmd = _parse_music_commands(msg, music_config)
     ban_current = bool(_BAN_RE.search(msg))
-    fav_current = bool(_FAV_RE.search(msg)) and not ban_current
+    fav_current = bool(_FAV_RE.search(msg)) and not ban_current and not music_cmd["save_theme_name"]
+    music_extra: dict[str, Any] = {
+        "music_overrides": dict(music_cmd["overrides"]),
+        "save_theme_name": music_cmd["save_theme_name"],
+        "save_theme_mode": music_cmd["save_theme_mode"],
+        "ignore_current_source": bool(music_cmd["ignore_current_source"]),
+    }
+    if music_cmd["found"]:
+        # Music-control phrases must not pollute the visual lens; only leftover subject words steer it.
+        msg = music_cmd["visual_message"]
+        visual_ask = bool(extract_keywords(msg, limit=3)) if msg else False
+        updated_taste = apply_steer_deterministic(taste, msg) if visual_ask else dict(taste)
+        sanitized_q = _sanitize_phase_queries(
+            build_deterministic_queries(theme_prompt, updated_taste),
+            build_deterministic_queries(theme_prompt, updated_taste),
+        )
+        action = "refresh_picks" if (visual_ask and not music_cmd["ignore_current_source"]) else "none"
+        reply = "Got it — " + ", ".join(music_cmd["notes"]) + "."
+        return {
+            "reply": reply[:400],
+            "action": action,
+            "reset_filters": False,
+            "search_queries": sanitized_q,
+            "aesthetic_rubric": list(updated_taste.get("aesthetic_rubric") or []),
+            "subject_boosts": list(updated_taste.get("subject_boosts") or []),
+            "avoid_subjects": list(updated_taste.get("avoid_subjects") or []),
+            "ban_current": ban_current,
+            "favorite_current": fav_current,
+            "provider": "deterministic",
+            **music_extra,
+        }
     wants_reset = bool(_RESET_RE.search(msg))
 
     if wants_reset:
@@ -141,6 +373,7 @@ def _deterministic_curator_fallback(
             "ban_current": ban_current,
             "favorite_current": fav_current,
             "provider": "deterministic",
+            **music_extra,
         }
 
     updated_taste = apply_steer_deterministic(taste, msg)
@@ -159,6 +392,7 @@ def _deterministic_curator_fallback(
         "ban_current": ban_current,
         "favorite_current": fav_current,
         "provider": "deterministic",
+        **music_extra,
     }
 
 
@@ -176,14 +410,19 @@ async def run_curator_turn(
     is_dark: bool,
     chat_history: list[dict[str, Any]],
     ai_wallpapers_enabled: bool = False,
+    music_state: dict[str, Any] | None = None,
+    music_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one conversational wallpaper-curator turn, returning structured actions and sanitized queries."""
     theme_prompt = str(theme.get("prompt") or theme.get("name") or "alpine landscape")
+    music_on = _music_active(theme, music_state)
     fallback = _deterministic_curator_fallback(
         user_message=user_message,
         theme_prompt=theme_prompt,
         taste=taste,
         queries=queries,
+        music_active=music_on,
+        music_config=music_config,
     )
 
     if llm.resolve_backend()[0] == "none":
@@ -222,6 +461,25 @@ async def run_curator_turn(
         '  "favorite_current": false\n'
         "}"
     )
+    if music_on:
+        system_prompt += (
+            "\n\nLIVE MUSIC MODE IS ACTIVE:\n"
+            "Live music supplies the dynamic MOOD stream (palette warmth/energy, wallpaper saturation/busyness/hue); "
+            "the user's chat shapes the visual LENS: subjects, settings, and style that search_queries, subject_boosts, "
+            "avoid_subjects and aesthetic_rubric should express. Never put song titles, artist names, or mood adjectives "
+            "into search_queries; keep them concrete visual subjects.\n"
+            "Optionally set music_overrides (omit keys you do not change): "
+            '{"warmth_bias": -0.5..0.5 (negative cooler, positive warmer), "energy_bias": -0.5..0.5, '
+            '"shift_sensitivity": 0..1 (how fast visuals follow the music), "override_solar": true|false '
+            "(true = music light overrides time of day), \"album_art_weight\": 0..1}.\n"
+            'If the user asks to save the current music vibe as a theme, set save_theme_name and save_theme_mode: '
+            '"snapshot" (freeze today\'s vibe) or "linked" (keep following the playlist/album/music). Otherwise leave '
+            'save_theme_name "" and save_theme_mode "".\n'
+            "If the user says the current track/channel/source is not music or asks to stop syncing to it, "
+            'set ignore_current_source=true and action="none".\n'
+            "Also include these keys in the JSON: "
+            '"music_overrides": {}, "save_theme_name": "", "save_theme_mode": "", "ignore_current_source": false.'
+        )
 
     messages: list[dict[str, str]] = []
     for past in chat_history[-8:]:
@@ -257,6 +515,10 @@ async def run_curator_turn(
         },
         "user_message": user_message,
     }
+    if music_on:
+        context_obj["music_state"] = _compact_music_context(music_state or theme.get("music") or {})
+        context_obj["music_config"] = _compact_music_context(music_config or {})
+        context_obj["theme_kind"] = theme.get("kind")
     messages.append(
         {
             "role": "user",
@@ -304,6 +566,24 @@ async def run_curator_turn(
     det_fallback_q = build_deterministic_queries(theme_prompt, det_seed_taste)
     sanitized_q = _sanitize_phase_queries(parsed.get("search_queries"), det_fallback_q)
 
+    music_overrides: dict[str, Any] = {}
+    save_name = ""
+    save_mode = ""
+    ignore_source = False
+    if music_on:
+        music_overrides = dict(fallback["music_overrides"])
+        music_overrides.update(_sanitize_music_overrides(parsed.get("music_overrides")))
+        if "save_theme_name" in parsed:
+            save_name = _clean_theme_name(parsed.get("save_theme_name"))
+        else:
+            save_name = fallback["save_theme_name"]
+        if save_name:
+            mode_raw = str(parsed.get("save_theme_mode") or fallback["save_theme_mode"] or "").strip().lower()
+            save_mode = mode_raw if mode_raw in ("snapshot", "linked") else "snapshot"
+        ignore_source = bool(parsed.get("ignore_current_source", fallback["ignore_current_source"]))
+        if ignore_source:
+            action = "none"
+
     return {
         "reply": reply,
         "action": action,
@@ -313,6 +593,10 @@ async def run_curator_turn(
         "subject_boosts": subject_boosts,
         "avoid_subjects": avoid_subjects,
         "ban_current": bool(parsed.get("ban_current", False)),
-        "favorite_current": bool(parsed.get("favorite_current", False)),
+        "favorite_current": bool(parsed.get("favorite_current", False)) and not save_name,
         "provider": provider,
+        "music_overrides": music_overrides,
+        "save_theme_name": save_name,
+        "save_theme_mode": save_mode,
+        "ignore_current_source": ignore_source,
     }

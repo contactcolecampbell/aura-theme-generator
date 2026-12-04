@@ -24,6 +24,8 @@ KCM.SimpleKCM {
     readonly property var imaginationIds: ["never", "sometimes", "often"]
     readonly property var driftModeIds: ["off", "fast", "continuous"]
     readonly property var braveSeedIds: ["surface", "accent"]
+    readonly property var musicPaceIds: ["calm", "smooth", "reactive"]
+    property string ignoreError: ""
     property var auraStateMeta: ({}) // /api/state extras (e.g. brave_policy); not part of currentSettings()
     property var imageStatus: ({}) // local generator status from aurad
     property string localModelKey: "z-image-turbo"
@@ -84,7 +86,14 @@ KCM.SimpleKCM {
             local_ai_model: page.localModelKey,
             overnight_ai_count: typedValue(overnightSpin),
             overnight_start_hour: overnightStartCombo.currentIndex,
-            overnight_end_hour: overnightEndCombo.currentIndex
+            overnight_end_hour: overnightEndCombo.currentIndex,
+            music_enabled: musicEnabledCheck.checked,
+            music_sources_apps: musicAppsCheck.checked,
+            music_sources_web_music: musicWebCheck.checked,
+            music_sources_youtube: musicYoutubeCheck.checked,
+            music_pipewire_dsp: musicDspCheck.checked,
+            music_shift_sensitivity: musicPaceIds[musicPaceCombo.currentIndex] || "smooth",
+            music_override_solar: musicOverrideSolarCheck.checked
         };
     }
 
@@ -135,6 +144,58 @@ KCM.SimpleKCM {
         if (cfg.overnight_end_hour !== undefined) {
             overnightEndCombo.currentIndex = Number(cfg.overnight_end_hour) % 24;
         }
+        musicEnabledCheck.checked = cfg.music_enabled !== false;
+        musicAppsCheck.checked = cfg.music_sources_apps !== false;
+        musicWebCheck.checked = cfg.music_sources_web_music !== false;
+        musicYoutubeCheck.checked = cfg.music_sources_youtube !== false;
+        musicDspCheck.checked = cfg.music_pipewire_dsp !== false;
+        musicPaceCombo.currentIndex = Math.max(0, musicPaceIds.indexOf(String(cfg.music_shift_sensitivity || "smooth").toLowerCase()));
+        musicOverrideSolarCheck.checked = !!cfg.music_override_solar;
+    }
+
+    function fetchMeta() {
+        const meta = new XMLHttpRequest();
+        meta.open("GET", apiBase + "/api/state");
+        meta.onreadystatechange = function() {
+            if (meta.readyState !== XMLHttpRequest.DONE || meta.status !== 200) {
+                return;
+            }
+            try {
+                page.auraStateMeta = JSON.parse(meta.responseText) || {};
+            } catch (e) {
+                page.auraStateMeta = {};
+            }
+        };
+        meta.send();
+    }
+
+    // Stop ignoring a source added with "Not music" in the popup; this applies at once (no Apply).
+    function unignore(id) {
+        page.ignoreError = "";
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", apiBase + "/api/music/unignore");
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) {
+                return;
+            }
+            try {
+                let res = {};
+                try {
+                    res = JSON.parse(xhr.responseText || "{}") || {};
+                } catch (e) {
+                    res = {};
+                }
+                if (xhr.status !== 200 || res.ok === false) {
+                    page.ignoreError = res.error || (xhr.status === 0 ? "Aura's service (aurad) is not running."
+                                                                       : "HTTP " + xhr.status);
+                }
+                page.fetchMeta();
+            } catch (e) {
+                // the dialog was closed before aurad answered
+            }
+        };
+        xhr.send(JSON.stringify({id: id}));
     }
 
     function load() {
@@ -158,19 +219,7 @@ KCM.SimpleKCM {
         };
         status.send();
 
-        const meta = new XMLHttpRequest();
-        meta.open("GET", apiBase + "/api/state");
-        meta.onreadystatechange = function() {
-            if (meta.readyState !== XMLHttpRequest.DONE || meta.status !== 200) {
-                return;
-            }
-            try {
-                page.auraStateMeta = JSON.parse(meta.responseText) || {};
-            } catch (e) {
-                page.auraStateMeta = {};
-            }
-        };
-        meta.send();
+        fetchMeta();
     }
 
     // Plasma's configure dialog calls this on Apply / OK. The page counts as saved at once; if aurad
@@ -346,6 +395,128 @@ KCM.SimpleKCM {
                 }
                 return "To compare with Brave's built-in theme, turn this off and choose QT or GTK in "
                        + "Brave's Appearance settings.";
+            }
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: "Music"
+        }
+
+        QQC2.CheckBox {
+            id: musicEnabledCheck
+            Kirigami.FormData.label: "Live music:"
+            text: "Enable live music theming"
+            checked: true
+        }
+
+        QQC2.CheckBox {
+            id: musicAppsCheck
+            Kirigami.FormData.label: "Listen to:"
+            enabled: musicEnabledCheck.checked
+            text: "Dedicated music apps (Spotify, local players)"
+            checked: true
+        }
+
+        QQC2.CheckBox {
+            id: musicWebCheck
+            enabled: musicEnabledCheck.checked
+            text: "Music websites (YouTube Music, Bandcamp, SoundCloud)"
+            checked: true
+        }
+
+        QQC2.CheckBox {
+            id: musicYoutubeCheck
+            enabled: musicEnabledCheck.checked
+            text: "YouTube & browser video (strict music gate)"
+            checked: true
+        }
+
+        QQC2.CheckBox {
+            id: musicDspCheck
+            enabled: musicEnabledCheck.checked
+            text: "Local PipeWire audio analysis (live sets & speech filter)"
+            checked: true
+        }
+
+        QQC2.ComboBox {
+            id: musicPaceCombo
+            Kirigami.FormData.label: "Mood shift pace:"
+            enabled: musicEnabledCheck.checked
+            implicitWidth: Kirigami.Units.gridUnit * 8 // fixed: avoids an implicitWidth binding loop
+            model: ["Calm", "Smooth", "Reactive"]
+            currentIndex: 1
+        }
+
+        QQC2.CheckBox {
+            id: musicOverrideSolarCheck
+            enabled: musicEnabledCheck.checked
+            text: "Let music override Light/Dark"
+        }
+
+        QQC2.Label {
+            visible: musicEnabledCheck.checked
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: "Only the Live Music theme, and saved themes set to react to music, follow what you play. "
+                  + "Audio sampling stays local; track titles and artists may be sent to your configured AI model when enabled."
+                  + (page.auraStateMeta.music && page.auraStateMeta.music.plasma_browser_integration_detected === false
+                     && (musicWebCheck.checked || musicYoutubeCheck.checked)
+                     ? " Browser music needs the Plasma Browser Integration extension." : "")
+        }
+
+        ColumnLayout {
+            Kirigami.FormData.label: "Ignored sources:"
+            Kirigami.FormData.labelAlignment: Qt.AlignTop
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            spacing: 0
+
+            readonly property var ignored: (page.auraStateMeta.music && page.auraStateMeta.music.ignored_sources) || []
+
+            QQC2.Label {
+                visible: parent.ignored.length === 0
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+                opacity: 0.6
+                text: "None. Press Not music in the popup to stop following a source."
+            }
+
+            Repeater {
+                model: parent.ignored
+                delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: String(modelData.label || modelData.match_value || "")
+                        elide: Text.ElideRight
+                    }
+                    QQC2.Label {
+                        text: String(modelData.match_kind || "").replace(/_/g, " ")
+                        font: Kirigami.Theme.smallFont
+                        opacity: 0.6
+                    }
+                    QQC2.ToolButton {
+                        icon.name: "edit-delete-remove"
+                        text: "Remove"
+                        display: QQC2.AbstractButton.IconOnly
+                        QQC2.ToolTip.text: "Follow " + String(modelData.label || "this source") + " again"
+                        QQC2.ToolTip.visible: hovered
+                        onClicked: page.unignore(modelData.id)
+                    }
+                }
+            }
+
+            QQC2.Label {
+                visible: page.ignoreError !== ""
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Kirigami.Theme.negativeTextColor
+                text: "Could not remove: " + page.ignoreError
             }
         }
 
