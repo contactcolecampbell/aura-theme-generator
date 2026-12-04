@@ -205,7 +205,15 @@ class TestDirectScene(unittest.TestCase):
         # to be a purpose for anything being in frame ... docked at a mast or something like that".
         self.assertIn("moored by its nose to the top of a tall, rust-streaked steel lattice mooring mast", airship)
         self.assertIn("Never an airship flying free across the sky", airship)
-        self.assertIn("Show the work at the mast's foot", airship)
+        # flying-live5: perspective, light and scale were off and the airship had become the subject;
+        # flying things "should be placed only as relevant to the photo and don't need to be in
+        # every render".
+        self.assertIn("The place is the subject and the airship a supporting detail in the background", airship)
+        self.assertIn("lit only by the scene's own light", airship)
+        self.assertIn("same eye level and lens as the rest of the photograph", airship)
+        for touch in (lanterns, airship):
+            self.assertIn("Use it only if the place you picture has a natural spot for it", touch)
+        self.assertEqual(FLYING_SHARE, 0.15)
         self.assertNotIn("far off", airship)
         self.assertIn("never clean or brand-new against a rough scene", TOUCH_ON)  # every touch
         self.assertIn("It has a purpose there that the frame shows", TOUCH_ON)
@@ -218,12 +226,11 @@ class TestDirectScene(unittest.TestCase):
     def test_flying_touch_suits_the_theme_and_comes_after_dark(self) -> None:
         rng = random.Random(3)
         self.assertAlmostEqual(sum(wants_flying_touch(rng) for _ in range(4000)) / 4000, FLYING_SHARE, delta=0.03)
-        self.assertEqual(pick_flying_touch("Tokyo Streets tokyo streets", rng), "lanterns")
-        self.assertEqual(pick_flying_touch("Skiing The Alps skiing the alps", rng), "airship")
-        self.assertEqual({pick_flying_touch("Christmas christmas lights, snow and warmth", rng) for _ in range(40)},
-                         {"lanterns", "airship"})
-        self.assertEqual({pick_flying_touch("Cyberpunk Landscapes neon city landscapes", rng) for _ in range(40)},
-                         {"lanterns", "airship"})
+        self.assertEqual(pick_flying_touch("Tokyo Streets tokyo streets"), "lanterns")
+        self.assertEqual(pick_flying_touch("Skiing The Alps skiing the alps"), "airship")
+        # Only where the theme's places call for one: none for a theme that is both or neither.
+        self.assertEqual(pick_flying_touch("Christmas christmas lights, snow and warmth"), "")
+        self.assertEqual(pick_flying_touch("Cyberpunk Landscapes neon city landscapes"), "")
         args: dict[str, Any] = dict(
             theme_name="Tokyo Streets", theme_prompt="tokyo streets", theme_kind="custom", solar_phase="night",
             is_dark=True, theme_taste={}, global_taste={}, examples=[], recent_scenes=[], favorite_titles=[],

@@ -86,14 +86,14 @@ movie spaceships, cliff faces as the subject, telephoto skylines or stacked clic
 believable made-up detail, like sky lanterns under an aurora or a stone giant half-buried in the snow
 (Sometimes = about 1 in 3). Every touch shares the scene's age and weather (worn, weathered, dusted with the
 same snow or haze), never clean or brand-new against a rough scene, and has a purpose the frame shows: it is in
-use, moored, tended or part of the place's life, never set down only as decoration. After dark, one touch in
-four is a flying thing, and the code picks which one from the theme (`TOUCH_FLYING` in `aura/art_director.py`):
-a few paper lanterns drifting at roof height for town and city themes, with the scene set in streets, alleys,
-markets or a harbor; for mountain, country and sea themes, one small working airship moored by its nose to a
-rust-streaked mooring mast at a mountain station, village, harbor or city rooftop, with the work at the mast's
-foot (crates, mail sacks, a lit gangway) in view. Hot-air balloons and tethered lanterns were dropped
-(2026-12-04): they looked too perfect against a rough alpine scene. Airships drifting free far off in the sky
-were dropped the same day: they looked out of place with no reason to be there. Flying touches only come when Krea 2 is installed and its RAM is free, and Krea 2 draws
+use, moored, tended or part of the place's life, never set down only as decoration. Flying things are a rare extra, never the
+point: after dark, about one touch in seven may be one, and only for themes whose places call for it
+(`TOUCH_FLYING` in `aura/art_director.py`): a few paper lanterns drifting at roof height for town and city
+themes, set in streets, alleys, markets or a harbor; for mountain, country and sea themes, a working
+airship moored by its nose to a rust-streaked mast at a station, village, harbor or rooftop, as a small,
+distant background detail lit only by the scene's own light. A theme that is both or neither gets none, and
+the art director leaves it out when the place it pictures has no natural spot for one. Hot-air balloons,
+tethered lanterns and airships drifting free in the sky were dropped (2026-12-04) as out of place. Flying touches only come when Krea 2 is installed and its RAM is free, and Krea 2 draws
 them, since ERNIE leaves most flying things out. No drones or quadcopters anywhere
 (image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters, so a
 scene that uses one is rewritten), and no air-cars: the local models drew them as floating minivans,
@@ -144,7 +144,7 @@ To also enable **Unsplash**, **Pexels**, or **Pixabay**, store free API keys sec
 - `aura keys set unsplash` / `aura keys set pexels` / `aura keys set pixabay`
 
 ## Plasma Applet (`io.aura.applet`)
-- **Left-click:** Opens the popup with three tabs: **Chat** (AI curator), **Saved** (gallery) and **Controls** (preview, optional "Why?" note with Save / Never show, theme chips, Pause / Next, Tint and Light/Dark).
+- **Left-click:** Opens the popup with three tabs: **Chat** (AI curator), **Saved** (gallery) and **Controls** (preview, theme chips, Pause / Next, Tint and Light/Dark).
 - **Middle-click:** Instant next wallpaper.
 - **Right-click:** Next, Save, Never Show Again, Pause/Resume, Restore Original Desktop, and **Configure Aura Wallpaper…** (General and API Keys pages; the gear in the popup header opens it too).
 - Upgrade the installed copy with plasmashell stopped so the system tray keeps its applet order:

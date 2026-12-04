@@ -27,7 +27,10 @@ IMAGINATION_ODDS = {"never": 0.0, "sometimes": 0.33, "often": 0.66}
 # "stand out too much ... especially at night"; flying things should blend into the scene. Left to
 # the model, they were in nearly every touch or in none, so the code decides, and only from the
 # TOUCH_FLYING below.
-FLYING_SHARE = 0.25
+# Cole, 2026-12-04 (`flying-live5/`): flying things "should be placed only as relevant to the photo
+# and don't need to be in every render"; they are not what the app is about. So they are rarer,
+# only for themes whose places call for one, and the art director may leave one out.
+FLYING_SHARE = 0.15
 
 HOUSE_RULES = """\
 You are the art director of Aura, a desktop wallpaper app. Describe ONE photograph for an image \
@@ -104,25 +107,33 @@ _LANTERNS = (
     "soft as the scene's own lanterns and windows, some near and some far"
 )
 _AIRSHIP = (
-    "one long, cigar-shaped working airship, as long as a row of houses, moored by its nose to the "
+    "one long, cigar-shaped working airship, as long as a row of houses but far enough away to take "
+    "up only a small part of the frame, moored by its nose to the "
     "top of a tall, rust-streaked steel lattice mooring mast, its envelope of faded, stained grey "
     "canvas dusted by the same snow, rain or haze as everything around it, mooring lines running "
-    "down to the ground and a row of small warm windows along its gondola"
+    "down to the ground and a row of small warm windows along its gondola. It is seen from the same "
+    "eye level and lens as the rest of the photograph, at the size that distance gives it, and lit "
+    "only by the scene's own light (its windows, the mast's work lamps, the sky) with soft shadows "
+    "that match"
+)
+_ONLY_IF_IT_FITS = (
+    "Use it only if the place you picture has a natural spot for it; otherwise leave it out and make "
+    "the touch something on the ground instead."
 )
 TOUCH_FLYING = {
     "lanterns": (
         f"This time the touch is floating lanterns: {_LANTERNS}. Set the scene down in a town or "
         "city's streets, alleys, markets or harbor, where people hang lanterns; never in the "
-        "mountains or open country, where they look too neat."
+        "mountains or open country, where they look too neat. " + _ONLY_IF_IT_FITS
     ),
     "airship": (
         f"This time the touch is {_AIRSHIP}. The mast belongs to the place and the airship is there "
         "to do a job: it supplies a mountain station or hut, carries passengers from a village or "
         "harbor, or calls at a mast on a tall building's roof above a city, seen from a rooftop or "
-        "across open ground. Show the work at the mast's foot (crates, sacks or luggage, a lit "
-        "gangway, a few people at natural scale) and keep the mast and the airship whole in the "
-        "middle distance. Never an airship flying free across the sky, and never down in a narrow "
-        "street, alley or courtyard."
+        "across open ground. The place is the subject and the airship a supporting detail in the "
+        "background; a hint of the work at the mast's foot (crates, a lit gangway, a figure) is "
+        "enough. Never an airship flying free across the sky, and never down in a narrow street, "
+        "alley or courtyard. " + _ONLY_IF_IT_FITS
     ),
 }
 # The art director still set a moored airship's mast down in a narrow snowy alley once
@@ -239,13 +250,14 @@ def wants_flying_touch(rng: random.Random | None = None) -> bool:
     return (rng or random.Random()).random() < FLYING_SHARE
 
 
-def pick_flying_touch(theme_text: str, rng: random.Random | None = None) -> str:
-    """Lanterns for a street or town theme, the airship for wild country, either for the rest."""
+def pick_flying_touch(theme_text: str) -> str:
+    """Lanterns for a street or town theme, the airship for wild country, and nothing for a theme
+    that is both or neither: a flying thing only where the theme's places call for one."""
     text = theme_text.lower()
     town, wild = bool(_TOWN_THEME.search(text)), bool(_WILD_THEME.search(text))
-    if town != wild:
-        return "lanterns" if town else "airship"
-    return (rng or random.Random()).choice(sorted(TOUCH_FLYING))
+    if town == wild:
+        return ""
+    return "lanterns" if town else "airship"
 
 
 def drawn_flying_touch(scene: str) -> str:
