@@ -21,6 +21,7 @@ from aura.ai_image import (
     GenerationResult,
     _generate_via_local,
     generation_size,
+    local_generation_command,
     local_render_mp,
 )
 from aura.art_director import Scene
@@ -84,6 +85,12 @@ class TestFullSizeLocalRenders(unittest.TestCase):
         self.assertLessEqual(abs(w - 1920), 16)  # never more than the screen shows
         self.assertLessEqual(abs(h - 1080), 16)
         self.assertEqual(local_render_mp(KREA, 1280, 720, 0.9), 1.0)
+
+    def test_large_renders_decode_in_tiles(self) -> None:
+        args: dict[str, Any] = dict(sd_binary=Path("/x/sd-cli"), model_dir=Path("/m"), prompt="p",
+                                    out_png=Path("/o.png"), seed=1, model_key=KREA)
+        self.assertNotIn("--vae-tiling", local_generation_command(width=1792, height=1120, **args))
+        self.assertIn("--vae-tiling", local_generation_command(width=2560, height=1600, **args))
 
     def test_sd_cli_gets_the_full_size(self) -> None:
         async def go() -> None:

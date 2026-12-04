@@ -141,6 +141,8 @@ LOCAL_MODELS: dict[str, LocalModel] = {
 }
 # Free RAM kept for the rest of the desktop while a render runs.
 RAM_HEADROOM_GB = 2.0
+# Daytime renders (1792x1120) decode in one piece; bigger ones use --vae-tiling.
+VAE_TILING_ABOVE_PX = 1792 * 1120
 DEFAULT_LOCAL_MODEL = "z-image-turbo"
 HEAVY_LOCAL_MODELS = tuple(k for k, m in LOCAL_MODELS.items() if m.weight == "heavy")
 # local_ai_model = "auto": alternate the heavier models, then favour the one whose pictures get
@@ -823,8 +825,10 @@ def local_generation_command(
     seed: int,
     model_key: str = DEFAULT_LOCAL_MODEL,
 ) -> list[str]:
-    """sd-cli arguments sized for an 8 GB GPU (weights offloaded to RAM, flash attention)."""
+    """sd-cli arguments sized for an 8 GB GPU (weights offloaded to RAM, flash attention; renders
+    above about 2 MP decode the image in VAE tiles, as the 2560x1600 tests of 2026-12-03 did)."""
     model = local_model(model_key)
+    tiling = ["--vae-tiling"] if width * height > VAE_TILING_ABOVE_PX else []
     return [
         str(sd_binary),
         "--diffusion-model", str(model_dir / model.files["diffusion"]),
@@ -838,6 +842,7 @@ def local_generation_command(
         "--seed", str(seed),
         "--offload-to-cpu",
         "--diffusion-fa",
+        *tiling,
         "-o", str(out_png),
     ]
 
