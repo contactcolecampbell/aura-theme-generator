@@ -109,11 +109,12 @@ class TestBuildT3ThemeDict(unittest.TestCase):
                 # Must be serialisable as-is, T3 Code reads it as JSON.
                 json.dumps(theme)
 
-    def test_zero_transition_omits_css(self) -> None:
+    def test_zero_transition_keeps_only_the_approve_button_css(self) -> None:
         for is_dark in (True, False):
             theme = build_t3_theme_dict(_palette(is_dark), transition_ms=0)
-            self.assertNotIn("css", theme)
-            self.assertEqual(set(theme), {"name", "appearance", "canvas", "accent", "colors"})
+            self.assertNotIn("transition", theme["css"])
+            self.assertIn('[data-v2-item-type="approval_request"]', theme["css"])
+            self.assertIn("background: var(--primary)", theme["css"])
 
     def test_css_uses_linear_transition_on_stable_selectors_without_imports(self) -> None:
         theme = build_t3_theme_dict(_palette(True), transition_ms=900)
@@ -184,7 +185,7 @@ class TestT3ThemeFiles(unittest.TestCase):
             themes = Path(tmp)
             target = write_t3_theme(_palette(True), themes, theme_id="mine", transition_ms=0)
             self.assertEqual(target, themes / "mine.json")
-            self.assertNotIn("css", json.loads(target.read_text(encoding="utf-8")))
+            self.assertNotIn("transition", json.loads(target.read_text(encoding="utf-8"))["css"])
 
     def test_theme_id_cannot_escape_the_themes_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

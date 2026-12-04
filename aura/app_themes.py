@@ -127,6 +127,33 @@ def _transition_css(selectors: tuple[str, ...], transition_ms: int) -> str:
     )
 
 
+# Large filled "Approve" button on agent approval requests (T3 renders it as bare
+# inline text). Covers the timeline row and the child-thread approval card; the
+# accept button is the only default-tone (`text-foreground`) one in either.
+T3_APPROVE_BUTTON_CSS = """\
+[data-v2-item-type="approval_request"] button.underline-offset-2.text-foreground,
+section[aria-label^="Approval from"] button.underline-offset-2.text-foreground {
+  justify-content: center;
+  gap: 8px;
+  min-width: 220px;
+  min-height: 48px;
+  margin: 6px 8px;
+  padding: 0 32px;
+  border-radius: 10px;
+  background: var(--primary) !important;
+  color: var(--primary-foreground) !important;
+  font-size: 17px;
+  font-weight: 700;
+  text-decoration: none !important;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+}
+[data-v2-item-type="approval_request"] button.underline-offset-2.text-foreground:hover,
+section[aria-label^="Approval from"] button.underline-offset-2.text-foreground:hover {
+  filter: brightness(1.12);
+}
+"""
+
+
 def build_t3_theme_dict(
     palette: AdaptivePalette, *, transition_ms: int = 1500
 ) -> dict[str, Any]:
@@ -227,8 +254,10 @@ def build_t3_theme_dict(
         "accent": palette.accent_hex,
         "colors": colors,
     }
+    css = T3_APPROVE_BUTTON_CSS
     if int(transition_ms) > 0:
-        theme["css"] = _transition_css(T3_TRANSITION_SELECTORS, transition_ms)
+        css = _transition_css(T3_TRANSITION_SELECTORS, transition_ms) + css
+    theme["css"] = css
     return theme
 
 
