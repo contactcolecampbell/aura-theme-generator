@@ -92,6 +92,14 @@ class TestCardWriter(unittest.TestCase):
         self.assertIsNone(asyncio.run(write_theme_card(FakeLLM(None), MagicMock(), card_inputs(THEME, []), rewrite_brief=True)))
         self.assertIsNone(asyncio.run(write_theme_card(NoLLM(), MagicMock(), card_inputs(THEME, []), rewrite_brief=True)))
 
+    def test_description_reads_under_the_name(self) -> None:
+        llm = FakeLLM({"brief": "snowy Sapporo streets and alleys", "description": "This theme displays snowy alleys."})
+        card = asyncio.run(write_theme_card(llm, MagicMock(), card_inputs(THEME, []), rewrite_brief=True))
+        self.assertEqual(card["description"], "Snowy alleys.")
+        rules = llm.calls[0]["system_prompt"]
+        self.assertIn("Never mention time of day", rules)
+        self.assertIn("(the 25% stays out)", rules)
+
     def test_a_users_description_is_their_direction(self) -> None:
         mine = dict(THEME, description="Quiet snowy towns in northern Japan", description_source="user")
         inputs = card_inputs(mine, [])

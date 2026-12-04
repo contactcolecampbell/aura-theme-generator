@@ -30,6 +30,9 @@ PlasmaExtras.Representation {
     readonly property real metaPt: Kirigami.Theme.defaultFont.pointSize
     property bool addingTheme: false
     property var pendingThemeDelete: null // theme waiting for "Delete" confirmation
+    property bool editingTheme: false // the active theme's Rename/Describe form is open
+    property string themeEditError: ""
+    readonly property bool activeIsCustom: !!(activeThemeObj && activeThemeObj.kind === "custom")
 
     property int nowTickSec: Math.floor(Date.now() / 1000)
 
@@ -374,8 +377,13 @@ PlasmaExtras.Representation {
                         checkable: true
                         checked: !!modelData.is_active
                         closable: modelData.kind === "custom"
-                        onClicked: rep.plasmoidRoot.postApi("/api/theme", {prompt: modelData.slug}, true)
+                        onClicked: {
+                            rep.editingTheme = false;
+                            rep.plasmoidRoot.postApi("/api/theme", {prompt: modelData.slug}, true);
+                        }
                         onRemoved: rep.pendingThemeDelete = modelData // asks first, see below
+                        PlasmaComponents3.ToolTip.text: modelData.description || ""
+                        PlasmaComponents3.ToolTip.visible: hovered && !!modelData.description
                     }
                 }
 
@@ -396,7 +404,7 @@ PlasmaExtras.Representation {
                 PlasmaComponents3.TextField {
                     id: newThemeField
                     Layout.fillWidth: true
-                    placeholderText: "Describe a theme… e.g. skiing, cyberpunk, dogs"
+                    placeholderText: "Name the theme… e.g. Skiing, Cyberpunk, Dogs"
                     onAccepted: createBtn.clicked()
                 }
                 PlasmaComponents3.Button {
@@ -408,6 +416,133 @@ PlasmaExtras.Representation {
                         }
                         newThemeField.text = "";
                         rep.addingTheme = false;
+                    }
+                }
+            }
+
+            // The active theme's description (Aura writes one from the chat unless you wrote your own),
+            // with Rename/Describe. The name is only a label; what the theme shows comes from the chat.
+            RowLayout {
+                Layout.fillWidth: true
+                visible: rep.activeIsCustom && !rep.editingTheme
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: (rep.activeThemeObj && rep.activeThemeObj.description) ? rep.activeThemeObj.description : "Aura is writing a description…"
+                    font.pointSize: rep.metaPt
+                    opacity: (rep.activeThemeObj && rep.activeThemeObj.description) ? 0.8 : 0.55
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "document-edit-symbolic"
+                    text: "Rename or describe this theme"
+                    display: QQC2.AbstractButton.IconOnly
+                    PlasmaComponents3.ToolTip.text: text
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    onClicked: {
+                        themeNameField.text = rep.activeThemeObj.name || "";
+                        themeDescField.text = rep.activeThemeObj.description || "";
+                        rep.themeEditError = "";
+                        rep.editingTheme = true;
+                        themeNameField.forceActiveFocus();
+                    }
+                }
+            }
+
+            ColumnLayout {
+                id: themeEditor
+                Layout.fillWidth: true
+                visible: rep.activeIsCustom && rep.editingTheme
+                spacing: Kirigami.Units.smallSpacing
+
+                function save() {
+                    rep.plasmoidRoot.postApi("/api/theme/edit", {
+                        slug: rep.activeThemeObj.slug,
+                        name: themeNameField.text,
+                        description: themeDescField.text
+                    }, false, function(res) {
+                        if (res && res.ok === false) {
+                            rep.themeEditError = res.error || "Could not save the theme.";
+                        } else {
+                            rep.themeEditError = "";
+                            rep.editingTheme = false;
+                        }
+                    });
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    PlasmaComponents3.Label {
+                        text: "Name"
+                        opacity: 0.7
+                    }
+                    PlasmaComponents3.TextField {
+                        id: themeNameField
+                        Layout.fillWidth: true
+                        font.pointSize: rep.bodyPt
+                        maximumLength: 40
+                        onAccepted: themeEditor.save()
+                    }
+                }
+
+                PlasmaComponents3.TextArea {
+                    id: themeDescField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 3.5
+                    font.pointSize: rep.bodyPt
+                    wrapMode: TextEdit.Wrap
+                    placeholderText: "Describe it in your own words, or leave it empty and Aura writes one from your chat"
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    font.pointSize: rep.metaPt
+                    opacity: 0.65
+                    wrapMode: Text.WordWrap
+                    text: {
+                        const t = rep.activeThemeObj;
+                        if (!t) {
+                            return "";
+                        }
+                        const who = t.description_source === "user"
+                            ? "This description is yours and guides the theme; empty it to let Aura write one."
+                            : "Aura wrote this description from your chat; edit it to make it yours.";
+                        return who + " Looking for: " + (t.prompt || "");
+                    }
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    visible: rep.themeEditError !== ""
+                    text: rep.themeEditError
+                    color: Kirigami.Theme.negativeTextColor
+                    wrapMode: Text.WordWrap
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Item { Layout.fillWidth: true }
+
+                    PlasmaComponents3.Button {
+                        icon.name: "dialog-ok-apply"
+                        text: "Save"
+                        onClicked: themeEditor.save()
+                    }
+                    PlasmaComponents3.Button {
+                        icon.name: "dialog-cancel"
+                        text: "Cancel"
+                        onClicked: {
+                            rep.themeEditError = "";
+                            rep.editingTheme = false;
+                        }
                     }
                 }
             }

@@ -29,15 +29,27 @@ _SYSTEM = (
     "AI-drawn wallpapers for a theme. The theme's name is only a label the user chose; what the "
     "theme shows comes from what they asked for in its chat and notes.\n"
     "Write two things:\n"
-    "1. brief: what the wallpapers should show, as one short phrase of 3 to 14 words: concrete "
-    "subjects, places, season, weather, time of day or mood, the most important first, in plain "
-    "words a photo search understands. Fold in everything the user still asks for; where they "
-    "changed their mind, the newer request wins. Keep the theme's subject unless they moved away "
-    "from it. No rules about what to avoid, no style words like 'photorealistic' or 'high quality'.\n"
+    "1. brief: what the wallpapers should show, as one short phrase of 3 to 14 words: the theme's "
+    "subject and setting, the most important first, in plain words a photo search understands. "
+    "Start from the current brief and keep its kind of scene (for example 'cyberpunk landscapes', "
+    "'Christmas', 'ski slopes', 'city streets') unless the user clearly moved away from it; a place "
+    "they moved it to replaces the old place (Tokyo streets moved to Sapporo are Sapporo streets). "
+    "Fold in what they changed; where they changed their mind, the newer request wins. Never mention "
+    "time of day or light ('day and night', 'at night', 'sunset'): Aura matches the light to the sun. "
+    "Also leave out occasional variations ('some', 'a few', '25%'), things to avoid, names of games "
+    "or films, camera framing, and style or quality words like 'photorealistic'. Examples: brief "
+    "'tokyo streets' + 'shift it toward snowy Sapporo' -> 'snowy Sapporo streets and alleys'; brief "
+    "'cyberpunk landscapes' + 'a military spin on 25% of them' + 'less brutalism, more varied "
+    "architecture' -> 'cyberpunk landscapes with varied futuristic architecture' (the 25% stays "
+    "out).\n"
     "2. description: one or two plain sentences, at most 200 characters, telling the user what the "
     "theme shows now. No marketing words, no 'this theme', no quotes.\n"
     'Return strict JSON: {"brief": "...", "description": "..."}'
 )
+
+
+# "This theme shows ..." -> "...": the description sits right under the theme's name.
+_THIS_THEME = re.compile(r"^(?:this|the) theme (?:shows|displays|depicts|features|showcases|offers|is about|captures|brings|has)\s+", re.I)
 
 
 def clean_name(text: str) -> str:
@@ -105,7 +117,8 @@ async def write_theme_card(
     words = len(re.findall(r"[\w'-]+", brief))
     if rewrite_brief and not 2 <= words <= 20:
         brief = inputs["brief"]  # unusable: keep the old one
-    description = _clean_line(parsed.get("description"), DESCRIPTION_MAX)
+    description = _THIS_THEME.sub("", _clean_line(parsed.get("description"), DESCRIPTION_MAX))
+    description = description[:1].upper() + description[1:]
     if not brief and not description:
         return None
     LOG.info("Theme card for %s via %s: brief %r", inputs["name"], provider, brief)
