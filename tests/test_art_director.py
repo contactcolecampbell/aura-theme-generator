@@ -129,6 +129,35 @@ class TestDirectScene(unittest.TestCase):
         self.assertIn("breaks rule 8", llm.calls[1]["messages"][-1]["content"])
         self.assertIsNone(self._direct(FakeLLM(planet, planet)))
 
+    def test_drones_are_rewritten_and_flying_craft_belong_to_the_scene(self) -> None:
+        # Cole, 2026-12-03: too many drones; flying things should be futuristic and part of the
+        # theme. Image models draw "drone" as a quadcopter whatever shape the scene asks for.
+        for extra in (
+            " A sleek teardrop-shaped observation drone hovers above the lanterns.",
+            " A delivery quadcopter crosses the lane.",
+            " A small craft with four rotors hangs overhead.",
+            " An air-taxi with quiet propellers glides past.",
+        ):
+            llm = FakeLLM({"scene": SCENE + extra, "title": "x"}, {"scene": SCENE, "title": "Second try"})
+            scene = self._direct(llm)
+            assert scene is not None, extra
+            self.assertEqual(scene.scene, SCENE)
+            self.assertIn("breaks rule 7", llm.calls[1]["messages"][-1]["content"])
+        craft = SCENE + " Far above, a slim air-taxi drifts between the towers, its running lights tinted magenta."
+        self.assertEqual(self._direct(FakeLLM({"scene": craft, "title": "Air-taxi"})).scene, craft)
+        drone = {"scene": SCENE + " A racing drone banks through the gate.", "title": "x"}
+        self.assertIsNotNone(self._direct(FakeLLM(drone), theme_name="Drone Racing", theme_prompt="drone racing"))
+        system, _ = build_request(
+            theme_name="Tokyo Streets", theme_prompt="tokyo streets", theme_kind="custom",
+            solar_phase="night", is_dark=True, theme_taste={}, global_taste={}, examples=[],
+            recent_scenes=[], favorite_titles=[], imaginative=True,
+        )
+        self.assertIn("Never a drone or quadcopter", system)
+        self.assertIn("never a spotlight or a beam", system)
+        self.assertNotIn("delivery drones", system)
+        self.assertNotIn("drone photograph", system)
+        self.assertNotIn("lantern, drone", system)
+
     def test_theme_can_ask_for_a_forbidden_word_and_bad_replies_fall_back(self) -> None:
         planet = {"scene": SCENE + " A huge planet hangs over the rooftops.", "title": "x"}
         self.assertIsNotNone(self._direct(FakeLLM(planet), theme_name="Planets", theme_prompt="planet rise"))

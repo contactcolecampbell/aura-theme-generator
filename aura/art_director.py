@@ -1,6 +1,8 @@
 """Art direction for AI wallpapers: one specific, believable photograph per generated image.
 
-The house rules come from Cole's review of 25 test images (2026-12-02). Realism comes first.
+The house rules come from Cole's review of 25 test images (2026-12-02) and his later notes (no
+quadcopter drones, 2026-12-03: flying things are rare, futuristic and part of the scene). Realism
+comes first.
 An imaginative touch is a made object, light or vehicle, or a real natural effect, that could
 physically be there. Creatures out of their habitat, planets and broken physics are never
 allowed. Every verdict on an AI wallpaper (the review, then each later Save / Never show on one)
@@ -36,15 +38,23 @@ Rules:
 1. Photorealistic and physically believable: real light, materials, weather and scale.
 2. Be specific: one particular place and moment, the weather, a few concrete details in the \
 foreground, middle and background, and a camera or film choice ("35mm on Cinestill 800T", \
-"50mm f/1.8", "drone photograph").
+"50mm f/1.8", "aerial photograph").
 3. People, if any, are small, seen from behind or at a distance, at natural scale.
 4. Compose for a desktop: layered depth with calm areas. Never a single object alone in an \
 empty landscape.
 5. Describe only what is in the frame. Never write negations like "no people" or "without \
 cars": image models draw every noun you name.
 6. Screens and signs glow as colored light, out of focus or far away, never readable text.
-7. Vehicles look like plausible real engineering (delivery drones, eVTOL air taxis, trains, \
-industrial machines), never like movie spaceships.
+7. Flying things are an occasional accent, not a habit: most scenes have none. Never a drone \
+or quadcopter: they stand out, above all at night. Never write the words drone, quadcopter, rotor \
+or propeller, because image models draw any of them as a quadcopter. When a flying craft fits, \
+it is futuristic and belongs to the scene's world, its shape, materials and lights echoing the \
+place: above a neon Tokyo street, a slim air-taxi whose running lights take on the signs' \
+colors; in a futuristic city, distant air traffic threading between the towers; over a snowy \
+alpine valley, a sleek glass-canopied shuttle glowing as warmly as the huts below. Keep it small \
+or far back, at believable scale; at night it shows only soft running lights, never a spotlight \
+or a beam. Other vehicles look like plausible real engineering (trains, trams, industrial \
+machines), never like movie spaceships.
 8. Never: animals or creatures outside their real habitat (koi in the air, jellyfish in a \
 street, a whale in the clouds); planets, extra moons, galaxies or outer space; impossible \
 physics or light (floating rocks, upward rain or waterfalls, house-sized snowflakes, a galaxy \
@@ -56,7 +66,8 @@ searchlights).
 TOUCH_ON = """\
 Add exactly ONE imaginative touch: something that does not exist today but could physically \
 stand, hang or fly there, lit by the scene's own light and at a believable scale. It must be a \
-made thing (an object, structure, artwork, lantern, drone or vehicle) or a rare but real \
+made thing (an object, structure, artwork, lantern, or a vehicle or craft designed for that \
+world) or a rare but real \
 natural effect (bioluminescence, aurora). Touches the user loved: a colossal ancient stone face \
 half-buried in an alpine snowfield with ski tracks curving past it; thousands of paper sky \
 lanterns rising from a snowbound village under an aurora; a giant glass snow globe holding a \
@@ -96,19 +107,27 @@ PROMPT_SUFFIX = (
     "logos, watermarks, borders or split panels."
 )
 
-# Words that always break the house rules unless the theme itself asks for them.
-_FORBIDDEN = (
-    "planet",
-    "galaxy",
-    "galaxies",
-    "nebula",
-    "astronaut",
-    "spaceship",
-    "starship",
-    "two moons",
-    "second moon",
-    "ringed",
-)
+# Words that always break the house rules unless the theme itself asks for them, with the rule.
+_FORBIDDEN: dict[str, int] = {
+    "planet": 8,
+    "galaxy": 8,
+    "galaxies": 8,
+    "nebula": 8,
+    "astronaut": 8,
+    "spaceship": 8,
+    "starship": 8,
+    "two moons": 8,
+    "second moon": 8,
+    "ringed": 8,
+    # Image models draw these as quadcopters, whatever shape the scene asks for (2026-12-03).
+    "drone": 7,
+    "quadcopter": 7,
+    "quadrotor": 7,
+    "multicopter": 7,
+    "multirotor": 7,
+    "rotor": 7,
+    "propeller": 7,
+}
 
 
 @dataclass(frozen=True)
@@ -242,14 +261,15 @@ def build_request(
     return system, "\n\n".join(parts)
 
 
-def _forbidden_word(scene: str, allowed_text: str) -> str | None:
+def _forbidden_word(scene: str, allowed_text: str) -> tuple[str, int] | None:
+    """The first house-rule word in the scene and its rule, unless the theme asks for it."""
     lowered = scene.lower()
     allowed = allowed_text.lower()
-    for word in _FORBIDDEN:
+    for word, rule in _FORBIDDEN.items():
         if word in allowed:
             continue
         if re.search(rf"\b{re.escape(word)}", lowered):
-            return word
+            return word, rule
     return None
 
 
@@ -302,11 +322,12 @@ async def direct_scene(
             return None
         bad = _forbidden_word(scene, f"{theme_name} {theme_prompt}")
         if bad:
-            LOG.info("Art director wrote %r, which the house rules forbid; asking again", bad)
+            word, rule = bad
+            LOG.info("Art director wrote %r, which the house rules forbid; asking again", word)
             messages = [
                 *messages,
                 {"role": "assistant", "content": scene},
-                {"role": "user", "content": f'That breaks rule 8 ("{bad}"). Write a different scene.'},
+                {"role": "user", "content": f'That breaks rule {rule} ("{word}"). Write a different scene.'},
             ]
             continue
         title = _short(str(parsed.get("title") or "").strip().strip('"') or theme_name, 48)
