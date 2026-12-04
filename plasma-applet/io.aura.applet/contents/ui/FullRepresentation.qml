@@ -334,36 +334,8 @@ PlasmaExtras.Representation {
                 Layout.fillWidth: true
             }
 
-            // Steer Active Theme Input (keeps current theme)
-            RowLayout {
-                Layout.fillWidth: true
-                visible: !rep.activeThemeObj || rep.activeThemeObj.kind !== "favorites"
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents3.TextField {
-                    id: steerField
-                    Layout.fillWidth: true
-                    font.pointSize: rep.bodyPt
-                    placeholderText: "Refine " + (rep.activeThemeObj ? rep.activeThemeObj.name : "this theme") + "… e.g. more neon, no people"
-                    onAccepted: {
-                        if (text.trim().length > 0) {
-                            rep.plasmoidRoot.postApi("/api/steer", {instruction: text.trim()}, true);
-                            text = "";
-                        }
-                    }
-                }
-
-                PlasmaComponents3.Button {
-                    font.pointSize: rep.bodyPt
-                    text: "Refine"
-                    onClicked: {
-                        if (steerField.text.trim().length > 0) {
-                            rep.plasmoidRoot.postApi("/api/steer", {instruction: steerField.text.trim()}, true);
-                            steerField.text = "";
-                        }
-                    }
-                }
-            }
+            // (A "Refine <theme>…" box used to sit here. Cole found it redundant with the Chat tab,
+            // 2026-12-04: steering a theme happens there. `aura steer` and /api/steer still work.)
 
             // (The theme's steering notes, i.e. your chat requests, used to show here as chips. Cole found
             // them cluttering Controls, 2026-12-04; they live in the Chat tab's history instead.)
