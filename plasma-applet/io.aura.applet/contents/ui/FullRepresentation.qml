@@ -923,6 +923,91 @@ PlasmaExtras.Representation {
                 return (prov && cfg && cfg !== prov && cfg !== "auto") ? (cfg.charAt(0).toUpperCase() + cfg.slice(1)) : "";
             }
 
+            // Now showing, then the optional "Why?" note with Save / Never show, at the top so
+            // feedback on the wallpaper comes before the conversation (Cole, 2026-12-04).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.mediumSpacing
+
+                Rectangle {
+                    id: chatThumbBox
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 3
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+                    radius: Kirigami.Units.cornerRadius
+                    color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
+                    border.width: chatThumbMouse.containsMouse ? 2 : 0
+                    border.color: Kirigami.Theme.highlightColor
+                    clip: true
+
+                    Image {
+                        anchors.fill: parent
+                        anchors.margins: chatThumbBox.border.width
+                        source: (rep.currentWp && rep.currentWp.path) ? ("file://" + rep.currentWp.path) : ""
+                        sourceSize: Qt.size(192, 128)
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        cache: false
+                        smooth: true
+                    }
+
+                    PlasmaComponents3.BusyIndicator {
+                        anchors.centerIn: parent
+                        width: Kirigami.Units.iconSizes.smallMedium
+                        height: width
+                        visible: rep.plasmoidRoot.busy
+                        running: visible
+                    }
+
+                    MouseArea {
+                        id: chatThumbMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: rep.plasmoidRoot.activeTab = "controls"
+                    }
+
+                    PlasmaComponents3.ToolTip.visible: chatThumbMouse.containsMouse
+                    PlasmaComponents3.ToolTip.text: "Open in Controls"
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        text: (rep.currentWp && rep.currentWp.title) ? rep.prettyTitle(rep.currentWp.title) : "No wallpaper yet"
+                        elide: Text.ElideRight
+                    }
+                    PlasmaComponents3.Label {
+                        Layout.fillWidth: true
+                        font: Kirigami.Theme.smallFont
+                        opacity: 0.7
+                        elide: Text.ElideRight
+                        text: (rep.activeThemeObj ? rep.activeThemeObj.name : "Aura")
+                              + (rep.currentWp && rep.currentWp.source ? (" · " + rep.sourceLabel(rep.currentWp.source)) : "")
+                    }
+                }
+
+                PlasmaComponents3.ToolButton {
+                    icon.name: "media-skip-forward-symbolic"
+                    text: "Next wallpaper"
+                    display: QQC2.AbstractButton.IconOnly
+                    enabled: !rep.plasmoidRoot.busy
+                    PlasmaComponents3.ToolTip.text: text
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    onClicked: rep.plasmoidRoot.postApi("/api/next", {}, true)
+                }
+            }
+
+            FeedbackRow {
+                Layout.fillWidth: true
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 visible: chatCol.missingKeyFor !== ""
@@ -1170,107 +1255,6 @@ PlasmaExtras.Representation {
                             enabled: false
                         }
                     }
-                }
-            }
-
-            Kirigami.Separator {
-                Layout.fillWidth: true
-            }
-
-            // Now showing: one compact row. Feedback with a reason lives on Controls.
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.mediumSpacing
-
-                Rectangle {
-                    id: chatThumbBox
-                    Layout.preferredWidth: Kirigami.Units.gridUnit * 3
-                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-                    radius: Kirigami.Units.cornerRadius
-                    color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
-                    border.width: chatThumbMouse.containsMouse ? 2 : 0
-                    border.color: Kirigami.Theme.highlightColor
-                    clip: true
-
-                    Image {
-                        anchors.fill: parent
-                        anchors.margins: chatThumbBox.border.width
-                        source: (rep.currentWp && rep.currentWp.path) ? ("file://" + rep.currentWp.path) : ""
-                        sourceSize: Qt.size(192, 128)
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        cache: false
-                        smooth: true
-                    }
-
-                    PlasmaComponents3.BusyIndicator {
-                        anchors.centerIn: parent
-                        width: Kirigami.Units.iconSizes.smallMedium
-                        height: width
-                        visible: rep.plasmoidRoot.busy
-                        running: visible
-                    }
-
-                    MouseArea {
-                        id: chatThumbMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: rep.plasmoidRoot.activeTab = "controls"
-                    }
-
-                    PlasmaComponents3.ToolTip.visible: chatThumbMouse.containsMouse
-                    PlasmaComponents3.ToolTip.text: "Open in Controls"
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 0
-
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        text: (rep.currentWp && rep.currentWp.title) ? rep.prettyTitle(rep.currentWp.title) : "No wallpaper yet"
-                        elide: Text.ElideRight
-                    }
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        font: Kirigami.Theme.smallFont
-                        opacity: 0.7
-                        elide: Text.ElideRight
-                        text: (rep.activeThemeObj ? rep.activeThemeObj.name : "Aura")
-                              + (rep.currentWp && rep.currentWp.source ? (" · " + rep.sourceLabel(rep.currentWp.source)) : "")
-                    }
-                }
-
-                PlasmaComponents3.ToolButton {
-                    readonly property int ups: rep.currentWp ? Number(rep.currentWp.upvotes || 0) : 0
-                    icon.name: ups > 0 ? "starred-symbolic" : "non-starred-symbolic"
-                    text: ups > 0 ? "Saved" : "Save"
-                    display: QQC2.AbstractButton.IconOnly
-                    enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
-                    PlasmaComponents3.ToolTip.text: text
-                    PlasmaComponents3.ToolTip.visible: hovered
-                    onClicked: rep.plasmoidRoot.postApi("/api/vote", {vote: 1, reason: ""}, false)
-                }
-
-                PlasmaComponents3.ToolButton {
-                    icon.name: "view-hidden-symbolic"
-                    text: "Never show"
-                    display: QQC2.AbstractButton.IconOnly
-                    enabled: !!rep.currentWp && !rep.plasmoidRoot.busy
-                    PlasmaComponents3.ToolTip.text: "Never show this one (undo for 10 seconds)"
-                    PlasmaComponents3.ToolTip.visible: hovered
-                    onClicked: rep.plasmoidRoot.banCurrent("")
-                }
-
-                PlasmaComponents3.ToolButton {
-                    icon.name: "media-skip-forward-symbolic"
-                    text: "Next wallpaper"
-                    display: QQC2.AbstractButton.IconOnly
-                    enabled: !rep.plasmoidRoot.busy
-                    PlasmaComponents3.ToolTip.text: text
-                    PlasmaComponents3.ToolTip.visible: hovered
-                    onClicked: rep.plasmoidRoot.postApi("/api/next", {}, true)
                 }
             }
         }
