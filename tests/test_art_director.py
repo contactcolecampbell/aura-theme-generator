@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 from aura.art_director import (
     FLYING_SHARE,
     FLYING_TOUCH_MODEL,
+    HOUSE_RULES,
     TOUCH_FLYING,
     TOUCH_GROUNDED,
     TOUCH_OFF,
@@ -197,9 +198,18 @@ class TestDirectScene(unittest.TestCase):
         self.assertIn("never in the mountains or open country", lanterns)
         self.assertNotIn("airship", lanterns)  # one thing per instruction: given both, it mixed them up
         self.assertNotIn("lantern", airship)
-        self.assertIn("weathered, patched envelope half veiled by low cloud, blowing snow or haze", airship)
-        self.assertIn("never at roof height", airship)  # it put one at roof height in a narrow alley
+        self.assertIn("faded, stained grey canvas", airship)  # "patched" came out as quilt squares (flying-live4)
+        self.assertIn("as long as a row of houses", airship)  # "small" came out toy-sized beside the mast
+        self.assertIn("never down in a narrow street, alley or courtyard", airship)  # it put one at roof height there
+        # flying-live3: drifting far off over the Alps, every airship was "out of place. There needs
+        # to be a purpose for anything being in frame ... docked at a mast or something like that".
+        self.assertIn("moored by its nose to the top of a tall, rust-streaked steel lattice mooring mast", airship)
+        self.assertIn("Never an airship flying free across the sky", airship)
+        self.assertIn("Show the work at the mast's foot", airship)
+        self.assertNotIn("far off", airship)
         self.assertIn("never clean or brand-new against a rough scene", TOUCH_ON)  # every touch
+        self.assertIn("It has a purpose there that the frame shows", TOUCH_ON)
+        self.assertIn("Everything in the frame has a reason to be where it is.", HOUSE_RULES)
         self.assertEqual(FLYING_TOUCH_MODEL, "krea2-turbo")
         self.assertEqual(drawn_flying_touch("Far off, a slender airship drifts over the ridge."), "airship")
         self.assertEqual(drawn_flying_touch("A few paper lanterns drift at roof height."), "lanterns")
@@ -240,6 +250,15 @@ class TestDirectScene(unittest.TestCase):
         self.assertEqual(self._direct(day, imaginative=True, flying=True, solar_phase="day", is_dark=False).flying, "")
         self.assertEqual(self._direct(FakeLLM({"scene": airship, "title": "x"}), imaginative=False, flying=True).flying, "")
         self.assertEqual(self._direct(FakeLLM({"scene": airship, "title": "x"}), imaginative=True, flying="balloons").flying, "")
+        # A moored airship's mast in a narrow alley (flying-live4 #9) is written again.
+        alley = {"scene": SCENE + " A mooring mast rises from the snowy alley, an airship moored to it.", "title": "x"}
+        roof = {"scene": SCENE + " Above the rooftops an airship is moored to a mast.", "title": "x"}
+        llm = FakeLLM(alley, roof)
+        self.assertEqual(self._direct(llm, imaginative=True, flying="airship").scene, roof["scene"])
+        self.assertIn('cannot stand there ("alley")', llm.calls[1]["messages"][-1]["content"])
+        llm = FakeLLM(alley)  # lanterns may drift down any alley
+        self.assertEqual(self._direct(llm, imaginative=True, flying="lanterns").scene, alley["scene"])
+        self.assertEqual(len(llm.calls), 1)
 
     def test_daemon_rolls_flying_touches_and_sends_them_to_krea(self) -> None:
         async def go() -> tuple[list[dict[str, Any]], dict[str, Any]]:

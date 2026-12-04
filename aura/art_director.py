@@ -46,7 +46,7 @@ foreground, middle and background, and a camera or film choice ("35mm on Cinesti
 "50mm f/1.8", "aerial photograph").
 3. People, if any, are small, seen from behind or at a distance, at natural scale.
 4. Compose for a desktop: layered depth with calm areas. Never a single object alone in an \
-empty landscape.
+empty landscape. Everything in the frame has a reason to be where it is.
 5. Describe only what is in the frame. Never write negations like "no people" or "without \
 cars": image models draw every noun you name.
 6. Screens and signs glow as colored light, out of focus or far away, never readable text.
@@ -73,7 +73,11 @@ lanterns rising from a snowbound village under an aurora; a giant glass snow glo
 tiny Christmas market, standing in a moonlit meadow; a weathered derelict hull half-buried in \
 desert dunes with a camel caravan crossing its shadow. It shares the place's age and weather \
 (worn, weathered, dusted with the same snow, rain or haze), never clean or brand-new against a \
-rough scene. Keep it subtle enough that the photo still reads as real.\
+rough scene. It has a purpose there that the frame shows: it is in use, moored, tended or part \
+of the place's life, the way ski tracks curve past the stone face, the village releases the \
+lanterns, the market fills the globe and the caravan crosses the hull's shadow; never set down \
+in the scene or the sky only as decoration. Keep it subtle enough that the photo still reads as \
+real.\
 """
 
 
@@ -87,7 +91,11 @@ rough scene. Keep it subtle enough that the photo still reads as real.\
 # in town streets, a weathered airship veiled by the weather in the mountains and open country, both
 # after dark (by day the airship looked pasted on), no balloons. Given both and asked to pick by
 # place, the art director drew lanterns at alpine huts and airships "at roof height" in narrow
-# alleys, so the code picks one from the theme and the scene is composed for it.
+# alleys, so the code picks one from the theme and the scene is composed for it. On the next 8
+# (`flying-live3/`): the Tokyo lanterns good; every airship, drifting far off over the Alps, "out of
+# place. There needs to be a purpose for anything being in frame ... an airship over the city needs
+# to be docked at a mast or something like that". So the airship is always moored at a mast, at
+# work, and every touch has to show what it is there for (TOUCH_ON).
 # Air-cars and other futuristic craft drew badly before that (craft-test/). What each looks like
 # lives here, not in rule 7: described in the rules, the art director added flying things to
 # scenes that had not asked.
@@ -96,9 +104,10 @@ _LANTERNS = (
     "soft as the scene's own lanterns and windows, some near and some far"
 )
 _AIRSHIP = (
-    "one slender airship far off and small, high in the sky, its weathered, patched envelope half "
-    "veiled by low cloud, blowing snow or haze, lit only by the scene's own light and a row of small "
-    "warm windows along its gondola, as worn as everything around it"
+    "one long, cigar-shaped working airship, as long as a row of houses, moored by its nose to the "
+    "top of a tall, rust-streaked steel lattice mooring mast, its envelope of faded, stained grey "
+    "canvas dusted by the same snow, rain or haze as everything around it, mooring lines running "
+    "down to the ground and a row of small warm windows along its gondola"
 )
 TOUCH_FLYING = {
     "lanterns": (
@@ -107,11 +116,18 @@ TOUCH_FLYING = {
         "mountains or open country, where they look too neat."
     ),
     "airship": (
-        f"This time the touch is {_AIRSHIP}. Set the scene where it has room: the mountains, open "
-        "country, the sea, or a wide view over a town or city. Never down in a narrow street, alley "
-        "or courtyard, and never at roof height."
+        f"This time the touch is {_AIRSHIP}. The mast belongs to the place and the airship is there "
+        "to do a job: it supplies a mountain station or hut, carries passengers from a village or "
+        "harbor, or calls at a mast on a tall building's roof above a city, seen from a rooftop or "
+        "across open ground. Show the work at the mast's foot (crates, sacks or luggage, a lit "
+        "gangway, a few people at natural scale) and keep the mast and the airship whole in the "
+        "middle distance. Never an airship flying free across the sky, and never down in a narrow "
+        "street, alley or courtyard."
     ),
 }
+# The art director still set a moored airship's mast down in a narrow snowy alley once
+# (`flying-live4/` #9), so such a scene is written again.
+_AIRSHIP_CRAMPED = re.compile(r"\b(alley\w*|backstreets?|back streets?|narrow (?:streets?|lanes?)|courtyards?)\b")
 # Which one suits a theme: lanterns for streets and towns, the airship for wild country.
 _TOWN_THEME = re.compile(
     r"\b(streets?|alley\w*|lanes?|city|cities|towns?|urban|downtown|tokyo|kyoto|osaka|sapporo|"
@@ -438,6 +454,18 @@ async def direct_scene(
                 *messages,
                 {"role": "assistant", "content": scene},
                 {"role": "user", "content": f'That breaks rule {rule} ("{word}"). Write a different scene.'},
+            ]
+            continue
+        cramped = _AIRSHIP_CRAMPED.search(scene.lower()) if flying == "airship" else None
+        if cramped:
+            LOG.info("Art director put the airship's mast in %r; asking again", cramped.group(0))
+            messages = [
+                *messages,
+                {"role": "assistant", "content": scene},
+                {"role": "user", "content": (
+                    f'The airship\'s mast cannot stand there ("{cramped.group(0)}"): set the scene where '
+                    "it has room (a rooftop, a station, a harbor or open ground). Write a different scene."
+                )},
             ]
             continue
         title = _short(str(parsed.get("title") or "").strip().strip('"') or theme_name, 48)
