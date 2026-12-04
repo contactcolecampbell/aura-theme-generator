@@ -74,7 +74,11 @@ review of 25 test images: realism first; no creatures outside their habitat, pla
 movie spaceships, cliff faces as the subject, telephoto skylines or stacked cliches. **Imaginative touches**
 (Configure → General, or `aura ai imagination never|sometimes|often`) sets how often a wallpaper gets one
 believable made-up detail, like sky lanterns under an aurora or a stone giant half-buried in the snow
-(Sometimes = about 1 in 3). Every Save / Never show on an AI wallpaper, with its note, becomes an example
+(Sometimes = about 1 in 3). Touches stand on the ground, hang or glow in place: no drones or quadcopters
+anywhere (image models draw the words drone, quadcopter, rotor, propeller, air taxi and VTOL as quadcopters,
+so a scene that uses one is rewritten), and futuristic flying craft are off for now (`CRAFT_SHARE` in
+`aura/art_director.py`): in test renders the local models drew them as floating minivans, saucers or with
+headlight beams at night. Every Save / Never show on an AI wallpaper, with its note, becomes an example
 the art director sees next time; undoing or unhiding removes it. `POST /api/ai/scenes`
 (`{"theme": "tokyo-streets", "count": 3, "phase": "night", "imaginative": true}`) previews scenes without
 generating images. Without a curator model, the template prompt is used.

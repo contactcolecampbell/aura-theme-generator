@@ -12,11 +12,16 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from aura.art_director import (
+    CRAFT_SHARE,
+    TOUCH_CRAFT,
+    TOUCH_GROUNDED,
     TOUCH_OFF,
     TOUCH_ON,
+    Scene,
     build_request,
     direct_scene,
     select_examples,
+    wants_flying_craft,
     wants_imaginative_touch,
 )
 from aura.daemon import AuraDaemon
@@ -139,6 +144,11 @@ class TestDirectScene(unittest.TestCase):
             " An air-taxi with quiet propellers glides past.",
             " A slim air taxi drifts between the rooftops.",
             " An eVTOL shuttle lifts off a helipad.",
+            " A small flying saucer glides over the ridge.",
+            # A craft the scene did not ask for, in the words the art director used (2026-12-03).
+            " In the distance, a sleek, wingless flying craft glides silently between the towers.",
+            " A distant, smooth-hulled air-car with faint teal running lights drifts over the rooftops.",
+            " A hover-car idles above the crossing.",
         ):
             llm = FakeLLM({"scene": SCENE + extra, "title": "x"}, {"scene": SCENE, "title": "Second try"})
             scene = self._direct(llm)
@@ -146,7 +156,16 @@ class TestDirectScene(unittest.TestCase):
             self.assertEqual(scene.scene, SCENE)
             self.assertIn("breaks rule 7", llm.calls[1]["messages"][-1]["content"])
         craft = SCENE + " Far above, a sleek air-car with a smooth glass canopy glides between the towers, its running lights tinted magenta."
-        self.assertEqual(self._direct(FakeLLM({"scene": craft, "title": "Air-taxi"})).scene, craft)
+        self.assertEqual(self._direct(FakeLLM({"scene": craft, "title": "Air-taxi"}), imaginative=True, craft=True).scene, craft)
+        flying_cars = {"scene": craft, "title": "x"}
+        self.assertEqual(self._direct(FakeLLM(flying_cars), theme_name="Flying Cars", theme_prompt="flying cars").scene, craft)
+        for fine in (  # everyday words the craft check must leave alone
+            " The cold air carries the smell of ramen and a cup rests on its saucer.",
+            " Behind them a craft beer bar glows and the night sky carries a faint haze.",
+        ):
+            llm = FakeLLM({"scene": SCENE + fine, "title": "x"})
+            self.assertEqual(self._direct(llm).scene, SCENE + fine)
+            self.assertEqual(len(llm.calls), 1)
         drone = {"scene": SCENE + " A racing drone banks through the gate.", "title": "x"}
         self.assertIsNotNone(self._direct(FakeLLM(drone), theme_name="Drone Racing", theme_prompt="drone racing"))
         system, _ = build_request(
@@ -155,10 +174,69 @@ class TestDirectScene(unittest.TestCase):
             recent_scenes=[], favorite_titles=[], imaginative=True,
         )
         self.assertIn("Never a drone or quadcopter", system)
-        self.assertIn("never a spotlight or a beam", system)
+        self.assertIn("No flying craft unless the theme is about them or the next paragraph asks for one", system)
+        self.assertIn("No spotlights or searchlights", system)
+        self.assertIn(TOUCH_GROUNDED, system)  # craft defaults to off when asked directly
+        self.assertNotIn("rescue air-car", system)  # concrete per-place examples got copied into most scenes
+        # Described in the rules, a craft turned up in scenes that had not asked for one.
+        self.assertNotIn("air-car", system)
+        self.assertNotIn("smooth-hulled", system)
+        for words in ("never a headlight or beam", "never a saucer or disc", "distant and small", "air-car"):
+            self.assertIn(words, TOUCH_CRAFT)
         self.assertNotIn("delivery drones", system)
         self.assertNotIn("drone photograph", system)
         self.assertNotIn("lantern, drone", system)
+
+    def test_craft_touches_follow_the_share(self) -> None:
+        rng = random.Random(3)
+        self.assertEqual(CRAFT_SHARE, 0.0)  # off until craft render well (craft-test, 2026-12-03)
+        self.assertFalse(any(wants_flying_craft(rng) for _ in range(1000)))
+        with patch("aura.art_director.CRAFT_SHARE", 0.25):
+            self.assertAlmostEqual(sum(wants_flying_craft(rng) for _ in range(4000)) / 4000, 0.25, delta=0.03)
+        args: dict[str, Any] = dict(
+            theme_name="Tokyo Streets", theme_prompt="tokyo streets", theme_kind="custom", solar_phase="night",
+            is_dark=True, theme_taste={}, global_taste={}, examples=[], recent_scenes=[], favorite_titles=[],
+        )
+        craft, _ = build_request(imaginative=True, craft=True, **args)
+        grounded, _ = build_request(imaginative=True, craft=False, **args)
+        plain, _ = build_request(imaginative=False, craft=True, **args)
+        self.assertIn(TOUCH_CRAFT, craft)
+        self.assertNotIn(TOUCH_GROUNDED, craft)
+        self.assertIn(TOUCH_GROUNDED, grounded)
+        self.assertNotIn(TOUCH_CRAFT, grounded)
+        self.assertIn(TOUCH_OFF, plain)
+        self.assertNotIn(TOUCH_CRAFT, plain)
+        llm = FakeLLM({"scene": SCENE, "title": "x"})
+        self.assertTrue(self._direct(llm, imaginative=True, craft=True).craft)
+        self.assertIn(TOUCH_CRAFT, llm.calls[0]["system_prompt"])
+        self.assertFalse(self._direct(FakeLLM({"scene": SCENE, "title": "x"}), imaginative=False, craft=True).craft)
+
+    def test_daemon_rolls_the_craft_only_for_light_touches(self) -> None:
+        async def go() -> list[dict[str, Any]]:
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "AURA_CONFIG_DIR": f"{tmp}/cfg", "AURA_DATA_DIR": f"{tmp}/data",
+                "AURA_CACHE_DIR": f"{tmp}/cache", "AURA_COLOR_SCHEMES_DIR": f"{tmp}/schemes",
+            }):
+                daemon = AuraDaemon(get_paths())
+                daemon.session = object()  # type: ignore[assignment]
+                fake = AsyncMock(return_value=Scene("p", "s", "AI: t", True, "gemini"))
+                theme = daemon.db.get_active_theme()
+                with patch("aura.daemon.direct_scene", new=fake), patch.object(
+                    daemon.llm, "resolve_backend", return_value=("gemini", "m", "k")
+                ), patch("aura.art_director.CRAFT_SHARE", 0.25):
+                    for phase, dark, touch in (("day", False, True), ("day", False, False), ("night", True, True)):
+                        for _ in range(40):
+                            await daemon._direct_ai_scene(theme, solar_phase=phase, is_dark=dark, taste={}, imaginative=touch)
+                    await daemon._direct_ai_scene(theme, solar_phase="night", is_dark=True, taste={}, imaginative=True, craft=True)
+                daemon.db.close()
+                return [c.kwargs for c in fake.await_args_list]
+
+        calls = asyncio.run(go())
+        day_touch, day_plain, night_touch, forced = calls[:40], calls[40:80], calls[80:120], calls[120]
+        self.assertTrue(0 < sum(c["craft"] for c in day_touch) < 40)
+        self.assertFalse(any(c["craft"] for c in day_plain))
+        self.assertFalse(any(c["craft"] for c in night_touch))  # at night craft glare: never rolled
+        self.assertTrue(forced["craft"])  # a preview can still ask for one
 
     def test_theme_can_ask_for_a_forbidden_word_and_bad_replies_fall_back(self) -> None:
         planet = {"scene": SCENE + " A huge planet hangs over the rooftops.", "title": "x"}

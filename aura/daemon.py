@@ -38,7 +38,7 @@ from aura.ai_image import (
     local_model_status,
     local_render_mp,
 )
-from aura.art_director import Scene, direct_scene, wants_imaginative_touch
+from aura.art_director import Scene, direct_scene, wants_flying_craft, wants_imaginative_touch
 from aura.config import AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
@@ -552,12 +552,14 @@ class AuraDaemon:
         async def handle_ai_scenes_http(request: web.Request) -> web.Response:
             data = await request.json() if request.can_read_body else {}
             raw_touch = data.get("imaginative")
+            raw_craft = data.get("craft")
             return web.json_response(
                 await self.handle_preview_ai_scenes(
                     str(data.get("theme") or ""),
                     int(data.get("count") or 3),
                     None if raw_touch is None else bool(raw_touch),
                     str(data.get("phase") or ""),
+                    None if raw_craft is None else bool(raw_craft),
                 )
             )
 
@@ -1113,12 +1115,17 @@ class AuraDaemon:
         is_dark: bool,
         taste: dict[str, Any],
         imaginative: bool | None = None,
+        craft: bool | None = None,
     ) -> Scene | None:
-        """Have the curator model write one specific scene; None falls back to the template."""
+        """Have the curator model write one specific scene; None falls back to the template.
+        `craft`: whether an imaginative touch is a flying craft (None rolls CRAFT_SHARE for light
+        wallpapers; dark ones never get one)."""
         if self.session is None or self.llm.resolve_backend()[0] == "none":
             return None
         if imaginative is None:
             imaginative = wants_imaginative_touch(self.config.ai_imagination, self.rng)
+        if craft is None:
+            craft = imaginative and not is_dark and wants_flying_craft(self.rng)
         favorite_titles = (
             [str(f.get("title") or "") for f in self.db.get_all_favorites()[:8]]
             if theme.get("kind") != "custom"
@@ -1140,6 +1147,7 @@ class AuraDaemon:
                 recent_scenes=self.db.get_recent_ai_scenes(int(theme["id"]), 4),
                 favorite_titles=favorite_titles,
                 imaginative=imaginative,
+                craft=craft,
             )
         except Exception as exc:  # the template prompt still works
             LOG.warning("Art direction failed, using the template prompt: %s", exc)
@@ -1147,7 +1155,9 @@ class AuraDaemon:
         if scene is not None:
             LOG.info(
                 "AI scene via %s (imaginative touch: %s): %s",
-                scene.provider, "yes" if scene.imaginative else "no", scene.scene,
+                scene.provider,
+                ("a flying craft" if scene.craft else "yes") if scene.imaginative else "no",
+                scene.scene,
             )
         return scene
 
@@ -1157,6 +1167,7 @@ class AuraDaemon:
         count: int = 3,
         imaginative: bool | None = None,
         phase: str = "",
+        craft: bool | None = None,
     ) -> dict[str, Any]:
         """Scenes the art director would paint for a theme, without generating images."""
         theme = self.db.get_theme(theme_key) if theme_key else self.db.get_active_theme()
@@ -1175,7 +1186,7 @@ class AuraDaemon:
         scenes: list[dict[str, Any]] = []
         for _ in range(max(1, min(6, int(count)))):
             scene = await self._direct_ai_scene(
-                theme, solar_phase=phase, is_dark=is_dark, taste=taste, imaginative=imaginative
+                theme, solar_phase=phase, is_dark=is_dark, taste=taste, imaginative=imaginative, craft=craft
             )
             if scene is None:
                 break
@@ -1186,6 +1197,7 @@ class AuraDaemon:
                     "title": scene.title,
                     "prompt": scene.prompt,
                     "imaginative": scene.imaginative,
+                    "craft": scene.craft,
                     "provider": scene.provider,
                     "local_model": local_key,
                     "local_reason": local_reason,
