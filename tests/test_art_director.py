@@ -137,13 +137,15 @@ class TestDirectScene(unittest.TestCase):
             " A delivery quadcopter crosses the lane.",
             " A small craft with four rotors hangs overhead.",
             " An air-taxi with quiet propellers glides past.",
+            " A slim air taxi drifts between the rooftops.",
+            " An eVTOL shuttle lifts off a helipad.",
         ):
             llm = FakeLLM({"scene": SCENE + extra, "title": "x"}, {"scene": SCENE, "title": "Second try"})
             scene = self._direct(llm)
             assert scene is not None, extra
             self.assertEqual(scene.scene, SCENE)
             self.assertIn("breaks rule 7", llm.calls[1]["messages"][-1]["content"])
-        craft = SCENE + " Far above, a slim air-taxi drifts between the towers, its running lights tinted magenta."
+        craft = SCENE + " Far above, a sleek air-car with a smooth glass canopy glides between the towers, its running lights tinted magenta."
         self.assertEqual(self._direct(FakeLLM({"scene": craft, "title": "Air-taxi"})).scene, craft)
         drone = {"scene": SCENE + " A racing drone banks through the gate.", "title": "x"}
         self.assertIsNotNone(self._direct(FakeLLM(drone), theme_name="Drone Racing", theme_prompt="drone racing"))

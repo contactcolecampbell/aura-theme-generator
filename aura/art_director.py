@@ -46,12 +46,13 @@ empty landscape.
 cars": image models draw every noun you name.
 6. Screens and signs glow as colored light, out of focus or far away, never readable text.
 7. Flying things are an occasional accent, not a habit: most scenes have none. Never a drone \
-or quadcopter: they stand out, above all at night. Never write the words drone, quadcopter, rotor \
-or propeller, because image models draw any of them as a quadcopter. When a flying craft fits, \
-it is futuristic and belongs to the scene's world, its shape, materials and lights echoing the \
-place: above a neon Tokyo street, a slim air-taxi whose running lights take on the signs' \
-colors; in a futuristic city, distant air traffic threading between the towers; over a snowy \
-alpine valley, a sleek glass-canopied shuttle glowing as warmly as the huts below. Keep it small \
+or quadcopter: they stand out, above all at night. Never write the words drone, quadcopter, \
+rotor, propeller, air taxi or VTOL, because image models draw any of them as a quadcopter. When \
+a flying craft fits, it is futuristic, wingless and smooth-hulled, and belongs to the scene's \
+world, its shape, materials and lights echoing the place: above a neon Tokyo street, a sleek \
+air-car with a smooth glass canopy, its running lights taking on the signs' colors; in a \
+futuristic city, distant air traffic threading between the towers; over a snowy alpine valley, \
+a small white rescue air-car with amber running lights as warm as the huts below. Keep it small \
 or far back, at believable scale; at night it shows only soft running lights, never a spotlight \
 or a beam. Other vehicles look like plausible real engineering (trains, trams, industrial \
 machines), never like movie spaceships.
@@ -119,7 +120,9 @@ _FORBIDDEN: dict[str, int] = {
     "two moons": 8,
     "second moon": 8,
     "ringed": 8,
-    # Image models draw these as quadcopters, whatever shape the scene asks for (2026-12-03).
+    # Image models draw these as quadcopters, whatever shape the scene asks for (2026-12-03,
+    # `model-bakeoff-2026-12-03/craft-test/`: "air-taxi" came out as one, "air-car with a smooth
+    # glass canopy" as a rotorless pod).
     "drone": 7,
     "quadcopter": 7,
     "quadrotor": 7,
@@ -127,6 +130,10 @@ _FORBIDDEN: dict[str, int] = {
     "multirotor": 7,
     "rotor": 7,
     "propeller": 7,
+    "air taxi": 7,  # rendered as a multirotor, like most of today's air taxis
+    "air-taxi": 7,
+    "evtol": 7,
+    "vtol": 7,
 }
 
 
