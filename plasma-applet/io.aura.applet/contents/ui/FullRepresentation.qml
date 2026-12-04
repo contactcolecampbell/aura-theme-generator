@@ -24,7 +24,6 @@ PlasmaExtras.Representation {
 
     readonly property var currentWp: plasmoidRoot.auraState ? plasmoidRoot.auraState.current_wallpaper : null
     readonly property var activeThemeObj: plasmoidRoot.auraState ? plasmoidRoot.auraState.active_theme : null
-    readonly property var activeSteers: (activeThemeObj && activeThemeObj.steering_notes) ? activeThemeObj.steering_notes : []
     // Follow the system font like every other Plasma popup (was 1.25x the system size).
     readonly property real bodyPt: Kirigami.Theme.defaultFont.pointSize
     readonly property real titlePt: Math.round(Kirigami.Theme.defaultFont.pointSize * 1.3)
@@ -358,23 +357,8 @@ PlasmaExtras.Representation {
                 }
             }
 
-            // Active Steer Chips
-            Flow {
-                Layout.fillWidth: true
-                visible: rep.activeSteers.length > 0
-                spacing: Kirigami.Units.smallSpacing
-
-                Repeater {
-                    model: rep.activeSteers
-                    delegate: Kirigami.Chip {
-                        required property string modelData
-                        text: modelData
-                        checkable: false
-                        closable: true
-                        onRemoved: rep.plasmoidRoot.postApi("/api/clear_steer", {note: modelData}, false)
-                    }
-                }
-            }
+            // (The theme's steering notes, i.e. your chat requests, used to show here as chips. Cole found
+            // them cluttering Controls, 2026-12-04; they live in the Chat tab's history instead.)
 
             // Theme Pills (★ Favorites, ✦ Discover, Custom Themes)
             Flow {
