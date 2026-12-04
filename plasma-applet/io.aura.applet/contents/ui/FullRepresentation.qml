@@ -141,7 +141,27 @@ PlasmaExtras.Representation {
         if (s === "ai_gen") {
             return "AI generated";
         }
+        if (s === "nasa") {
+            return "NASA";
+        }
         return s.charAt(0).toUpperCase() + s.slice(1);
+    }
+
+    function escapeMarkup(raw) {
+        return String(raw || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    // The wallpaper's own page: a web page for online photos, the file for local ones.
+    function pageUrl(w) {
+        const url = String((w && w.source_url) || "");
+        const local = !!w && w.source === "local" && url.startsWith("file://");
+        return (local || /^https?:\/\//i.test(url)) ? url : "";
+    }
+
+    // StyledText for a LinkLabel: `text`, linked to the wallpaper's page when it has one.
+    function pageLink(w, text) {
+        const url = pageUrl(w).replace(/"/g, "%22");
+        return url ? ("<a href=\"" + url + "\">" + escapeMarkup(text) + "</a>") : escapeMarkup(text);
     }
 
     // "tokyo, tachikawa, tachikawa station, night" -> "Tokyo · Tachikawa Station · Night"
@@ -407,26 +427,19 @@ PlasmaExtras.Representation {
                         elide: Text.ElideRight
                     }
 
-                    PlasmaComponents3.Label {
+                    LinkLabel {
                         Layout.fillWidth: true
-                        textFormat: Text.RichText
                         font.pointSize: rep.metaPt
                         opacity: 0.85
-                        elide: Text.ElideRight
-                        onLinkActivated: function(link) {
-                            Qt.openUrlExternally(link);
-                        }
                         text: {
                             const w = rep.currentWp;
                             if (!w) {
                                 return "";
                             }
-                            const author = w.author || w.source || "";
+                            const src = rep.sourceLabel(w.source);
+                            const credit = (w.author && w.author !== src) ? (w.author + " · " + src) : src;
                             const lic = w.license ? (" (" + w.license + ")") : "";
-                            if (w.source_url) {
-                                return "<a href='" + w.source_url + "'>" + author + " · " + w.source + "</a>" + lic;
-                            }
-                            return author + " · " + w.source + lic;
+                            return rep.pageLink(w, credit) + rep.escapeMarkup(lic);
                         }
                     }
                 }
@@ -1430,22 +1443,23 @@ PlasmaExtras.Representation {
                                     }
                                 }
 
-                                PlasmaComponents3.Label {
+                                LinkLabel {
                                     Layout.fillWidth: true
                                     font.pointSize: Math.max(8, rep.metaPt - 2)
                                     color: "#e0e0e0"
-                                    elide: Text.ElideRight
+                                    linkColor: "#ffffff"
+                                    idleCursor: savedCardMouse.cursorShape
                                     text: {
                                         const w = savedTile.modelData;
+                                        const src = rep.pageLink(w, rep.sourceLabel(w.source));
                                         if (savedTile.hiddenItem) {
-                                            const src = String(w.source || "");
-                                            return w.reason ? ("“" + w.reason + "” · " + src) : ("Hidden · " + src);
+                                            return (w.reason ? rep.escapeMarkup("“" + w.reason + "”") : "Hidden") + " · " + src;
                                         }
                                         const ths = w.themes || [];
-                                        const lbl = ths.length > 0 ? String(ths[0].name) : String(w.source || "");
+                                        const theme = ths.length > 0 ? (rep.escapeMarkup(ths[0].name) + " · ") : "";
                                         const dims = (w.width > 0 && w.height > 0) ? (" · " + w.width + "x" + w.height) : "";
                                         const stars = Number(w.upvotes || 0) > 1 ? (" · ★" + w.upvotes) : "";
-                                        return lbl + dims + stars;
+                                        return theme + src + dims + stars;
                                     }
                                 }
                             }
@@ -1535,13 +1549,13 @@ PlasmaExtras.Representation {
                         text: (rep.currentWp && rep.currentWp.title) ? rep.prettyTitle(rep.currentWp.title) : "No wallpaper yet"
                         elide: Text.ElideRight
                     }
-                    PlasmaComponents3.Label {
+                    LinkLabel {
                         Layout.fillWidth: true
                         font: Kirigami.Theme.smallFont
                         opacity: 0.7
-                        elide: Text.ElideRight
-                        text: (rep.activeThemeObj ? rep.activeThemeObj.name : "Aura")
-                              + (rep.currentWp && rep.currentWp.source ? (" · " + rep.sourceLabel(rep.currentWp.source)) : "")
+                        text: rep.escapeMarkup(rep.activeThemeObj ? rep.activeThemeObj.name : "Aura")
+                              + (rep.currentWp && rep.currentWp.source
+                                 ? (" · " + rep.pageLink(rep.currentWp, rep.sourceLabel(rep.currentWp.source))) : "")
                     }
                 }
 
@@ -1865,6 +1879,22 @@ PlasmaExtras.Representation {
     }
 
     // A slim 0…1 bar for the music card (Energy / Valence / Warmth); the exact value is on hover.
+    // One line of StyledText whose links open in the default browser.
+    component LinkLabel: PlasmaComponents3.Label {
+        id: linkLabel
+        property int idleCursor: Qt.ArrowCursor
+        textFormat: Text.StyledText
+        elide: Text.ElideRight
+        maximumLineCount: 1
+        onLinkActivated: link => Qt.openUrlExternally(link)
+
+        HoverHandler {
+            cursorShape: linkLabel.hoveredLink ? Qt.PointingHandCursor : linkLabel.idleCursor
+        }
+        PlasmaComponents3.ToolTip.visible: hoveredLink !== ""
+        PlasmaComponents3.ToolTip.text: hoveredLink.startsWith("file://") ? "Open file" : "Open photo page in browser"
+    }
+
     component MoodBar: RowLayout {
         id: moodBar
         required property string label
