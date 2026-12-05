@@ -154,6 +154,16 @@ section[aria-label^="Approval from"] button.underline-offset-2.text-foreground:h
 """
 
 
+# T3 dims and greys the project icon on inactive and settled sidebar rows; keep
+# it in full colour. That class trio is only on those two wrappers.
+T3_PROJECT_ICON_CSS = """\
+.shrink-0.grayscale.opacity-40 {
+  filter: none !important;
+  opacity: 1 !important;
+}
+"""
+
+
 def build_t3_theme_dict(
     palette: AdaptivePalette, *, transition_ms: int = 1500
 ) -> dict[str, Any]:
@@ -254,7 +264,7 @@ def build_t3_theme_dict(
         "accent": palette.accent_hex,
         "colors": colors,
     }
-    css = T3_APPROVE_BUTTON_CSS
+    css = T3_APPROVE_BUTTON_CSS + T3_PROJECT_ICON_CSS
     if int(transition_ms) > 0:
         css = _transition_css(T3_TRANSITION_SELECTORS, transition_ms) + css
     theme["css"] = css
