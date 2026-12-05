@@ -62,6 +62,9 @@ _GEMINI_25_THINKING_BUDGET = {
 }
 
 
+_ANTHROPIC_EFFORT_MODELS = ("claude-haiku-5", "claude-sonnet-5", "claude-opus-5")
+
+
 def _normalize_thinking(thinking: str | None) -> str:
     level = str(thinking or "low").strip().lower()
     return level if level in _VALID_THINKING_LEVELS else "low"
@@ -107,7 +110,7 @@ class LLMClient:
         if provider == "gemini":
             return self.config.llm_gemini_model or "gemini-3-flash-preview"
         if provider == "anthropic":
-            return self.config.llm_anthropic_model or "claude-haiku-4-5"
+            return self.config.llm_anthropic_model or "claude-haiku-5-5"
         if provider == "openai":
             return self.config.llm_openai_model or "gpt-4.1-mini"
         if provider == "ollama":
@@ -122,6 +125,9 @@ class LLMClient:
             ordered_names = ["ollama"]
         elif pref == "auto":
             ordered_names = ["gemini", "anthropic", "openai", "ollama"]
+        elif pref == "anthropic":
+            # Gemini covers an empty credit balance or an outage before the local GPU does.
+            ordered_names = ["anthropic", "gemini", "ollama"]
         elif pref in LLM_KEY_PROVIDERS:
             ordered_names = [pref, "ollama"]
         else:
@@ -233,8 +239,8 @@ class LLMClient:
                         system_prompt=system_prompt,
                         messages=norm_messages,
                         image_jpeg_bytes=image_jpeg_bytes,
-                        temperature=temperature,
                         timeout_s=timeout_s,
+                        thinking=norm_thinking,
                     )
                 elif provider == "openai" and api_key:
                     raw = await self._call_openai(
@@ -366,8 +372,8 @@ class LLMClient:
         system_prompt: str,
         messages: list[dict[str, str]],
         image_jpeg_bytes: bytes | None,
-        temperature: float,
         timeout_s: float,
+        thinking: str = "low",
     ) -> str:
         last_user_idx = _last_user_index(messages)
         formatted: list[dict[str, Any]] = []
@@ -392,13 +398,18 @@ class LLMClient:
         if formatted and formatted[0]["role"] != "user":
             formatted.insert(0, {"role": "user", "content": "Continue."})
 
-        payload = {
+        # Current models reject non-default sampling parameters, so none are sent.
+        payload: dict[str, Any] = {
             "model": model,
             "max_tokens": 1200,
-            "temperature": temperature,
             "system": system_prompt,
             "messages": formatted,
         }
+        if model.startswith(_ANTHROPIC_EFFORT_MODELS):
+            level = _normalize_thinking(thinking)
+            payload["output_config"] = {"effort": "low" if level in ("none", "minimal") else level}
+            # These models think by default and thinking counts toward max_tokens.
+            payload["max_tokens"] = 8000
         headers = {
             "Content-Type": "application/json",
             "x-api-key": api_key,

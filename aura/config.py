@@ -84,7 +84,7 @@ class AuraConfig:
     )
     llm_provider: str = "gemini"
     llm_gemini_model: str = "gemini-3-flash-preview"
-    llm_anthropic_model: str = "claude-haiku-4-5"
+    llm_anthropic_model: str = "claude-haiku-5-5"
     llm_openai_model: str = "gpt-4.1-mini"
     llm_openai_base_url: str = "https://api.openai.com/v1"
     vision_vetting_enabled: bool = True
@@ -154,7 +154,7 @@ class AuraConfig:
         else:
             self.llm_gemini_model = self.llm_gemini_model.strip()
         if not isinstance(self.llm_anthropic_model, str) or not self.llm_anthropic_model.strip():
-            self.llm_anthropic_model = "claude-haiku-4-5"
+            self.llm_anthropic_model = "claude-haiku-5-5"
         else:
             self.llm_anthropic_model = self.llm_anthropic_model.strip()
         if not isinstance(self.llm_openai_model, str) or not self.llm_openai_model.strip():

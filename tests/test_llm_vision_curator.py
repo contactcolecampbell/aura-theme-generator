@@ -165,6 +165,40 @@ class TestLLMClientVisionCurator(unittest.TestCase):
             self.assertEqual(p_oa, {"ok": 2})
             self.assertEqual(sess_oa.calls[0][0], "https://openrouter.ai/api/v1/chat/completions")
 
+    def test_anthropic_current_model_payload_and_gemini_fallback(self) -> None:
+        cfg = AuraConfig(llm_provider="anthropic", ollama_enabled=True)
+        self.assertEqual(cfg.llm_anthropic_model, "claude-haiku-5-5")
+        keys = {"AURA_ANTHROPIC_API_KEY": "ant-test-key", "AURA_GEMINI_API_KEY": "gem-test-key"}
+
+        with patch.dict(os.environ, keys, clear=False):
+            llm = LLMClient(cfg, SecretStore(allow_keyring=False))
+            self.assertEqual(
+                [c[0] for c in llm.resolve_candidates()], ["anthropic", "gemini", "ollama"]
+            )
+
+            def _no_credit_then_gemini(url, headers, payload):
+                if "anthropic.com" in url:
+                    return _FakeHttpResp(400, "Your credit balance is too low")
+                return _FakeHttpResp(
+                    200, {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+                )
+
+            session = _RecordingSession(_no_credit_then_gemini)
+            parsed, provider = asyncio.run(
+                llm.chat_json(
+                    session,
+                    system_prompt="sys",
+                    messages=[{"role": "user", "content": "hi"}],
+                    thinking="medium",
+                )
+            )
+            self.assertEqual((parsed, provider), ({"ok": True}, "gemini"))
+            sent = session.calls[0][2]
+            self.assertEqual(sent["model"], "claude-haiku-5-5")
+            self.assertEqual(sent["output_config"], {"effort": "medium"})
+            self.assertEqual(sent["max_tokens"], 8000)
+            self.assertNotIn("temperature", sent)
+
     def test_contact_sheet_and_vision_vetting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
