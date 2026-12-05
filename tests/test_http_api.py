@@ -17,6 +17,15 @@ from aura.paths import get_paths
 
 
 class TestDaemonHttpApi(unittest.TestCase):
+
+    def setUp(self) -> None:
+        # Keep the host's real lock screen and DPMS state out of these tests.
+        for patcher in (
+            patch("aura.plasma.is_display_off", return_value=False),
+            patch("aura.plasma.is_session_locked", new=AsyncMock(return_value=False)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_loopback_http_endpoints_and_websocket(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:

@@ -49,7 +49,7 @@ def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
 
 DEFAULT_GEMINI_TEXT_FALLBACKS: tuple[str, ...] = (
     "gemini-3-flash-preview",
-    "gemini-2.5-flash",
+    # gemini-2.5-flash is retired for this key (HTTP 404 "no longer available"), so it is not tried.
     "gemini-3.5-flash-lite",
 )
 _VALID_THINKING_LEVELS = ("none", "minimal", "low", "medium", "high")

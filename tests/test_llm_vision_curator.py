@@ -269,10 +269,12 @@ class TestLLMClientVisionCurator(unittest.TestCase):
         def _cascade_handler(url: str, hdrs: dict, payload: dict):
             if "gemini-3-flash-preview" in url:
                 return _FakeHttpResp(503, "busy")
-            if "gemini-2.5-flash" in url:
+            if "gemini-2.5-flash" in url:  # retired: must not be tried
+                return _FakeHttpResp(404, "no longer available")
+            if "gemini-3.5-flash-lite" in url:
                 return _FakeHttpResp(
                     200,
-                    {"candidates": [{"content": {"parts": [{"text": '{"winner": "2.5-flash"}'}]}}]},
+                    {"candidates": [{"content": {"parts": [{"text": '{"winner": "flash-lite"}'}]}}]},
                 )
             return _FakeHttpResp(500, "unexpected")
 
@@ -287,14 +289,13 @@ class TestLLMClientVisionCurator(unittest.TestCase):
                 )
             )
             self.assertEqual(provider, "gemini")
-            self.assertEqual(out, {"winner": "2.5-flash"})
+            self.assertEqual(out, {"winner": "flash-lite"})
             self.assertEqual(len(sess.calls), 2)
-            self.assertEqual(
-                sess.calls[0][2]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "medium"
-            )
-            self.assertEqual(
-                sess.calls[1][2]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096
-            )
+            self.assertFalse(any("gemini-2.5-flash" in call[0] for call in sess.calls))
+            for call in sess.calls:
+                self.assertEqual(
+                    call[2]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "medium"
+                )
 
         # Full Gemini exhaustion cascades cleanly to ollama_model_override then configured ollama_model
         cfg_ol = AuraConfig(llm_provider="gemini", ollama_enabled=True, ollama_model="qwen3.5:9b")
@@ -322,8 +323,8 @@ class TestLLMClientVisionCurator(unittest.TestCase):
             self.assertEqual(provider2, "ollama")
             self.assertEqual(out2, {"ok": "qwen-fallback"})
             gemini_urls = [c[0] for c in sess2.calls if "googleapis" in c[0]]
-            self.assertEqual(len(gemini_urls), 3)
-            self.assertIn("gemini-3.5-flash-lite", gemini_urls[2])
+            self.assertEqual(len(gemini_urls), 2)
+            self.assertIn("gemini-3.5-flash-lite", gemini_urls[1])
             ollama_payloads = [c[2] for c in sess2.calls if "/api/chat" in c[0]]
             self.assertEqual([p["model"] for p in ollama_payloads], ["gemma4:26b", "qwen3.5:9b"])
             self.assertTrue(all(p["think"] is True and p["keep_alive"] == "0s" for p in ollama_payloads))

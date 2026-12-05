@@ -73,6 +73,32 @@ class TestReflection(unittest.TestCase):
         self.assertEqual(cleaned["boost_tags"], ["neon", "tokyo"])
         self.assertEqual(cleaned["likes"], ["moody rain", "rain reflections"])
 
+    def test_sanitize_global_taste_extra_remove_reaches_every_list(self) -> None:
+        dirty = {
+            "likes": ["Narrow alleys", "photorealistic textures"],
+            "dislikes": ["wide panoramas", "transformer robots"],
+            "boost_tags": ["tokyo", "film grain"],
+            "subject_boosts": ["small cyberpunk streets", "stone structures"],
+            "aesthetic_rubric": ["focus on narrow, intimate compositions", "strict photorealism"],
+            "avoid_tags": ["robot"],
+        }
+        cleaned = sanitize_global_taste(
+            dirty,
+            extra_remove=[
+                "narrow alleys",
+                "wide panoramas",
+                "tokyo",
+                "small cyberpunk streets",
+                "focus on narrow, intimate compositions",
+            ],
+        )
+        self.assertEqual(cleaned["likes"], ["photorealistic textures"])
+        self.assertEqual(cleaned["dislikes"], ["transformer robots"])
+        self.assertEqual(cleaned["boost_tags"], ["film grain"])
+        self.assertEqual(cleaned["subject_boosts"], ["stone structures"])
+        self.assertEqual(cleaned["aesthetic_rubric"], ["strict photorealism"])
+        self.assertEqual(cleaned["avoid_tags"], ["robot"])
+
     def test_run_reflection_heals_drift_and_preserves_steering_and_user_description(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
             paths = get_paths()

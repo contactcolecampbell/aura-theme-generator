@@ -2527,10 +2527,11 @@ class AuraDaemon:
             except Exception:
                 pass
         LOG.info(
-            "Overnight reflection (%s) for %s: %s",
+            "Overnight reflection (%s) for %s: %s%s",
             res.provider,
             res.theme_name or res.theme_slug,
             res.summary,
+            f" [{'; '.join(res.notes)}]" if res.notes else "",
         )
         return True
 

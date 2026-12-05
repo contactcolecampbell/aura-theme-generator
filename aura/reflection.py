@@ -119,8 +119,11 @@ _SYSTEM = (
     "3. RESPECT USER INTENT: preserve lasting aesthetic direction (e.g. less brutalism, more varied "
     "architecture); never alter or ask to clear `steering_notes` (code keeps it verbatim).\n"
     "4. CLEAN QUERIES & GLOBAL TASTE: only update `queries` (dict with keys `day`, `twilight`, `night`, "
-    "`negative`) if existing queries are polluted by one-off defect terms; list any overly broad or "
-    "time-of-day words in `global_avoid_remove` so they are removed from global taste.\n"
+    "`negative`) if existing queries are polluted by one-off defect terms. `global_taste` is applied to "
+    "EVERY theme, so list in `global_remove` (copied exactly, up to 8) the global entries from any of its "
+    "lists that belong to one theme's subject or place (e.g. `tokyo`, `neon lighting`, `narrow alleys`, "
+    "`cyberpunk aesthetic`), contradict this theme, or are overly broad or time-of-day words. Keep real "
+    "cross-theme taste (photorealism, no robots, no clutter).\n"
     "5. DESCRIPTION: only set `description` if `can_update_description` is true AND it needs cleanup "
     "(<= 200 chars, plain 1-2 sentences, no 'this theme' or hype); otherwise set null.\n"
     "\n"
@@ -138,7 +141,7 @@ _SYSTEM = (
     '    "aesthetic_rubric": [...],\n'
     '    "prompt_rules": [...]\n'
     "  },\n"
-    '  "global_avoid_remove": [...]\n'
+    '  "global_remove": [...]\n'
     "}"
 )
 
@@ -239,7 +242,11 @@ def sanitize_global_taste(
     theme_prompts: list[str] | None = None,
     extra_remove: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Strip time-of-day and core-theme poison tags from global taste while preserving real tastes."""
+    """Strip time-of-day and core-theme poison tags from global taste while preserving real tastes.
+
+    `extra_remove` entries (exact, case-insensitive) are dropped from every list, since the scene writer
+    applies global taste to every theme.
+    """
     src = dict(profile) if isinstance(profile, dict) else {}
     blocked = set(_TOXIC_GLOBAL_AVOID_WORDS) | _theme_words(theme_prompts)
     extra_exact = {str(x or "").strip().lower() for x in (extra_remove or []) if str(x or "").strip()}
@@ -251,12 +258,16 @@ def sanitize_global_taste(
 
     if "boost_tags" in src:
         src["boost_tags"] = _filter_blocked_tags(
-            src.get("boost_tags"), blocked=set(_JUNK_BOOST_WORDS), limit=20
+            src.get("boost_tags"), blocked=set(_JUNK_BOOST_WORDS) | extra_exact, limit=20
         )
 
     for key in ("likes", "dislikes", "subject_boosts", "aesthetic_rubric", "prompt_rules"):
         if key in src:
-            src[key] = _clean_str_list(src.get(key), limit=_TASTE_LIST_CAPS.get(key, 12))
+            src[key] = [
+                entry
+                for entry in _clean_str_list(src.get(key), limit=_TASTE_LIST_CAPS.get(key, 12))
+                if entry.lower() not in extra_exact
+            ]
 
     return src
 
@@ -464,7 +475,10 @@ async def run_reflection(
         result.updated_taste = True
         result.notes.append("updated taste profile / prompt rules")
 
-    extra_remove = _clean_str_list(parsed.get("global_avoid_remove"), limit=20)
+    # `global_avoid_remove` is the key older prompts asked for.
+    extra_remove = _clean_str_list(
+        parsed.get("global_remove") or parsed.get("global_avoid_remove"), limit=8
+    )
     final_prompts = list(all_theme_prompts)
     if result.prompt_after:
         final_prompts.append(result.prompt_after)
@@ -474,6 +488,17 @@ async def run_reflection(
     if cleaned_global != raw_global:
         db.set_global_taste(cleaned_global)
         result.sanitized_global_taste = True
-        result.notes.append("sanitized global taste")
+        removed = sorted(
+            {
+                str(entry)
+                for key, vals in raw_global.items()
+                if isinstance(vals, list)
+                for entry in vals
+                if str(entry) not in {str(v) for v in (cleaned_global.get(key) or [])}
+            }
+        )
+        result.notes.append(
+            "sanitized global taste" + (f" (removed: {', '.join(removed)})" if removed else "")
+        )
 
     return result

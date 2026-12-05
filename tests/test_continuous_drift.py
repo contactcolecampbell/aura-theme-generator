@@ -90,6 +90,15 @@ class TestConfigDriftNormalization(unittest.TestCase):
 
 
 class TestContinuousTransition(unittest.TestCase):
+
+    def setUp(self) -> None:
+        # Keep the host's real lock screen and DPMS state out of these tests.
+        for patcher in (
+            patch("aura.plasma.is_display_off", return_value=False),
+            patch("aura.plasma.is_session_locked", new=AsyncMock(return_value=False)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_continuous_steps_and_sync_externals_each_step(self) -> None:
         p1 = _make_palette(hue=220.0, is_dark=True)
         p2 = _make_palette(hue=40.0, is_dark=True)
