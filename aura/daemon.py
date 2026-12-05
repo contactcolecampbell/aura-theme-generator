@@ -2480,9 +2480,18 @@ class AuraDaemon:
         return {"ok": True, "reflection": result.to_dict()}
 
     async def _maybe_reflect_overnight(
-        self, theme: dict[str, Any], since: float, *, now: float | None = None
+        self,
+        theme: dict[str, Any],
+        since: float,
+        *,
+        now: float | None = None,
+        require_lock: bool = True,
     ) -> bool:
-        """Run once-per-night holistic reflection when new chat or feedback arrived."""
+        """Run once-per-night holistic reflection when new chat or feedback arrived.
+
+        `require_lock=False` is for nightshift-triggered batches: nightshiftd has already decided
+        the computer is idle.
+        """
         cfg = self.config
         if not cfg.overnight_reflect_enabled or self.session is None:
             return False
@@ -2501,7 +2510,7 @@ class AuraDaemon:
             return False
         if last_ts > 0.0 and latest_act <= last_ts:
             return False
-        if not await self._overnight_idle():
+        if not await self._overnight_idle(require_lock=require_lock):
             return False
 
         try:
@@ -2728,6 +2737,11 @@ class AuraDaemon:
         ts_now = time.time()
         start_min, _end_min, _ns = self._effective_overnight_window(ts_now)
         since = window_start_minutes(datetime.fromtimestamp(ts_now), start_min).timestamp()
+        # The nightly review runs here too: once nightshift manages scheduling, _overnight_tick
+        # returns before reaching it. It runs even when nothing needs drawing, since its cleanup
+        # also steers tomorrow's daytime pictures.
+        if await self._maybe_reflect_overnight(theme, since, now=ts_now, require_lock=False):
+            theme = self.db.get_active_theme()
         plan = self._predict_overnight(ts_now) if mode == "auto" else None
         if plan is not None and (plan.target <= 0 or plan.to_draw <= 0):
             return 0

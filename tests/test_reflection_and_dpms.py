@@ -34,6 +34,8 @@ def _env(tmp: str) -> dict[str, str]:
         "AURA_DATA_DIR": str(Path(tmp) / "data"),
         "AURA_CACHE_DIR": str(Path(tmp) / "cache"),
         "AURA_COLOR_SCHEMES_DIR": str(Path(tmp) / "schemes"),
+        # Keep the host's live nightshiftd state out of the overnight scheduling tests.
+        "XDG_RUNTIME_DIR": str(Path(tmp) / "runtime"),
     }
 
 
@@ -370,6 +372,35 @@ class TestReflection(unittest.TestCase):
                     made2 = asyncio.run(daemon._overnight_tick(now + 10.0))
                     self.assertEqual(made2, 1)
                     self.assertEqual(mock_chat.call_count, 1)
+            finally:
+                daemon.db.close()
+
+    def test_nightshift_managed_batch_runs_the_review_without_requiring_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _env(tmp)):
+            daemon = AuraDaemon(get_paths())
+            try:
+                daemon.secrets._allow_keyring = False
+                daemon.session = MagicMock()
+                cfg = daemon.config
+                cfg.overnight_ai_mode = "fixed"
+                cfg.overnight_ai_count = 0  # nothing to draw: the review still runs
+                cfg.overnight_reflect_enabled = True
+                theme, _ = daemon.db.create_or_activate_theme("abandoned industrial buildings")
+                daemon.db.add_chat_message(theme["id"], "user", "only western mills")
+
+                async def _fake_chat_json(*a: Any, **kw: Any) -> tuple[dict[str, Any], str]:
+                    return {"summary": "Reviewed", "theme_prompt": None}, "ollama"
+
+                idle = AsyncMock(return_value=True)
+                with patch.object(daemon.llm, "chat_json", side_effect=_fake_chat_json) as mock_chat, \
+                        patch.object(daemon, "_overnight_idle", new=idle):
+                    made = asyncio.run(daemon._run_overnight_managed_task())
+                self.assertEqual(made, 0)
+                self.assertEqual(mock_chat.call_count, 1)
+                idle.assert_awaited_with(require_lock=False)
+                self.assertGreater(
+                    float(daemon.db.get_meta(f"reflect_last_ts_{int(theme['id'])}", "0") or 0), 0.0
+                )
             finally:
                 daemon.db.close()
 
