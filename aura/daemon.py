@@ -4050,8 +4050,11 @@ class AuraDaemon:
         merged_palette["swatches_hex"] = palette.swatches_hex
         self.db.update_wallpaper_analysis(wp["id"], palette=merged_palette)
 
+        theme = self.db.get_active_theme()
         hook_payload = {
             "wallpaper_id": wp["id"],
+            "theme_id": theme["id"],  # aura-boot follows theme changes, not every wallpaper change
+            "theme_name": theme.get("name") or "",
             "path": str(file_path),
             "is_dark": solar_state.is_dark,
             "solar_phase": solar_state.phase,
