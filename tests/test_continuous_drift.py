@@ -125,7 +125,6 @@ class TestContinuousTransition(unittest.TestCase):
             patch("aura.plasma.apply_color_scheme", side_effect=_fake_apply),
             patch("aura.plasma.asyncio.sleep", side_effect=_fake_sleep),
             patch("aura.plasma.asyncio.get_running_loop", return_value=fake_loop),
-            patch("aura.plasma.is_on_ac_power", return_value=True),
             patch("aura.plasma.is_session_locked", new=AsyncMock(return_value=False)),
         ):
             asyncio.run(
@@ -168,7 +167,6 @@ class TestContinuousTransition(unittest.TestCase):
             patch("aura.plasma.apply_color_scheme", side_effect=_fake_apply),
             patch("aura.plasma.asyncio.sleep", side_effect=_fake_sleep),
             patch("aura.plasma.asyncio.get_running_loop", return_value=fake_loop),
-            patch("aura.plasma.is_on_ac_power", return_value=True),
             patch("aura.plasma.is_session_locked", new=AsyncMock(return_value=False)),
         ):
             asyncio.run(
@@ -187,7 +185,7 @@ class TestContinuousTransition(unittest.TestCase):
         self.assertLess(len(calls), 10)
         self.assertEqual(calls[-1], p2.accent_bg)
 
-    def test_pause_on_battery_and_skip_while_locked(self) -> None:
+    def test_long_drift_skips_while_locked(self) -> None:
         p1 = _make_palette(hue=220.0, is_dark=True)
         p2 = _make_palette(hue=40.0, is_dark=True)
         calls: list[bool] = []
@@ -201,31 +199,11 @@ class TestContinuousTransition(unittest.TestCase):
         async def _fake_sleep(sec: float) -> None:
             fake_loop.now += sec
 
-        # Battery stops immediately on >60s drift
-        with (
-            patch("aura.plasma.apply_color_scheme", side_effect=_fake_apply),
-            patch("aura.plasma.asyncio.sleep", side_effect=_fake_sleep),
-            patch("aura.plasma.asyncio.get_running_loop", return_value=fake_loop),
-            patch("aura.plasma.is_on_ac_power", return_value=False),
-        ):
-            asyncio.run(
-                apply_color_scheme_transition(
-                    p1,
-                    p2,
-                    drift_seconds=200.0,
-                    smooth=True,
-                    min_step_interval_s=20.0,
-                    pause_on_battery=True,
-                )
-            )
-        self.assertEqual(calls, [])
-
         # Locked screen skips intermediate steps and only runs the final step
         with (
             patch("aura.plasma.apply_color_scheme", side_effect=_fake_apply),
             patch("aura.plasma.asyncio.sleep", side_effect=_fake_sleep),
             patch("aura.plasma.asyncio.get_running_loop", return_value=fake_loop),
-            patch("aura.plasma.is_on_ac_power", return_value=True),
             patch("aura.plasma.is_session_locked", new=AsyncMock(return_value=True)),
         ):
             asyncio.run(
@@ -235,10 +213,95 @@ class TestContinuousTransition(unittest.TestCase):
                     drift_seconds=200.0,
                     smooth=True,
                     min_step_interval_s=20.0,
-                    pause_on_battery=True,
                 )
             )
         self.assertEqual(len(calls), 1)
+
+
+class TestSlowDriftPolicy(unittest.TestCase):
+    """Colours only move quickly when the user asked for a change."""
+
+    def _drift_calls(self, *, gentle: bool, on_ac: bool, mode: str = "continuous"):
+        """Rotate blue -> amber and return the kwargs of the first colour transition."""
+
+        async def _run() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = TestDaemonPredictiveAndHttp()._env_for_tmp(tmp)
+                with patch.dict(os.environ, env):
+                    daemon = AuraDaemon(get_paths())
+                    daemon.secrets._allow_keyring = False
+                    try:
+                        daemon.config.apply_patch({"theme_drift_mode": mode})
+                        wp_file = Path(tmp) / "amber.jpg"
+                        Image.new("RGB", (2560, 1600), (70, 42, 16)).save(wp_file)
+                        wp = daemon.db.upsert_wallpaper(
+                            source="local",
+                            external_id="amber",
+                            url_full=f"file://{wp_file}",
+                            title="Amber",
+                            width=2560,
+                            height=1600,
+                            local_path=str(wp_file),
+                            mean_luma=0.16,
+                            saturation=0.45,
+                            busyness=0.2,
+                            dominant_hue=35.0,
+                            palette={"p90_luma": 0.25, "dominant_hue_deg": 35.0, "accent_hue_deg": 35.0, "accent_chroma": 0.12},
+                        )
+                        daemon._last_applied_palette = _make_palette(hue=220.0)
+                        solar = SolarState(
+                            phase="night",
+                            is_dark=True,
+                            target_luma_range=(0.01, 0.30),
+                            next_transition_at=None,
+                            next_transition_label="",
+                            source="test",
+                        )
+                        transition = AsyncMock(return_value="B")
+                        with (
+                            patch("aura.daemon.apply_wallpaper", new=AsyncMock(return_value="io.aura.fade")),
+                            patch("aura.daemon.snapshot_original_desktop_if_needed", new=AsyncMock()),
+                            patch("aura.daemon.apply_color_scheme_transition", new=transition),
+                            patch("aura.daemon.run_user_hooks"),
+                            patch("aura.daemon.is_on_ac_power", return_value=on_ac),
+                            patch.object(daemon, "_continuous_drift_to_next", new=AsyncMock()),
+                        ):
+                            await daemon._apply_selected_wallpaper(
+                                wp,
+                                daemon.db.get_active_theme(),
+                                solar,
+                                reason="test",
+                                was_replay=False,
+                                skipped_early=False,
+                                now=1000.0,
+                                gentle=gentle,
+                            )
+                            assert daemon._theme_transition_task is not None
+                            await daemon._theme_transition_task
+                        return dict(transition.await_args_list[0].kwargs)
+                    finally:
+                        daemon.db.close()
+
+        return asyncio.run(_run())
+
+    def test_automatic_switch_eases_in_over_minutes(self) -> None:
+        kwargs = self._drift_calls(gentle=True, on_ac=True)
+        self.assertEqual(kwargs["drift_seconds"], 300.0)
+        self.assertEqual(kwargs["min_step_interval_s"], 20.0)
+
+    def test_battery_keeps_the_slow_drift_with_fewer_steps(self) -> None:
+        kwargs = self._drift_calls(gentle=True, on_ac=False)
+        self.assertEqual(kwargs["drift_seconds"], 300.0)
+        self.assertEqual(kwargs["min_step_interval_s"], 30.0)
+
+    def test_requested_switch_stays_quick(self) -> None:
+        kwargs = self._drift_calls(gentle=False, on_ac=False)
+        self.assertEqual(kwargs["drift_seconds"], 20.0)
+        self.assertNotIn("min_step_interval_s", kwargs)
+
+    def test_fast_mode_is_unchanged(self) -> None:
+        kwargs = self._drift_calls(gentle=True, on_ac=True, mode="fast")
+        self.assertEqual(kwargs["drift_seconds"], 20.0)
 
 
 class TestDaemonPredictiveAndHttp(unittest.TestCase):

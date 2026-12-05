@@ -11,7 +11,6 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from aura.ai_image import is_on_ac_power
 from aura.app_themes import (
     clear_alacritty_theme,
     clear_brave_policy,
@@ -310,7 +309,6 @@ async def apply_color_scheme_transition(
     min_step_interval_s: float | None = None,
     min_delta: float = 1.0,
     brave_min_interval_s: float = 45.0,
-    pause_on_battery: bool = False,
     sync_brave: bool = False,
     brave_seed: str = "surface",
     sync_t3: bool = False,
@@ -382,9 +380,7 @@ async def apply_color_scheme_transition(
 
         is_final = idx == steps
         if total_s > 60.0:
-            # Long (continuous) drifts: stay quiet on battery and while locked or display is off.
-            if pause_on_battery and not is_on_ac_power():
-                break
+            # Long drifts: stay quiet while locked or the display is off.
             if not is_final and (is_display_off() or await is_session_locked()):
                 continue
         step_palette = (

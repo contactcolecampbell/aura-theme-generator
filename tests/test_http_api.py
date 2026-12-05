@@ -267,7 +267,7 @@ class TestDaemonHttpApi(unittest.TestCase):
                         source="test",
                     )
 
-                    async def _fake_rotate(*, skipped_early: bool = False):
+                    async def _fake_rotate(*, skipped_early: bool = False, gentle: bool = False):
                         daemon._stop_event.set()
                         daemon._wake_event.set()
                         return {"ok": False}
@@ -281,7 +281,7 @@ class TestDaemonHttpApi(unittest.TestCase):
                             daemon, "_reapply_current_palette", new=AsyncMock()
                         ) as mock_reapply:
                             await asyncio.wait_for(daemon._scheduler_loop(), timeout=2.0)
-                            mock_rotate.assert_awaited_once_with(skipped_early=False)
+                            mock_rotate.assert_awaited_once_with(skipped_early=False, gentle=True)
                             mock_reapply.assert_awaited_once()
                     finally:
                         for t in list(daemon._bg_tasks):
@@ -320,7 +320,7 @@ class TestDaemonHttpApi(unittest.TestCase):
                         source="test",
                     )
 
-                    async def _fake_rotate(*, skipped_early: bool = False):
+                    async def _fake_rotate(*, skipped_early: bool = False, gentle: bool = False):
                         daemon._stop_event.set()
                         daemon._wake_event.set()
                         return {"ok": True}
@@ -334,7 +334,7 @@ class TestDaemonHttpApi(unittest.TestCase):
                             daemon, "_reapply_current_palette", new=AsyncMock()
                         ):
                             await asyncio.wait_for(daemon._scheduler_loop(), timeout=2.0)
-                            mock_rotate.assert_awaited_once_with(skipped_early=False)
+                            mock_rotate.assert_awaited_once_with(skipped_early=False, gentle=True)
                     finally:
                         for t in list(daemon._bg_tasks):
                             t.cancel()

@@ -354,8 +354,9 @@ KCM.SimpleKCM {
             wrapMode: Text.WordWrap
             font: Kirigami.Theme.smallFont
             opacity: 0.75
-            text: "Continuous mode drifts toward the next wallpaper across the interval while plugged in, "
-                  + "and falls back to 20s on battery."
+            text: "Continuous mode drifts toward the next wallpaper across the interval, in fewer steps "
+                  + "on battery. Colours that need to catch up after an automatic switch ease in over "
+                  + "5 minutes; Next and light/dark switches stay quick."
         }
 
         QQC2.CheckBox {

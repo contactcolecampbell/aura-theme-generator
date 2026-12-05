@@ -282,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     drift_p = sub.add_parser(
         "drift",
-        help="Set colour drift: off, fast (~20s per wallpaper) or continuous (predictive, until next rotation)",
+        help="Set colour drift: off, fast (~20s per wallpaper) or continuous (slow, toward the next wallpaper)",
     )
     drift_p.add_argument("mode", choices=["off", "fast", "continuous"])
 

@@ -35,6 +35,7 @@ class AuraConfig:
     theme_drift_seconds: int = 20
     theme_drift_mode: str = "fast"
     continuous_drift_step_seconds: int = 20
+    catchup_drift_seconds: int = 300
     brave_drift_step_seconds: int = 45
     tint_strength: str = "subtle"
     solar_mode: str = "auto"
@@ -189,6 +190,7 @@ class AuraConfig:
             self.theme_drift_mode = "fast"
         self.smooth_theme_transition = self.theme_drift_mode != "off"
         self.continuous_drift_step_seconds = max(10, min(120, int(self.continuous_drift_step_seconds)))
+        self.catchup_drift_seconds = max(60, min(900, int(self.catchup_drift_seconds)))
         self.brave_drift_step_seconds = max(15, min(180, int(self.brave_drift_step_seconds)))
         self.sync_brave = bool(self.sync_brave)
         self.brave_theme_seed = str(self.brave_theme_seed or "").strip().lower()

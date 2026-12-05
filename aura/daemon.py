@@ -377,6 +377,10 @@ class AuraDBusInterface(ServiceInterface):
         return state_json
 
 
+# Shortest gap between colour writes in a long drift while on battery.
+BATTERY_DRIFT_STEP_S = 30.0
+
+
 class AuraDaemon:
     """Core orchestrator coordinating solar timing, providers, recommender, and Plasma."""
 
@@ -480,13 +484,23 @@ class AuraDaemon:
         return Path(os.path.expanduser(self.config.obsidian_vault_path))
 
     def _effective_drift_mode(self) -> str:
-        """Configured drift mode, with continuous demoted to fast while on battery."""
-        mode = self.config.theme_drift_mode
-        if mode == "off" or not self.config.smooth_theme_transition:
+        """Configured drift mode, or off when smooth transitions are disabled."""
+        if not self.config.smooth_theme_transition:
             return "off"
-        if mode == "continuous" and not is_on_ac_power():
-            return "fast"
-        return mode
+        return self.config.theme_drift_mode
+
+    def _drift_step_seconds(self) -> float:
+        """Seconds between colour writes in a long drift: fewer writes on battery."""
+        step = float(self.config.continuous_drift_step_seconds)
+        return step if is_on_ac_power() else max(step, BATTERY_DRIFT_STEP_S)
+
+    def _catchup_drift_seconds(self) -> float:
+        """How long an automatic switch takes to reach colours the drift did not predict."""
+        before_next = self.config.interval_minutes * 60.0 - 30.0
+        return max(
+            float(self.config.theme_drift_seconds),
+            min(float(self.config.catchup_drift_seconds), before_next),
+        )
 
     def _external_sync_kwargs(self) -> dict[str, Any]:
         """Brave / T3 Code / Obsidian sync options shared by every colour apply."""
@@ -1388,7 +1402,7 @@ class AuraDaemon:
                     if self.is_paused(now):
                         await self._reapply_current_palette()
                     else:
-                        res = await self.rotate_now(skipped_early=False)
+                        res = await self.rotate_now(skipped_early=False, gentle=True)
                         if not res.get("ok"):
                             await self._reapply_current_palette()
                 else:
@@ -1400,7 +1414,7 @@ class AuraDaemon:
                         solar_state.is_dark,
                     )
                     if not wp_ok and not self.is_paused(now):
-                        res = await self.rotate_now(skipped_early=False)
+                        res = await self.rotate_now(skipped_early=False, gentle=True)
                         if not res.get("ok"):
                             await self._reapply_current_palette()
                     else:
@@ -1423,7 +1437,7 @@ class AuraDaemon:
                 LOG.info("Deferring wallpaper swap during fullscreen/inhibited session")
                 self._next_rotation_at = now + 120.0
             else:
-                await self.rotate_now(skipped_early=False)
+                await self.rotate_now(skipped_early=False, gentle=True)
 
         if self._stop_event.is_set():
             return 0.0
@@ -3523,8 +3537,14 @@ class AuraDaemon:
 
     # ---- Wallpaper & Palette Application ----
 
-    async def rotate_now(self, *, skipped_early: bool = False) -> dict[str, Any]:
-        """Select and smoothly apply the next wallpaper + staggered adaptive color theme."""
+    async def rotate_now(
+        self, *, skipped_early: bool = False, gentle: bool = False
+    ) -> dict[str, Any]:
+        """Select and smoothly apply the next wallpaper + staggered adaptive color theme.
+
+        ``gentle`` marks a switch nobody asked for: in continuous mode its colours ease in
+        over minutes instead of seconds.
+        """
         async with self._apply_lock:
             now = time.time()
             theme = self.db.get_active_theme()
@@ -3579,6 +3599,7 @@ class AuraDaemon:
                 was_replay=decision.was_replay,
                 skipped_early=skipped_early,
                 now=now,
+                gentle=gentle,
             )
 
     def _consume_queued_next(
@@ -3670,6 +3691,7 @@ class AuraDaemon:
         was_replay: bool,
         skipped_early: bool,
         now: float,
+        gentle: bool = False,
     ) -> dict[str, Any]:
         file_path = await self._ensure_wallpaper_file(wp)
         if file_path is None:
@@ -3738,6 +3760,11 @@ class AuraDaemon:
                 file_path,
                 prev_palette,
                 continue_to_next=effective_mode == "continuous",
+                long_drift_s=(
+                    self._catchup_drift_seconds()
+                    if gentle and effective_mode == "continuous"
+                    else None
+                ),
             )
         else:
             # Wait for wallpaper crossfade to finish before single-step/polarity scheme switch
@@ -3784,6 +3811,7 @@ class AuraDaemon:
         prev_palette: AdaptivePalette,
         *,
         continue_to_next: bool = False,
+        long_drift_s: float | None = None,
     ) -> None:
         self._cancel_theme_transition()
 
@@ -3798,6 +3826,7 @@ class AuraDaemon:
                     prev_palette=prev_palette,
                     animate=True,
                     each_step=True,
+                    long_drift_s=long_drift_s,
                 )
                 # _apply_palette_object bumps the generation exactly once; any other value
                 # means a newer apply/cancel superseded this drift.
@@ -3837,7 +3866,6 @@ class AuraDaemon:
         """Phase B: ease toward the next wallpaper's palette in the background."""
         if (
             self.config.theme_drift_mode != "continuous"
-            or not is_on_ac_power()
             or self.is_paused()
             or self.config.interval_minutes < 2
         ):
@@ -3868,7 +3896,6 @@ class AuraDaemon:
         if (
             cfg.theme_drift_mode != "continuous"
             or not cfg.smooth_theme_transition
-            or not is_on_ac_power()
             or self.is_paused()
             or cfg.interval_minutes < 2
             or self._stop_event.is_set()
@@ -3913,10 +3940,9 @@ class AuraDaemon:
             sync_alacritty=cfg.sync_alacritty,
             sync_konsole=cfg.sync_konsole,
             sync_externals_each_step=True,
-            min_step_interval_s=float(cfg.continuous_drift_step_seconds),
+            min_step_interval_s=self._drift_step_seconds(),
             brave_min_interval_s=float(cfg.brave_drift_step_seconds),
             min_delta=2.0,
-            pause_on_battery=True,
             paths=self.paths,
             cancel_check=lambda: self._theme_transition_gen != my_gen or self._stop_event.is_set(),
             on_step=self._record_drift_step,
@@ -4004,15 +4030,24 @@ class AuraDaemon:
         prev_palette: AdaptivePalette | None = None,
         animate: bool = False,
         each_step: bool = False,
+        long_drift_s: float | None = None,
     ) -> AdaptivePalette:
         slot = self.db.get_meta("active_scheme_slot", "A")
         self._theme_transition_gen += 1
         my_gen = self._theme_transition_gen
         if animate:
+            long_drift: dict[str, Any] = {}
+            if long_drift_s is not None:
+                long_drift = {
+                    "min_step_interval_s": self._drift_step_seconds(),
+                    "brave_min_interval_s": float(self.config.brave_drift_step_seconds),
+                    "min_delta": 2.0,
+                }
             new_slot = await apply_color_scheme_transition(
                 prev_palette,
                 palette,
-                drift_seconds=float(self.config.theme_drift_seconds),
+                drift_seconds=float(long_drift_s or self.config.theme_drift_seconds),
+                **long_drift,
                 smooth=self.config.smooth_theme_transition,
                 dark_base=self.config.dark_base_scheme,
                 light_base=self.config.light_base_scheme,
@@ -4159,7 +4194,7 @@ class AuraDaemon:
         self._last_solar_is_dark = solar_state.is_dark
         self._solar_deferred = False
         if wp_mismatch and not self.is_paused(now):
-            await self.rotate_now(skipped_early=False)
+            await self.rotate_now(skipped_early=False, gentle=True)
         else:
             await self._reapply_current_palette()
         self._spawn_bg(self._delayed_color_reapply())

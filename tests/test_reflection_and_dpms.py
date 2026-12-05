@@ -480,7 +480,7 @@ class TestDpmsAndSolarPause(unittest.TestCase):
 
                         inhibited = False
                         sleep_resumed = await daemon._scheduler_step(now=now + 20.0)
-                        mock_rotate.assert_awaited_once_with(skipped_early=False)
+                        mock_rotate.assert_awaited_once_with(skipped_early=False, gentle=True)
                         self.assertEqual(daemon._last_solar_phase, "dusk")
                         self.assertTrue(daemon._last_solar_is_dark)
                         self.assertFalse(daemon._solar_deferred)
