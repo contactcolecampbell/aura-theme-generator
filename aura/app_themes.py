@@ -134,15 +134,15 @@ T3_APPROVE_BUTTON_CSS = """\
 [data-v2-item-type="approval_request"] button.underline-offset-2.text-foreground,
 section[aria-label^="Approval from"] button.underline-offset-2.text-foreground {
   justify-content: center;
-  gap: 6px;
-  min-width: 140px;
-  min-height: 36px;
-  margin: 4px 6px;
-  padding: 0 20px;
-  border-radius: 8px;
+  gap: 5px;
+  min-width: 96px;
+  min-height: 28px;
+  margin: 2px 4px;
+  padding: 0 14px;
+  border-radius: 6px;
   background: var(--primary) !important;
   color: var(--primary-foreground) !important;
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 600;
   text-decoration: none !important;
   box-shadow: 0 1px 4px rgb(0 0 0 / 0.2);
