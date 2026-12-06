@@ -319,6 +319,53 @@ class TestRecommender(unittest.TestCase):
         self.assertEqual(graceful.wallpaper["id"], bright_only["id"])
         self.assertEqual(graceful.reason, "theme_fallback")
 
+    def _mix_case(self, ratio: float, shown: list[str], *, photos: int = 3, ais: int = 3) -> list[bool]:
+        """Select repeatedly from a pool of queued photos and AI wallpapers after `shown` history."""
+        theme = self.db.get_active_theme()
+        self.cfg.ai_wallpapers_enabled = True
+        self.cfg.ai_wallpaper_ratio = ratio
+        now = 1_000_000.0
+        for i, src in enumerate(shown):
+            wp = self.db.upsert_wallpaper(
+                source=src, external_id=f"old{i}", url_full=f"https://x/o{i}.jpg", mean_luma=0.6
+            )
+            self.db.record_show(wp["id"], theme["id"], "day", now=now - 3600 + i)
+        for kind, count in (("unsplash", photos), ("ai_gen", ais)):
+            for i in range(count):
+                wp = self.db.upsert_wallpaper(
+                    source=kind, external_id=f"{kind}{i}", url_full=f"https://x/{kind}{i}.jpg", mean_luma=0.6
+                )
+                # AI scores higher, so only the cap keeps photos in the rotation.
+                self.db.link_wallpaper_theme(wp["id"], theme["id"], "day", 2.0 if kind == "ai_gen" else 1.0)
+        picks: list[bool] = []
+        for seed in range(photos + ais):
+            dec = select_next_wallpaper(
+                self.db, theme, self.day_state, self.cfg, now=now, rng=random.Random(seed)
+            )
+            if dec.wallpaper is None:
+                break
+            picks.append(dec.wallpaper["source"] == "ai_gen")
+            self.db.record_show(dec.wallpaper["id"], theme["id"], "day", now=now + len(picks))
+        return picks
+
+    def test_ai_ratio_caps_share_of_shown_wallpapers(self) -> None:
+        picks = self._mix_case(0.25, [], photos=6, ais=3)[:6]  # the 6 photos last this long
+        self.assertEqual(len(picks), 6)
+        self.assertGreaterEqual(sum(picks), 1)  # AI is not starved either
+        for n in range(1, len(picks) + 1):
+            self.assertLessEqual(sum(picks[:n]) / n, 0.25 + 1e-9)
+
+    def test_ai_ratio_zero_shows_photos_first_and_hundred_removes_limit(self) -> None:
+        self.assertFalse(any(self._mix_case(0.0, [])[:3]))
+        self.tearDown()
+        self.setUp()
+        picks = self._mix_case(1.0, ["ai_gen"] * 20)
+        self.assertTrue(picks[0])  # no cap: the higher-scoring AI wallpaper wins
+
+    def test_ai_ratio_still_shows_ai_when_no_photo_is_left(self) -> None:
+        picks = self._mix_case(0.0, [], photos=0, ais=2)
+        self.assertEqual(picks, [True, True])
+
 
 if __name__ == "__main__":
     unittest.main()

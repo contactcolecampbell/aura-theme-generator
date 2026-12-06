@@ -392,6 +392,8 @@ def predict_overnight_plan(
                     (w_ai + AUTO_AI_SHARE_PRIOR_SHOWS * ratio) / (w_all + AUTO_AI_SHARE_PRIOR_SHOWS),
                 ),
             )
+        # The ratio is the user's ceiling: the learned share may fall below it, never above.
+        effective_ai_share = min(effective_ai_share, ratio)
         target = max(AUTO_MIN_COUNT, min(cap, int(round(predicted_daily_cycles * effective_ai_share))))
 
     phase_targets = allocate_phase_targets(target, phase_weights)

@@ -331,6 +331,13 @@ class TestAIWallpaperGeneration(unittest.TestCase):
                 self.assertIsNotNone(dec_off.wallpaper)
                 self.assertEqual(dec_off.wallpaper["id"], real_wp["id"])
 
+                # Two photos were shown already, so an AI wallpaper fits under the 35% ratio
+                for n in range(2):
+                    shown = db.upsert_wallpaper(
+                        source="unsplash", external_id=f"old{n}", url_full=f"https://x/old{n}.jpg", mean_luma=0.5
+                    )
+                    db.record_show(shown["id"], theme["id"], "day", now=999_000.0 + n)
+
                 # When ai_wallpapers_enabled=True and no recent ai_gen -> prefers ai_gen
                 cfg_on = AuraConfig(ai_wallpapers_enabled=True, ai_wallpaper_ratio=0.35)
                 dec_on = select_next_wallpaper(

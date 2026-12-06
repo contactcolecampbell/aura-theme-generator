@@ -345,6 +345,33 @@ def _is_ai_allowed(wp: dict[str, Any], config: AuraConfig) -> bool:
     return wp.get("source") != "ai_gen" or bool(config.ai_wallpapers_enabled)
 
 
+AI_MIX_WINDOW = 20  # wallpapers shown recently that the AI/photo mix is measured over
+
+
+def _ai_mix_gate(
+    db: AuraDB, config: AuraConfig, candidates: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Keep AI wallpapers within `ai_wallpaper_ratio` of what is shown.
+
+    Counts the AI share of the last AI_MIX_WINDOW shown wallpapers. When showing one more AI
+    wallpaper would push that share above the ratio, AI candidates are dropped, as long as a photo
+    is left to show (a photo-less pool still shows AI rather than nothing). Returns the candidates
+    and whether the share is under the ratio, so the caller can lean toward AI.
+    """
+    if not config.ai_wallpapers_enabled:
+        return candidates, False
+    ratio = max(0.0, min(1.0, float(config.ai_wallpaper_ratio)))
+    recent = db.get_recent_history(AI_MIX_WINDOW)
+    ai_shown = sum(1 for h in recent if h.get("source") == "ai_gen")
+    if ratio < 1.0 and (ai_shown + 1) / (len(recent) + 1) > ratio:
+        photos = [wp for wp in candidates if wp.get("source") != "ai_gen"]
+        if photos:
+            return photos, False
+        return candidates, False
+    under = ratio > 0.0 and (not recent or ai_shown / len(recent) < ratio)
+    return candidates, under
+
+
 def select_next_wallpaper(
     db: AuraDB,
     theme: dict[str, Any],
@@ -475,6 +502,7 @@ def select_next_wallpaper(
 
         if not seen_candidates:
             return SelectionDecision(None, False, "discover_pool_empty")
+        seen_candidates, _ai_under = _ai_mix_gate(db, config, seen_candidates)
 
         # Re-rank using global favorite taste + small exploration noise
         global_taste = db.get_global_taste()
@@ -516,6 +544,8 @@ def select_next_wallpaper(
             )
             # Blend with DB match_score
             total_sc = 0.5 * float(wp.get("match_score") or 0.0) + sc
+            if _ai_under and wp.get("source") == "ai_gen":
+                total_sc += 0.25
             if total_sc > best_score:
                 best_score = total_sc
                 best_wp = wp
@@ -606,6 +636,7 @@ def select_next_wallpaper(
     if fresh_candidates:
         if used_luma_fallback:
             return SelectionDecision(fresh_candidates[0], False, "theme_fallback")
+        fresh_candidates, ai_under = _ai_mix_gate(db, config, fresh_candidates)
         # Pick highest match_score among top candidates, interleaving AI picks with real photos
         recent_sources = [str(h.get("source") or "") for h in db.get_recent_history(3)]
         # Music mood widens the pool slightly so mood alignment can actually influence the pick
@@ -645,7 +676,7 @@ def select_next_wallpaper(
                 is_ai = wp.get("source") == "ai_gen"
                 if recent_sources[:1] == ["ai_gen"] and not is_ai:
                     sc += 0.35
-                elif "ai_gen" not in recent_sources[:2] and is_ai:
+                elif ai_under and is_ai:
                     sc += 0.25
             return sc
 

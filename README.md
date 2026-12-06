@@ -48,6 +48,12 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
    Z-Image Turbo.
 A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
 
+**How much AI:** `ai_wallpaper_ratio` (Configure → General → "At most", or `aura ai ratio 25`) is the most
+AI-generated wallpapers Aura shows, as a share of the last 20 wallpapers. When one more would push the share
+above it, AI candidates are skipped and a photo is shown instead; below it, AI wallpapers are favoured. 0% shows
+none, 100% removes the limit. A photo-less pool still shows AI rather than nothing, and AI wallpapers you ask
+for in chat are still shown. The overnight batch is sized to the same ceiling.
+
 **Ready to flip through:** Aura keeps at least 4 unseen AI wallpapers ready for the active theme's current
 time of day (`ai_ready_min`, 0-12), so pressing Next quickly never runs out. They are drawn one at a time,
 30 s apart (doubling only after draws that produce no picture, up to 15 minutes), separately from photo fetching:
@@ -65,7 +71,7 @@ limits as above).
 
 By default it runs in **Automatic** mode (`overnight_ai_mode = "auto"`): each night it predicts how many fresh
 wallpapers you cycle in a day from the last 28 completed cycle days (70th percentile, 7-day half-life), scales
-by your effective AI share (shrunk toward `ai_wallpaper_ratio`) and learned solar-phase mix, subtracts unseen
+by your effective AI share (shrunk toward `ai_wallpaper_ratio`, and never above it) and learned solar-phase mix, subtracts unseen
 AI wallpapers already queued for each phase, and caps the target cleanly to your overnight window and cache
 budget (falling back to 4 before a full cycle day is logged; you can also switch to a fixed nightly count or
 turn it off). Each render passes the same brightness and vision checks as any other and counts toward that

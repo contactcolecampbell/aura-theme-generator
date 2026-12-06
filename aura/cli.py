@@ -317,13 +317,15 @@ def build_parser() -> argparse.ArgumentParser:
             "aura ai [status|on|off]; aura ai imagination never|sometimes|often; "
             "aura ai model z-image-turbo|krea2-turbo|ernie-image-turbo|auto "
             "(auto alternates the heavier models and learns from your votes which one to use); "
+            "aura ai ratio 0-100 (the most AI-generated wallpapers shown, as a percentage of all; "
+            "photos make up the rest); "
             "aura ai overnight [auto|N|off|now] [START-END] (full-size wallpapers drawn while the computer "
             "is locked, plugged in and idle; e.g. 'aura ai overnight auto 1-6', or 'aura ai overnight now')"
         ),
     )
     ai_p.add_argument(
         "action",
-        choices=["status", "on", "off", "imagination", "model", "overnight", "reflect"],
+        choices=["status", "on", "off", "imagination", "model", "ratio", "overnight", "reflect"],
         nargs="?",
         default="status",
     )
@@ -331,7 +333,8 @@ def build_parser() -> argparse.ArgumentParser:
         "value",
         nargs="?",
         help=(
-            "Level for imagination, model key for model, auto/count/off/now for overnight, "
+            "Level for imagination, model key for model, percentage 0-100 for ratio, "
+            "auto/count/off/now for overnight, "
             "or theme slug for reflect"
         ),
     )
@@ -497,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"AI Wallpaper Mixing: {'ON' if enabled else 'OFF'} "
                         f"(model={cfg.get('ai_wallpaper_model', 'gemini-3.1-flash-image')}, "
-                        f"ratio={cfg.get('ai_wallpaper_ratio', 0.35)})"
+                        f"at most {round(float(cfg.get('ai_wallpaper_ratio', 0.35)) * 100)}% of wallpapers shown)"
                     )
                     print(f"Imaginative touches: {cfg.get('ai_imagination', 'sometimes')}")
                     local = cfg.get("local_ai_model", "z-image-turbo")
@@ -595,6 +598,23 @@ def main(argv: list[str] | None = None) -> int:
                     notes = ref.get("notes") or []
                     if notes:
                         print("Changes: " + "; ".join(str(n) for n in notes))
+                    return 0
+            elif args.action == "ratio":
+                if args.value is None:
+                    cfg = await _call_daemon("get_config")
+                    print(f"At most {round(float(cfg.get('ai_wallpaper_ratio', 0.35)) * 100)}% AI wallpapers.")
+                    return 0
+                try:
+                    pct = float(str(args.value).rstrip("%"))
+                except ValueError:
+                    pct = -1.0
+                if not 0.0 <= pct <= 100.0:
+                    print("Give a percentage from 0 to 100, e.g. 'aura ai ratio 25'.", file=sys.stderr)
+                    return 2
+                res = await _call_daemon("update_config", json.dumps({"ai_wallpaper_ratio": pct / 100.0}))
+                if not args.json and res.get("ok"):
+                    got = float((res.get("config") or {}).get("ai_wallpaper_ratio", 0.0))
+                    print(f"AI wallpapers are now capped at {round(got * 100)}% of what is shown.")
                     return 0
             elif args.action in ("imagination", "model"):
                 key = "ai_imagination" if args.action == "imagination" else "local_ai_model"

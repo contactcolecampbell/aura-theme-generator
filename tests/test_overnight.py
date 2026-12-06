@@ -484,8 +484,11 @@ class TestOvernightPrediction(unittest.TestCase):
         for d in range(3):
             rows.extend(_make_day_rows(win_start, d, 30, ai_count=24))
         plan = predict_overnight_plan(rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.35)
-        self.assertGreater(plan.effective_ai_share, 0.65)
-        self.assertGreater(plan.target, 18)
+        # Observed ~80% AI, but the ratio is the ceiling.
+        self.assertEqual(plan.effective_ai_share, 0.35)
+        high = predict_overnight_plan(rows, now=now, start_hour=1, end_hour=6, ai_wallpaper_ratio=0.9)
+        self.assertGreater(high.effective_ai_share, 0.65)
+        self.assertGreater(high.target, 18)
 
     def test_excludes_replays_favorites_and_in_progress_cycle_day(self) -> None:
         now = _at(14, 0)

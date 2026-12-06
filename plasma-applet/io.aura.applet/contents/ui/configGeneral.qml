@@ -82,6 +82,7 @@ KCM.SimpleKCM {
             ollama_enabled: ollamaCheck.checked,
             vision_vetting_enabled: visionCheck.checked,
             ai_wallpapers_enabled: aiWallpapersCheck.checked,
+            ai_wallpaper_ratio: Math.round(aiRatioSlider.value) / 100,
             ai_imagination: imaginationIds[imaginationCombo.currentIndex] || "sometimes",
             local_ai_enabled: localAiCheck.checked,
             local_ai_model: page.localModelKey,
@@ -134,6 +135,9 @@ KCM.SimpleKCM {
         ollamaCheck.checked = cfg.ollama_enabled !== false;
         visionCheck.checked = cfg.vision_vetting_enabled !== false;
         aiWallpapersCheck.checked = !!cfg.ai_wallpapers_enabled;
+        if (cfg.ai_wallpaper_ratio !== undefined) {
+            aiRatioSlider.value = Math.round(Number(cfg.ai_wallpaper_ratio) * 100);
+        }
         localAiCheck.checked = cfg.local_ai_enabled !== false;
         page.localModelKey = String(cfg.local_ai_model || "z-image-turbo");
         imaginationCombo.currentIndex = Math.max(0, imaginationIds.indexOf(String(cfg.ai_imagination || "sometimes")));
@@ -560,6 +564,38 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: aiWallpapersCheck
             text: "Mix in AI-generated wallpapers"
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: "At most:"
+            enabled: aiWallpapersCheck.checked
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Slider {
+                id: aiRatioSlider
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 12
+                from: 0
+                to: 100
+                stepSize: 5
+                snapMode: QQC2.Slider.SnapAlways
+                value: 35
+            }
+
+            QQC2.Label {
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+                text: Math.round(aiRatioSlider.value) + "% AI-generated"
+            }
+        }
+
+        QQC2.Label {
+            visible: aiWallpapersCheck.checked
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 22
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: "Of the last 20 wallpapers shown, no more than this share are AI-generated; the rest are photos. "
+                  + "0% shows no AI wallpapers, 100% removes the limit. An AI wallpaper you ask for in chat is still shown. "
+                  + "The overnight batch draws no more than this share either."
         }
 
         QQC2.ComboBox {
