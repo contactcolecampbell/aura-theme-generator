@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aura.app_themes import (
     OBSIDIAN_TRANSITION_SELECTORS,
-    T3_TRANSITION_SELECTORS,
+    T3_COLOR_ROLES,
     brave_policy_status,
     build_t3_theme_dict,
     clear_alacritty_theme,
@@ -119,20 +119,23 @@ class TestBuildT3ThemeDict(unittest.TestCase):
     def test_css_uses_linear_transition_on_stable_selectors_without_imports(self) -> None:
         theme = build_t3_theme_dict(_palette(True), transition_ms=900)
         css = theme["css"]
-        self.assertIn("transition:", css)
-        self.assertIn("background-color 900ms linear", css)
-        self.assertIn("color 900ms linear", css)
-        self.assertIn("border-color 900ms linear", css)
+        self.assertIn("html[data-theme-id]", css)
+        self.assertIn("--app-theme-canvas 900ms steps(14)", css)
+        self.assertIn("--app-theme-text 900ms steps(14)", css)
         self.assertNotIn("ease", css)
         self.assertNotIn("@import", css)
-        for selector in T3_TRANSITION_SELECTORS:
-            self.assertIn(selector, css)
-        self.assertIn('[data-slot="sidebar"]', css)
-        self.assertIn("[data-thread-item]", css)
+        for role in T3_COLOR_ROLES:
+            self.assertIn(f"@property --app-theme-{role} ", css)
 
     def test_default_transition_is_1500ms(self) -> None:
         css = build_t3_theme_dict(_palette(False))["css"]
-        self.assertIn("1500ms linear", css)
+        self.assertIn("--app-theme-canvas 1500ms steps(22)", css)
+
+    def test_flip_fades_backgrounds_and_swaps_text_halfway(self) -> None:
+        css = build_t3_theme_dict(_palette(True), transition_ms=15000, flip=True)["css"]
+        self.assertIn("--app-theme-canvas 15000ms steps(225)", css)
+        self.assertIn("--app-theme-text 1000ms linear 7000ms", css)
+        self.assertIn("--app-theme-sidebar-foreground 1000ms linear 7000ms", css)
 
     def test_text_contrast_meets_wcag_aa(self) -> None:
         for is_dark in (True, False):

@@ -36,12 +36,14 @@ from aura.ai_image import (
     generate_ai_wallpaper_detailed,
     generation_size,
     is_on_ac_power,
+    _cpu_busy_fraction,
     local_idle_reason,
     local_model_ram_gb,
     local_model_status,
     local_render_mp,
 )
 from aura.app_themes import (
+    write_t3_theme,
     brave_policy_status,
     clear_alacritty_theme,
     clear_brave_policy,
@@ -59,6 +61,8 @@ from aura.art_director import (
 from aura.config import VALID_DRIFT_MODES, VALID_MUSIC_SENSITIVITIES, AuraConfig, load_config, save_config
 from aura.curator import run_curator_turn
 from aura.db import AuraDB
+from aura.dusk import FADE_MS, IDLE_S, PolarityGate, soften
+from aura.idle import IdleWatcher, run_fullscreen_probe, video_playing
 from aura.theme_card import card_inputs, write_theme_card
 from aura.imaging import ImageFeatures, analyze_image, features_from_dict
 from aura.intelligence import (
@@ -92,6 +96,7 @@ from aura.plasma import (
     detect_display_resolution,
     is_fullscreen_or_inhibited,
     is_low_battery,
+    is_display_off,
     is_session_locked,
     restore_original_desktop,
     snapshot_original_desktop_if_needed,
@@ -181,12 +186,16 @@ class AuraDBusInterface(ServiceInterface):
         self._daemon = daemon
 
     @method()
+    def ReportFullscreen(self, fullscreen: "b"):
+        self._daemon.report_fullscreen(bool(fullscreen))
+
+    @method()
     async def GetState(self) -> "s":
         return json.dumps(self._daemon.build_state_payload())
 
     @method()
     async def NextWallpaper(self, skipped_early: "b") -> "s":
-        res = await self._daemon.rotate_now(skipped_early=bool(skipped_early))
+        res = await self._daemon.next_by_user(skipped_early=bool(skipped_early))
         return json.dumps(res)
 
     @method()
@@ -435,6 +444,13 @@ class AuraDaemon:
         self._last_solar_phase: str | None = None
         self._last_solar_is_dark: bool | None = None
         self._solar_deferred: bool = False
+        # Light/dark side on screen, which may lag (or lead) the sun: see aura/dusk.py.
+        self._gate = PolarityGate.from_json(self.db.get_meta("polarity_gate", ""))
+        self._gate_saved = ""
+        self._idle_watch = IdleWatcher(IDLE_S)
+        self._fullscreen_reply: asyncio.Future[bool] | None = None
+        self._flip_fade = False
+        self._softened_by = 0.0
         self._last_ai_gen_at: float = 0.0
         self._ai_backoff_until: float = 0.0
         self._last_ai_error: str = ""
@@ -510,6 +526,7 @@ class AuraDaemon:
             "sync_t3": self.config.sync_t3,
             "sync_obsidian": self.config.sync_obsidian,
             "obsidian_vault_dir": self._obsidian_vault_dir(),
+            "palette_filter": self._soften_palette,
         }
 
     def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]:
@@ -635,10 +652,16 @@ class AuraDaemon:
     def _effective_solar_state(
         self, theme: dict[str, Any] | None = None, now: float | None = None
     ) -> SolarState:
-        """Current solar state, optionally overridden by mood only when explicitly opted in."""
+        """Current solar state, optionally overridden by mood only when explicitly opted in.
+
+        In auto mode `is_dark` is the side on screen, which waits for a good moment to switch.
+        """
         base = self.solar.current_state(solar_mode=self.config.solar_mode, now=now)
-        if self.config.solar_mode != "auto" or theme is None:
+        if self.config.solar_mode != "auto":
+            self._gate = PolarityGate()  # a manual choice applies at once, and so does leaving it
             return base
+        if theme is None:
+            return self._gated(base, now)
         music_cfg = self._theme_music_cfg(theme)
         overrides = (
             music_cfg.get("mood_overrides")
@@ -651,10 +674,10 @@ class AuraDaemon:
             or overrides.get("override_solar")
         )
         if not override_solar or not self._is_music_reactive(theme) or not self.config.music_enabled:
-            return base
+            return self._gated(base, now)
         mood_target, _ = self._active_music_context(theme)
         if not mood_target:
-            return base
+            return self._gated(base, now)
         score = 0.6 * float(mood_target.get("valence", 0.5)) + 0.4 * float(mood_target.get("energy", 0.5))
         if score >= 0.65 and base.is_dark:
             return dc_replace(
@@ -664,7 +687,141 @@ class AuraDaemon:
             return dc_replace(
                 base, phase="night", is_dark=True, target_luma_range=PHASE_LUMA_RANGES["night"]
             )
-        return base
+        return self._gated(base, now)
+
+    def _gated(self, base: SolarState, now: float | None = None) -> SolarState:
+        """`base` with the light/dark side Aura is actually showing."""
+        now = time.time() if now is None else now
+        gate = self._gate
+        gate.observe(now, base.is_dark, base.next_transition_at)
+        if gate.applied_dark is None or gate.applied_dark == base.is_dark:
+            return base
+        phase = base.phase
+        if phase not in ("dawn", "dusk"):
+            # Evening when the sun is heading into dark (late), or we went dark early.
+            evening = gate.applied_dark if gate.early_until is not None else base.is_dark
+            phase = "dusk" if evening else "dawn"
+        return dc_replace(
+            base,
+            phase=phase,
+            is_dark=gate.applied_dark,
+            target_luma_range=PHASE_LUMA_RANGES[phase],
+        )
+
+    def _save_gate(self) -> None:
+        text = self._gate.to_json()
+        if text != self._gate_saved:
+            self.db.set_meta("polarity_gate", text)
+            self._gate_saved = text
+
+    def _soften_palette(self, palette: AdaptivePalette) -> AdaptivePalette:
+        """Ease palettes toward the other side around the switch."""
+        gate = self._gate
+        if self.config.solar_mode != "auto" or palette.is_dark != gate.applied_dark:
+            return palette
+        self._softened_by = gate.soften_amount(time.time())
+        return soften(palette, self._softened_by)
+
+    def report_fullscreen(self, fullscreen: bool) -> None:
+        reply = self._fullscreen_reply
+        if reply is not None and not reply.done():
+            reply.set_result(fullscreen)
+
+    async def _active_window_fullscreen(self) -> bool:
+        if self.bus is None:
+            return False
+        reply = asyncio.get_running_loop().create_future()
+        self._fullscreen_reply = reply
+        try:
+            self.paths.data_dir.mkdir(parents=True, exist_ok=True)
+            await run_fullscreen_probe(self.paths.data_dir / "fullscreen_probe.js")
+            return await asyncio.wait_for(reply, 2.0)
+        except (OSError, asyncio.TimeoutError):
+            return False
+        finally:
+            self._fullscreen_reply = None
+
+    async def _current_moment(self) -> str:
+        """away, video, game, idle, busy or active: how welcome a visible change is now."""
+        if is_display_off() or await is_session_locked():
+            return "away"
+        # Before idle: a game played with a controller looks idle.
+        if await self._active_window_fullscreen():
+            return "video" if await video_playing() else "game"
+        if self._idle_watch.idle:
+            return "idle"
+        return "busy" if await _cpu_busy_fraction() > 0.5 else "active"
+
+    async def _switch_sides(self, moment: str) -> None:
+        """Make the light/dark switch, with a new photo and a slow fade."""
+        dark = self._gate.commit(time.time())
+        self._save_gate()
+        state = self._effective_solar_state(self.db.get_active_theme())
+        self._last_solar_phase = state.phase
+        self._last_solar_is_dark = state.is_dark
+        self._solar_deferred = False
+        self._invalidate_queued_next()
+        LOG.info("Switching to %s (%s)", "dark" if dark else "light", moment)
+        self._flip_fade = True
+        try:
+            if self.is_paused():
+                await self._reapply_current_palette()
+            else:
+                res = await self.rotate_now(skipped_early=False, gentle=True)
+                if not res.get("ok"):
+                    await self._reapply_current_palette()
+        finally:
+            self._flip_fade = False
+
+    async def _dusk_step(self) -> float:
+        """Move the softening ramp along and switch sides when the moment is right."""
+        if self.config.solar_mode != "auto":
+            return 60.0
+        self._effective_solar_state(self.db.get_active_theme())
+        self._save_gate()
+        now = time.time()
+        amount = self._gate.soften_amount(now)
+        if abs(amount - self._softened_by) >= 0.1 or (amount == 0.0 and self._softened_by > 0.0):
+            await self._refresh_softening()
+        if self._gate.target(now) is None:
+            return 60.0
+        self._idle_watch.start()  # connected a little early; reconnects if the compositor restarted
+        moment = await self._current_moment()
+        if self._gate.should_switch(time.time(), moment):
+            await self._switch_sides(moment)
+        return 10.0
+
+    async def _refresh_softening(self) -> None:
+        async with self._apply_lock:
+            palette = self._last_applied_palette or self._resolve_previous_palette()
+            if palette is None:
+                return
+            slot = await apply_color_scheme(
+                palette,
+                dark_base=self.config.dark_base_scheme,
+                light_base=self.config.light_base_scheme,
+                slot=self.db.get_meta("active_scheme_slot", "A"),
+                sync_gtk4_accent=self.config.sync_gtk4_accent,
+                sync_alacritty=self.config.sync_alacritty,
+                sync_konsole=self.config.sync_konsole,
+                paths=self.paths,
+                **self._external_sync_kwargs(),
+            )
+            self.db.set_meta("active_scheme_slot", slot)
+
+    async def _dusk_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                delay = await self._dusk_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep watching
+                LOG.warning("Light/dark switch check failed: %s", exc)
+                delay = 60.0
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
 
     def build_state_payload(self) -> dict[str, Any]:
         """Build complete JSON-serializable state snapshot for UI & CLI."""
@@ -815,7 +972,7 @@ class AuraDaemon:
             return web.json_response(self.build_state_payload())
 
         async def handle_next(_: web.Request) -> web.Response:
-            return web.json_response(await self.rotate_now(skipped_early=True))
+            return web.json_response(await self.next_by_user(skipped_early=True))
 
         async def handle_vote_http(request: web.Request) -> web.Response:
             data = await request.json()
@@ -1258,6 +1415,7 @@ class AuraDaemon:
             self._next_rotation_at = now + 2.0
 
         self._spawn_bg(self._scheduler_loop())
+        self._spawn_bg(self._dusk_loop())
         self._spawn_bg(self._prefetch_loop())
         if current_wp is not None:
             self._spawn_bg(self._sync_solar_state_if_mismatched())
@@ -1338,6 +1496,7 @@ class AuraDaemon:
         self._stop_event.set()
         self._overnight_cancel_event.set()
         self._finalize_pending_ban()
+        self._idle_watch.stop()
         await self.music.stop()
         for task in list(self._bg_tasks):
             task.cancel()
@@ -3537,6 +3696,13 @@ class AuraDaemon:
 
     # ---- Wallpaper & Palette Application ----
 
+    async def next_by_user(self, *, skipped_early: bool = False) -> dict[str, Any]:
+        """The Next button: you asked for a change, so an overdue light/dark switch comes too."""
+        if self._gate.due_at is not None:
+            self._gate.commit(time.time())
+            self._save_gate()
+        return await self.rotate_now(skipped_early=skipped_early)
+
     async def rotate_now(
         self, *, skipped_early: bool = False, gentle: bool = False
     ) -> dict[str, Any]:
@@ -3721,7 +3887,7 @@ class AuraDaemon:
         await snapshot_original_desktop_if_needed(self.paths)
         plugin_used = await apply_wallpaper(
             file_path,
-            fade_duration_ms=self.config.fade_duration_ms,
+            fade_duration_ms=FADE_MS if self._flip_fade else self.config.fade_duration_ms,
             use_custom_plugin=self.config.use_custom_fade_plugin,
             paths=self.paths,
         )
@@ -3773,7 +3939,7 @@ class AuraDaemon:
                 if plugin_used == "io.aura.fade"
                 else 1.35
             )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(0.0 if self._flip_fade else delay)
             await self._apply_palette_object(
                 palette,
                 solar_state,
@@ -4064,6 +4230,18 @@ class AuraDaemon:
             if self._theme_transition_gen != my_gen or self._stop_event.is_set():
                 return self._last_applied_palette or palette
         else:
+            external = self._external_sync_kwargs()
+            if self._flip_fade:
+                # T3 starts its fade now; KDE can only snap, so it changes halfway through.
+                if external["sync_t3"]:
+                    write_t3_theme(
+                        self._soften_palette(palette),
+                        self.paths.t3_themes_dir,
+                        transition_ms=FADE_MS,
+                        flip=True,
+                    )
+                    external["sync_t3"] = False
+                await asyncio.sleep(FADE_MS / 2000.0)
             new_slot = await apply_color_scheme(
                 palette,
                 dark_base=self.config.dark_base_scheme,
@@ -4073,7 +4251,7 @@ class AuraDaemon:
                 sync_alacritty=self.config.sync_alacritty,
                 sync_konsole=self.config.sync_konsole,
                 paths=self.paths,
-                **self._external_sync_kwargs(),
+                **external,
             )
         self._last_applied_palette = palette
         self.db.set_meta("active_scheme_slot", new_slot)

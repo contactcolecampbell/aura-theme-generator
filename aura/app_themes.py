@@ -25,20 +25,7 @@ RGB255 = tuple[int, int, int]
 
 MIN_TEXT_CONTRAST = 4.5
 
-# Stable T3 Code selectors that get a smooth colour transition while Aura drifts the palette.
-T3_TRANSITION_SELECTORS = (
-    '[data-slot="sidebar"]',
-    '[data-slot="sidebar-inner"]',
-    "[data-chat-header]",
-    '[data-workspace-area="conversation"]',
-    '[data-slot="composer-host"]',
-    "[data-user-message-bubble]",
-    "[data-thread-details-card]",
-    "[data-thread-terminal-drawer]",
-    "[data-settings-page-scroll]",
-    "[data-thread-item]",
-)
-
+# Obsidian selectors that get a smooth colour transition while Aura drifts the palette.
 OBSIDIAN_TRANSITION_SELECTORS = (
     "body",
     ".workspace",
@@ -116,6 +103,30 @@ def _safe_theme_id(theme_id: str) -> str:
 # ---- T3 Code ----
 
 
+# Colour roles T3 sets as `--app-theme-<role>` variables on <html>; every surface and text colour
+# derives from them, so fading these fades the whole window.
+T3_COLOR_ROLES = (
+    "canvas chrome toolbar toolbar-foreground toolbar-border toolbar-control "
+    "toolbar-control-foreground toolbar-control-hover surface surface-raised surface-overlay text "
+    "text-muted border input focus accent accent-foreground secondary secondary-foreground muted "
+    "muted-foreground placeholder secondary-label icon-muted error error-foreground error-surface "
+    "warning warning-foreground warning-surface update update-foreground update-surface "
+    "accent-surface accent-surface-foreground message-surface message-foreground message-action "
+    "message-action-foreground message-action-hover code-background code-foreground "
+    "search-match-background search-match-foreground search-match-active-background "
+    "search-match-active-foreground sidebar sidebar-foreground sidebar-muted-foreground "
+    "sidebar-control-surface sidebar-row-hover sidebar-row-active sidebar-row-selected "
+    "sidebar-border terminal-background terminal-foreground terminal-cursor "
+    "terminal-selection-background terminal-scrollbar terminal-scrollbar-hover"
+).split()
+
+_T3_TEXT_ROLES = {"text", "text-muted", "placeholder", "secondary-label", "icon-muted"}
+
+# Fades repaint this often rather than every screen refresh, which keeps them cheap.
+FADE_FPS = 15
+FLIP_TEXT_MS = 1000
+
+
 def _transition_css(selectors: tuple[str, ...], transition_ms: int) -> str:
     ms = int(transition_ms)
     return (
@@ -124,6 +135,32 @@ def _transition_css(selectors: tuple[str, ...], transition_ms: int) -> str:
         + f"  transition: background-color {ms}ms linear, color {ms}ms linear, "
         + f"border-color {ms}ms linear;\n"
         + "}\n"
+    )
+
+
+def _t3_transition_css(transition_ms: int, *, flip: bool = False) -> str:
+    """Fade T3's colour variables. In a light/dark `flip`, text changes quickly halfway through
+    (a slow cross-fade would leave it the same shade as the background for several seconds)."""
+    ms = int(transition_ms)
+    steps = max(1, round(ms / 1000 * FADE_FPS))
+    registrations = "".join(
+        f'@property --app-theme-{role} {{ syntax: "<color>"; inherits: true; '
+        "initial-value: transparent; }\n"
+        for role in T3_COLOR_ROLES
+    )
+    parts = []
+    for role in T3_COLOR_ROLES:
+        if flip and (role in _T3_TEXT_ROLES or role.endswith("-foreground")):
+            text_ms = min(FLIP_TEXT_MS, ms)
+            parts.append(f"--app-theme-{role} {text_ms}ms linear {(ms - text_ms) // 2}ms")
+        else:
+            parts.append(f"--app-theme-{role} {ms}ms steps({steps})")
+    # !important beats T3's own `.no-transitions` rule while it swaps themes.
+    return (
+        registrations
+        + "html[data-theme-id] {\n  transition: "
+        + ",\n    ".join(parts)
+        + " !important;\n}\n"
     )
 
 
@@ -165,7 +202,7 @@ T3_PROJECT_ICON_CSS = """\
 
 
 def build_t3_theme_dict(
-    palette: AdaptivePalette, *, transition_ms: int = 1500
+    palette: AdaptivePalette, *, transition_ms: int = 1500, flip: bool = False
 ) -> dict[str, Any]:
     """Build a T3 Code theme document from an Aura palette (WCAG AA text everywhere)."""
     dark = bool(palette.is_dark)
@@ -266,7 +303,7 @@ def build_t3_theme_dict(
     }
     css = T3_APPROVE_BUTTON_CSS + T3_PROJECT_ICON_CSS
     if int(transition_ms) > 0:
-        css = _transition_css(T3_TRANSITION_SELECTORS, transition_ms) + css
+        css = _t3_transition_css(transition_ms, flip=flip) + css
     theme["css"] = css
     return theme
 
@@ -277,12 +314,13 @@ def write_t3_theme(
     *,
     theme_id: str = "aura",
     transition_ms: int = 1500,
+    flip: bool = False,
 ) -> Path | None:
     """Atomically write `<themes_dir>/<theme_id>.json`; None when T3 has no themes dir."""
     if not themes_dir.is_dir():
         return None
     target = themes_dir / f"{_safe_theme_id(theme_id)}.json"
-    data = build_t3_theme_dict(palette, transition_ms=transition_ms)
+    data = build_t3_theme_dict(palette, transition_ms=transition_ms, flip=flip)
     _atomic_write_text(target, json.dumps(data, indent=2) + "\n")
     return target
 

@@ -171,7 +171,7 @@ async def apply_wallpaper(
 
     url_literal = json.dumps(file_url)
     plugin_literal = json.dumps(plugin_id)
-    dur_int = max(100, min(10000, int(fade_duration_ms)))
+    dur_int = max(100, min(15000, int(fade_duration_ms)))
 
     script = f"""
     var ds = desktops();
@@ -216,9 +216,12 @@ async def apply_color_scheme(
     obsidian_vault_dir: Path | None = None,
     obsidian_transition_ms: int = 1500,
     paths: AuraPaths | None = None,
+    palette_filter: Callable[[AdaptivePalette], AdaptivePalette] | None = None,
 ) -> str:
     """Write ping-ponged AuraDynamic{slot}.colors and apply it live in KDE Plasma."""
     p = paths or get_paths()
+    if palette_filter is not None:
+        palette = palette_filter(palette)
     p.color_schemes_dir.mkdir(parents=True, exist_ok=True)
     next_slot = "B" if slot == "A" else "A"
     scheme_name = f"AuraDynamic{next_slot}"
@@ -317,6 +320,7 @@ async def apply_color_scheme_transition(
     paths: AuraPaths | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_step: Callable[[str, AdaptivePalette], None] | None = None,
+    palette_filter: Callable[[AdaptivePalette], AdaptivePalette] | None = None,
 ) -> str:
     """Drift same-polarity Plasma colors in OKLCH; ~20s by default, minutes when continuous.
 
@@ -354,6 +358,7 @@ async def apply_color_scheme_transition(
             sync_obsidian=sync_obsidian,
             obsidian_vault_dir=obsidian_vault_dir,
             paths=paths,
+            palette_filter=palette_filter,
         )
         if on_step is not None:
             on_step(new_slot, end_palette)
@@ -365,8 +370,9 @@ async def apply_color_scheme_transition(
     t0 = loop.time()
     current_slot = slot
     prev_applied = start_palette
-    # Let T3/Obsidian fade between consecutive writes instead of snapping.
-    step_ms = int(max(800.0, min(30000.0, total_s / steps * 1000.0)))
+    # Let T3/Obsidian fade between consecutive writes instead of snapping. Kept short: fading for
+    # the whole gap would keep both apps repainting all the time.
+    step_ms = int(max(800.0, min(1500.0, total_s / steps * 1000.0)))
     last_brave_refresh_t = 0.0
     last_brave_hex: str | None = None
 
@@ -424,6 +430,7 @@ async def apply_color_scheme_transition(
             obsidian_vault_dir=obsidian_vault_dir,
             obsidian_transition_ms=ext_ms,
             paths=paths,
+            palette_filter=palette_filter,
         )
         if should_refresh_brave:
             last_brave_refresh_t = loop.time()

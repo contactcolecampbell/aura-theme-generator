@@ -18,6 +18,22 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
   - **Save (thumbs up):** Saves wallpaper persistently in `~/.local/share/aura/favorites/`. Multiple upvotes over separate appearances increase replay frequency sublinearly (`1 + 0.8 ln(u)`), bounded by a hard cooldown (`>= 48h` AND `>= 18` other wallpapers) and capped replay probability (`<= 35%`).
   - **Never show (thumbs down):** Permanently bans the source ID and 64-bit `dHash` across all themes and fades to the next wallpaper. For 10 seconds the applet offers **Undo** (`POST /api/undo_ban`); the files wait in `~/.local/share/aura/pending-delete/` and are deleted when that window closes.
 
+## The Light/Dark Switch
+
+In auto mode the switch does not have to happen at the sun's exact minute (`aura/dusk.py`):
+
+- From 15 minutes before, the current palette softens toward the other side.
+- It switches at the first good moment: screen locked or off, 30 s without keyboard or mouse, or a
+  fullscreen video. While you are active it waits up to 30 minutes after the sun (2 hours if the
+  processor is busy), and never switches during other fullscreen apps. **Next** brings an overdue
+  switch with it.
+- It comes with a new photo. T3 Code and the wallpaper fade over 15 s (T3's text swaps halfway
+  through); KDE apps can only change at once, so they do at the halfway point.
+- The new palette starts soft and deepens over 15 minutes.
+
+Turn off KDE's own automatic day/night global theme (`AutomaticLookAndFeel` in `kdeglobals`), or it
+switches at sunset regardless.
+
 ## AI Wallpapers (optional)
 When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in turn until one works:
 1. **Gemini**, then **OpenAI** (if their keys are set; Gemini's free tier does not include image models).
