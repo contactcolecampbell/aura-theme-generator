@@ -42,7 +42,11 @@ Later runs of `setup` (which is also how an update is applied) keep your choices
 aura-theme-generator setup --yes                       # no questions, safe defaults
 aura-theme-generator setup --ai cloud --provider gemini --theme "misty forests"
 aura-theme-generator setup --ai local --no-panel
+aura-theme-generator setup --ask --model gemma4:26b      # offer another Ollama model
 ```
+
+The recommended local model can look at pictures, which Aura uses to check that a photo fits your
+theme. A text-only model works for chat and picks; the photo check is skipped for it.
 
 **What gets downloaded.** The installer fetches Aura's Python libraries and nothing else. It does
 not install system programs: if you choose a local model and Ollama is missing, setup prints the
