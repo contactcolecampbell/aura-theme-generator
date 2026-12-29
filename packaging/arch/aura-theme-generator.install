@@ -1,0 +1,13 @@
+post_install() {
+  echo ":: Aura Theme Generator is installed. To switch it on for your desktop, run as your"
+  echo "   own user, in a terminal inside your Plasma session:"
+  echo "       aura-theme-generator setup"
+}
+
+post_upgrade() {
+  echo ":: To load this version, run:  aura-theme-generator setup"
+}
+
+pre_remove() {
+  echo ":: Each user who set Aura up should first run:  aura-theme-generator uninstall"
+}

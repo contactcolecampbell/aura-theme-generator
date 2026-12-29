@@ -1,0 +1,58 @@
+# Maintainer: contactcolecampbell (GitHub)
+#
+# Builds from the project's git repository. After installing, each user runs
+# `aura-theme-generator setup` once inside their Plasma session.
+pkgname=aura-theme-generator-git
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Sun-tracking wallpapers and matching desktop colours for KDE Plasma 6"
+arch=(any)
+url="https://github.com/contactcolecampbell/aura-theme-generator"
+license=(GPL-2.0-or-later)
+depends=(
+  python
+  python-aiohttp
+  python-dbus-fast
+  python-numpy
+  python-pillow
+  python-secretstorage
+  plasma-workspace   # plasmashell, plasma-apply-colorscheme
+  kpackage           # kpackagetool6
+  kconfig            # kreadconfig6
+  qt6-websockets     # the widget talks to the daemon over a WebSocket
+)
+optdepends=(
+  'qt6-tools: qdbus6, to hold wallpaper changes during fullscreen video'
+  'libkscreen: kscreen-doctor, to size wallpapers for your screen'
+  'pipewire-audio: music reactivity'
+  'ollama: local AI curator without a cloud key'
+)
+makedepends=(git python-build python-installer python-hatchling)
+provides=(aura-theme-generator)
+conflicts=(aura-theme-generator)
+install=aura-theme-generator.install
+source=("aura-theme-generator::git+$url.git")
+sha256sums=(SKIP)
+
+pkgver() {
+  cd aura-theme-generator
+  local version
+  version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd aura-theme-generator
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd aura-theme-generator
+  python -m unittest discover -s tests -t .
+}
+
+package() {
+  cd aura-theme-generator
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
