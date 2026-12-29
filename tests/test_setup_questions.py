@@ -120,6 +120,20 @@ class Asking(unittest.TestCase):
         self.assertEqual(answers.ollama_model, q.DEFAULT_OLLAMA_MODEL)
         self.assertTrue(answers.pull_model)
 
+    def test_another_model_can_be_named(self) -> None:
+        script = Scripted("3", "")
+        answers = q.ask(script.prompter(), EMPTY, ARCH_HINT, model="tiny:1b")
+        self.assertEqual((answers.ai, answers.ollama_model, answers.pull_model), ("local", "tiny:1b", True))
+        self.assertIn("Download tiny:1b now?", "\n".join(script.prompts))
+        self.assertNotIn("6.6 GB", script.text() + "\n".join(script.prompts))  # size unknown: not claimed
+        have = q.OllamaState(installed=True, running=True, models=("tiny:1b",))
+        script = Scripted("3")
+        answers = q.ask(script.prompter(), have, ARCH_HINT, model="tiny:1b")
+        self.assertEqual((answers.ollama_model, answers.pull_model), ("tiny:1b", False))
+        self.assertIn("already downloaded", script.text())
+        self.assertEqual(q.unattended("local", None, None, have, "tiny:1b").ollama_model, "tiny:1b")
+        self.assertEqual(q.unattended(None, None, None, have, "tiny:1b").ai, "local")
+
     def test_nonsense_is_asked_again_then_the_default_is_taken(self) -> None:
         answers, script = self.ask("9", "cloud", "2", "", "")
         self.assertEqual(answers.ai, "cloud")
@@ -346,6 +360,12 @@ class GuidedSetup(HomeCase):
         self.assertEqual(script.prompts, [])
         self.assertEqual(self.config_at_start.llm_provider, "gemini")
         self.assertIn("no key yet", script.text())
+
+    def test_model_flag_reaches_the_settings(self) -> None:
+        code, script = self.run_guided(ai="local", model="tiny:1b", ollama=EMPTY)
+        self.assertEqual(self.events, ["setup"])  # unattended: never downloads
+        self.assertEqual(self.config_at_start.ollama_model, "tiny:1b")
+        self.assertIn("ollama pull tiny:1b", script.text())
 
     def test_no_panel_flag_wins_over_the_answer(self) -> None:
         code, _ = self.run_guided("", "", "y", add_to_panel=False)

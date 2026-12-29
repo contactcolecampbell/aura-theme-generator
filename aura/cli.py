@@ -301,6 +301,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cloud service to use with --ai cloud (add the key afterwards with `keys set`)",
     )
     setup_p.add_argument("--theme", help="First theme, e.g. \"misty forests\"")
+    setup_p.add_argument(
+        "--model", help="Ollama model to use for a local model instead of the recommended one"
+    )
     uninstall_p = sub.add_parser(
         "uninstall", help="Switch Aura off and restore your original wallpaper and colours"
     )
@@ -455,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
             ai=args.ai,
             provider=args.provider,
             theme=args.theme,
+            model=args.model,
             add_to_panel=not args.no_panel,
             start=not args.no_start,
         )

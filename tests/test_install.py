@@ -456,7 +456,7 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(cli.main(["setup", "--no-panel", "--provider", "openai", "--theme", "misty forests"]), 0)
         setup.assert_called_once_with(
             ask=False, assume_yes=False, ai="cloud", provider="openai", theme="misty forests",
-            add_to_panel=False, start=True,
+            model=None, add_to_panel=False, start=True,
         )
         with mock.patch.object(install, "uninstall", return_value=0) as uninstall:
             self.assertEqual(cli.main(["uninstall", "--purge"]), 0)

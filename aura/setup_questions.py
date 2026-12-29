@@ -161,6 +161,7 @@ def ask(
     *,
     first_time: bool = True,
     ai_wallpapers_now: bool = False,
+    model: str = DEFAULT_OLLAMA_MODEL,
 ) -> Answers:
     """Ask the setup questions. Every one has a default; Enter three times is 'photos only'.
 
@@ -168,7 +169,10 @@ def ask(
     choice the person already has.
     """
     out = prompter.out
-    answers = Answers()
+    answers = Answers(ollama_model=model)
+    # The size is only known for the model Aura recommends.
+    size = f" ({DEFAULT_OLLAMA_MODEL_SIZE})" if model == DEFAULT_OLLAMA_MODEL else ""
+    download = f"{DEFAULT_OLLAMA_MODEL_SIZE} download" if size else f"downloads {model}"
 
     out("")
     out("1. AI features")
@@ -179,7 +183,7 @@ def ask(
         [
             "No AI: photos only (you can add it later)",
             "Cloud model: your own API key from Anthropic, Google or OpenAI",
-            f"Local model: runs on this computer with Ollama (free, private, {DEFAULT_OLLAMA_MODEL_SIZE} download)",
+            f"Local model: runs on this computer with Ollama (free, private, {download})",
         ],
         default=1,
     )
@@ -211,26 +215,27 @@ def ask(
         elif not ollama.running:
             out("   Ollama is installed but not running. Start it with")
             out("       sudo systemctl enable --now ollama")
-            out(f"   then download the model with `ollama pull {DEFAULT_OLLAMA_MODEL}`.")
+            out(f"   then download the model with `ollama pull {model}`.")
             out("   Aura is set to use it and will find it once it is up.")
         else:
-            others = [m for m in ollama.models if m not in (DEFAULT_OLLAMA_MODEL,)]
-            if ollama.has(DEFAULT_OLLAMA_MODEL):
-                options = [f"{DEFAULT_OLLAMA_MODEL} (already downloaded)"]
+            others = [m for m in ollama.models if m not in (model, f"{model}:latest")]
+            if ollama.has(model):
+                options = [f"{model} (already downloaded)"]
             else:
-                options = [f"{DEFAULT_OLLAMA_MODEL} (recommended; downloads {DEFAULT_OLLAMA_MODEL_SIZE} now)"]
+                options = [f"{model} (recommended; downloads{size.replace('(', '').replace(')', '')} now)"]
             options += [f"{name} (already downloaded)" for name in others[:8]]
             if len(options) > 1:
                 out("   Which model?")
                 index = prompter.choice(options, default=1)
+            elif ollama.has(model):
+                out(f"   Using {model}, which is already downloaded.")
+                index = 1
             else:
-                index = 1 if prompter.confirm(
-                    f"Download {DEFAULT_OLLAMA_MODEL} now ({DEFAULT_OLLAMA_MODEL_SIZE})?", default=True
-                ) else 0
+                index = 1 if prompter.confirm(f"Download {model} now{size}?", default=True) else 0
             if index == 0:
-                out(f"   Not downloaded. Run `ollama pull {DEFAULT_OLLAMA_MODEL}` when you want it.")
+                out(f"   Not downloaded. Run `ollama pull {model}` when you want it.")
             elif index == 1:
-                answers.pull_model = not ollama.has(DEFAULT_OLLAMA_MODEL)
+                answers.pull_model = not ollama.has(model)
             else:
                 answers.ollama_model = others[index - 2]
 
@@ -255,15 +260,21 @@ def ask(
     return answers
 
 
-def unattended(ai: str | None, provider: str | None, theme: str | None, ollama: OllamaState) -> Answers:
+def unattended(
+    ai: str | None,
+    provider: str | None,
+    theme: str | None,
+    ollama: OllamaState,
+    model: str = DEFAULT_OLLAMA_MODEL,
+) -> Answers:
     """Answers for a run without questions.
 
     With nothing chosen: a local model only when Ollama is running and already has it (so
     nothing is downloaded behind anyone's back), otherwise photos only.
     """
-    answers = Answers(theme=(theme or "").strip())
+    answers = Answers(theme=(theme or "").strip(), ollama_model=model)
     if ai is None:
-        answers.ai = "local" if ollama.running and ollama.has(DEFAULT_OLLAMA_MODEL) else "none"
+        answers.ai = "local" if ollama.running and ollama.has(model) else "none"
     else:
         answers.ai = ai
     if answers.ai == "cloud":

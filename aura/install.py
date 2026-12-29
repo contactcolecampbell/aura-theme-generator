@@ -550,6 +550,7 @@ def guided_setup(
     ai: str | None = None,
     provider: str | None = None,
     theme: str | None = None,
+    model: str | None = None,
     add_to_panel: bool = True,
     start: bool = True,
     out: Printer = print,
@@ -588,6 +589,7 @@ def guided_setup(
         interactive = sys.stdin.isatty() or os.environ.get("AURA_SETUP_INTERACTIVE") == "1"
     config = load_config(paths.config_file)
     state = ollama or questions.ollama_state(config.ollama_url)
+    model = (model or "").strip() or questions.DEFAULT_OLLAMA_MODEL
 
     if interactive and not assume_yes and not chosen_on_command_line:
         out("Aura Theme Generator setup")
@@ -598,11 +600,12 @@ def guided_setup(
             questions.ollama_install_hint(),
             first_time=first_time,
             ai_wallpapers_now=config.ai_wallpapers_enabled,
+            model=model,
         )
         if theme:
             answers.theme = theme
     else:
-        answers = questions.unattended(ai, provider, theme, state)
+        answers = questions.unattended(ai, provider, theme, state, model)
         if answers.ai == "local" and not state.has(answers.ollama_model):
             out(
                 f"Local model chosen, but {answers.ollama_model} is not downloaded. "
