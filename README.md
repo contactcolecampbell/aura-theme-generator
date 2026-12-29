@@ -2,6 +2,46 @@
 
 Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine with sun-tracking Dark/Light transitions, multi-source discovery, thumbs-up/down preference learning, and smooth GPU crossfading.
 
+## Install
+
+Aura needs **KDE Plasma 6** (built and tested on Wayland) and Python 3.12 or newer. Nothing needs root.
+
+**Any distribution**, with [uv](https://docs.astral.sh/uv/) or pipx, from a copy of this project:
+
+```bash
+./install.sh
+```
+
+That installs the `aura-theme-generator` program into your home folder and runs
+`aura-theme-generator setup`, which adds the widget and the wallpaper fade plugin, starts the
+background service and puts the widget on your panel. Run it in a terminal inside your Plasma
+session. The first wallpaper arrives within a minute or two. To do the two steps yourself:
+
+```bash
+uv tool install .            # or: pipx install .
+aura-theme-generator setup   # --no-panel leaves your panel alone
+```
+
+**Arch, CachyOS and other Arch-based systems:** `packaging/arch/PKGBUILD` builds a package with
+its dependencies from the official repositories. After installing it, each user runs
+`aura-theme-generator setup` once.
+
+`aura-theme-generator doctor` checks what your computer has and what is missing. Aura works
+without any API keys; adding them is optional (see below).
+
+**Remove:** `aura-theme-generator uninstall` switches Aura off and gives your desktop back the
+wallpaper and colours it had (add `--purge` to delete settings, saved wallpapers and stored keys
+too), then `uv tool uninstall aura-theme-generator` removes the program. `./install.sh --uninstall`
+does both.
+
+Settings live in `~/.config/aura-theme-generator`, data in `~/.local/share/aura-theme-generator`
+and downloaded wallpapers in `~/.cache/aura-theme-generator`. (The shorter `aura` folders belong
+to the Arch `aura` package manager and are not touched. An install from before the rename keeps
+using them, and its command is still `aura`.)
+
+`packaging/vm-test/vm.py` builds a throwaway Plasma VM to test all of this on a machine that has
+never seen Aura.
+
 ## Features
 - **Smooth Crossfades:** Custom Plasma 6 QML wallpaper plugin (`io.aura.fade`) performs dual-slot GPU opacity fades (default `1800ms`) and waits for the fade to finish before updating KDE colors so transitions never stutter.
 - **Follows the Sun:** Subscribes to KDE's `org.kde.NightTime.Manager` (`knighttimed`) with local NOAA solar fallback, automatically tracking `dawn`, `day`, `dusk`, and `night` luminance targets and Dark/Light color schemes.
