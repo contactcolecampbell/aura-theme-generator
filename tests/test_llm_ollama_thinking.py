@@ -1,4 +1,4 @@
-"""Ollama models without a thinking mode still answer when Aura asks for deeper thought."""
+"""Ollama models that cannot think or cannot see pictures are handled, not retried forever."""
 
 from __future__ import annotations
 
@@ -87,6 +87,42 @@ class OllamaThinking(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
             await call(client, session, think=True)
         self.assertEqual(len(session.requests), 1)
+
+
+class OllamaTextOnly(unittest.IsolatedAsyncioTestCase):
+    async def test_picture_requests_stop_after_the_first_refusal(self) -> None:
+        class TextOnly(FakeOllama):
+            def post(self, url: str, *, json: dict, timeout: object) -> FakeResponse:
+                self.requests.append(dict(json))
+                if any("images" in m for m in json["messages"]):
+                    return FakeResponse(
+                        400, text='{"error":"Multimodal data provided, but model does not support multimodal requests."}'
+                    )
+                return FakeResponse(200, {"message": {"content": '{"ok": true}'}})
+
+        config = AuraConfig(llm_provider="ollama", ollama_enabled=True, ollama_model="tiny:1b")
+        client = LLMClient(config, NoSecrets())  # type: ignore[arg-type]
+        session = TextOnly(can_think=True)
+
+        async def ask(picture: bytes | None):
+            return await client.chat_json(
+                session,  # type: ignore[arg-type]
+                system_prompt="s",
+                messages=[{"role": "user", "content": "does this fit?"}],
+                image_jpeg_bytes=picture,
+            )
+
+        with self.assertLogs("aura.llm", level="WARNING") as logged:
+            self.assertEqual(await ask(b"jpeg"), (None, "none"))
+        self.assertIn("text-only model", logged.output[0])
+        self.assertEqual(len(session.requests), 1)
+        # the next photo is not sent at all, and nothing is logged about it
+        with self.assertNoLogs("aura.llm", level="WARNING"):
+            self.assertEqual(await ask(b"jpeg"), (None, "none"))
+        self.assertEqual(len(session.requests), 1)
+        # text requests still go through
+        answer, provider = await ask(None)
+        self.assertEqual((answer, provider), ({"ok": True}, "ollama"))
 
 
 if __name__ == "__main__":

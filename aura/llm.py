@@ -89,6 +89,8 @@ class LLMClient:
         self.secrets = secrets
         # Ollama models found to have no thinking mode; asking them to think is an error.
         self._ollama_no_thinking: set[str] = set()
+        # Ollama models found to be text-only; a request with a picture is an error for them.
+        self._ollama_no_vision: set[str] = set()
 
     def _get_key(self, provider: str) -> str | None:
         if provider not in LLM_KEY_PROVIDERS:
@@ -256,6 +258,8 @@ class LLMClient:
                         timeout_s=timeout_s,
                     )
                 elif provider == "ollama":
+                    if image_jpeg_bytes and model in self._ollama_no_vision:
+                        continue  # text-only model: said once in the log, not on every photo
                     raw = await self._call_ollama(
                         session,
                         model=model,
@@ -562,6 +566,12 @@ class LLMClient:
                 self._ollama_no_thinking.add(model)
                 payload["think"] = False
                 continue
+            if image_jpeg_bytes and "does not support multimodal" in detail:
+                self._ollama_no_vision.add(model)
+                raise RuntimeError(
+                    f"{model} is a text-only model and cannot look at pictures; "
+                    "photo checks are skipped while it is the model in use"
+                )
             raise RuntimeError(f"HTTP {resp.status}: {detail}")
         return str(((body.get("message") or {}).get("content")) or "").strip()
 
