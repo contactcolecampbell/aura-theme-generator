@@ -568,6 +568,8 @@ def uninstall(
             result = restore(paths)
             scheme = result.get("color_scheme") or result.get("note") or "restored"
             out(f"Desktop: wallpaper and colours restored ({scheme})")
+            # A later install records the desktop as it is then, not as it was before this one.
+            paths.original_snapshot_path.unlink(missing_ok=True)
         except Exception as exc:
             out(f"Desktop: could not restore the original wallpaper and colours: {exc}")
     else:

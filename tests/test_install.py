@@ -326,6 +326,8 @@ class Uninstall(HomeCase):
         self.assertTrue((self.paths.config_dir / "config.toml").exists())
         self.assertIn("BreezeLight", self.text())
         self.assertIn("--purge", self.text())
+        # the record of the old desktop is used up: a later install takes a new one
+        self.assertFalse(self.paths.original_snapshot_path.exists())
 
     def test_desktop_is_not_touched_when_aura_never_changed_it(self) -> None:
         self.prepare_installed()
@@ -379,6 +381,7 @@ class Uninstall(HomeCase):
         self.assertEqual(code, 0, self.text())
         self.assertIn("could not restore", self.text())
         self.assertEqual(len(runner.ran("kpackagetool6")), 2)
+        self.assertTrue(self.paths.original_snapshot_path.exists())
 
 
 class FreshDesktopRestore(HomeCase):
