@@ -41,7 +41,7 @@ DEFAULT_THEME = "mountains"
 
 @dataclass
 class Answers:
-    ai: str = "none"  # none | cloud | local
+    ai: str = "none"  # none | cloud | local | keep (leave the AI settings as they are)
     provider: str = ""  # cloud only: anthropic | gemini | openai
     api_key: str = field(default="", repr=False)  # never printed
     ollama_model: str = DEFAULT_OLLAMA_MODEL
@@ -210,8 +210,12 @@ def ask(
             out("   Ollama is not installed. Setup does not install system programs; run:")
             for line in install_hint:
                 out(f"       {line}")
-            out("   and then `aura-theme-generator setup --ask` again. Carrying on with photos only.")
-            answers.ai = "none"
+            if first_time:
+                out("   and then `aura-theme-generator setup --ask` again. Carrying on with photos only.")
+                answers.ai = "none"
+            else:
+                out("   and then `aura-theme-generator setup --ask` again. Your AI settings stay as they are.")
+                answers.ai = "keep"
         elif not ollama.running:
             out("   Ollama is installed but not running. Start it with")
             out("       sudo systemctl enable --now ollama")
@@ -302,6 +306,8 @@ def apply_to_config(answers: Answers, config: AuraConfig) -> AuraConfig:
         config.llm_provider = "ollama"
         config.ollama_enabled = True
         config.ollama_model = answers.ollama_model or DEFAULT_OLLAMA_MODEL
+    elif answers.ai == "keep":
+        pass
     else:
         # "auto" with Ollama off means: no model now, and a key added later in the widget is
         # picked up without touching this setting.
@@ -348,5 +354,7 @@ def apply_extras(
                 out(f"AI: the download did not finish. Run `ollama pull {answers.ollama_model}` to try again.")
         else:
             out(f"AI: local model {answers.ollama_model}")
+    elif answers.ai == "keep":
+        out("AI: unchanged")
     else:
         out("AI: off (photos only). Add a key or a local model any time in the widget's Configure page.")

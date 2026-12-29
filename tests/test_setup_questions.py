@@ -89,6 +89,18 @@ class Asking(unittest.TestCase):
         self.assertIn("does not install system programs", script.text())
         self.assertIn("setup --ask", script.text())
 
+    def test_asked_again_without_ollama_leaves_the_ai_settings_alone(self) -> None:
+        script = Scripted("3")
+        answers = q.ask(script.prompter(), NO_OLLAMA, ARCH_HINT, first_time=False)
+        self.assertEqual(answers.ai, "keep")
+        self.assertIn("stay as they are", script.text())
+        had = AuraConfig(llm_provider="gemini", ollama_enabled=False, ai_wallpapers_enabled=True)
+        kept = q.apply_to_config(answers, had)
+        self.assertEqual((kept.llm_provider, kept.ollama_enabled, kept.ai_wallpapers_enabled), ("gemini", False, True))
+        out: list[str] = []
+        q.apply_extras(answers, out.append, save_key=lambda *a: self.fail("no key to save"), pull=lambda m: self.fail("no download"))
+        self.assertEqual(out, ["AI: unchanged"])
+
     def test_local_with_ollama_stopped_is_set_but_downloads_nothing(self) -> None:
         answers, script = self.ask("3", ollama=STOPPED)
         self.assertEqual(answers.ai, "local")
