@@ -87,6 +87,8 @@ class LLMClient:
     def __init__(self, config: AuraConfig, secrets: SecretStore) -> None:
         self.config = config
         self.secrets = secrets
+        # Ollama models found to have no thinking mode; asking them to think is an error.
+        self._ollama_no_thinking: set[str] = set()
 
     def _get_key(self, provider: str) -> str | None:
         if provider not in LLM_KEY_PROVIDERS:
@@ -534,22 +536,31 @@ class LLMClient:
         payload = {
             "model": model,
             "stream": False,
-            "think": bool(think),
+            "think": bool(think) and model not in self._ollama_no_thinking,
             "format": "json",
             "keep_alive": keep_alive or self.config.ollama_keep_alive,
             "options": {"temperature": temperature},
             "messages": formatted,
         }
         url = f"{self.config.ollama_url.rstrip('/')}/api/chat"
-        async with session.post(
-            url,
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=timeout_s),
-        ) as resp:
-            if resp.status != 200:
+        while True:
+            async with session.post(
+                url,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=timeout_s),
+            ) as resp:
+                if resp.status == 200:
+                    body = await resp.json(content_type=None)
+                    break
                 detail = (await resp.text())[:240]
-                raise RuntimeError(f"HTTP {resp.status}: {detail}")
-            body = await resp.json(content_type=None)
+            # Many small models cannot think. Ollama refuses the request instead of ignoring
+            # the option, so ask once more without it and remember that for this model.
+            if payload["think"] and "does not support thinking" in detail:
+                LOG.info("Ollama model %s has no thinking mode; asking without it", model)
+                self._ollama_no_thinking.add(model)
+                payload["think"] = False
+                continue
+            raise RuntimeError(f"HTTP {resp.status}: {detail}")
         return str(((body.get("message") or {}).get("content")) or "").strip()
 
 
