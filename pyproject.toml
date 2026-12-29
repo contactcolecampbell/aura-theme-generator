@@ -1,13 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
 [project]
-name = "aura"
-version = "0.1.0"
+name = "aura-theme-generator"
+version = "0.2.0"
 description = "Sun-tracking adaptive wallpaper & subtle OKLCH theme engine for KDE Plasma 6"
+readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+keywords = ["kde", "plasma", "wallpaper", "theme", "wayland"]
+classifiers = [
+    "Environment :: X11 Applications :: KDE",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Desktop Environment :: K Desktop Environment (KDE)",
+]
+dependencies = [
+    "aiohttp>=3.9",
+    "dbus-fast>=2.20",
+    "numpy>=1.26",
+    "Pillow>=10.0",
+    "SecretStorage>=3.3",
+]
 
 [project.scripts]
-aurad = "aura.daemon:main"
-aura = "aura.cli:main"
+aura-theme-generator = "aura.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["aura"]
+
+# The widget, the wallpaper plugin and the icon travel inside the package (aura/share/), where
+# `aura-theme-generator setup` finds them whatever installed it (uv, pipx, a distro package).
+[tool.hatch.build.targets.wheel.force-include]
+"assets" = "aura/share/assets"
+"plasma-applet" = "aura/share/plasma-applet"
+"plasma-plugin" = "aura/share/plasma-plugin"
+"scripts" = "aura/share/scripts"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/aura",
+    "/assets",
+    "/plasma-applet",
+    "/plasma-plugin",
+    "/scripts",
+    "/systemd",
+    "/tests",
+    "/packaging",
+    "/install.sh",
+    "/README.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

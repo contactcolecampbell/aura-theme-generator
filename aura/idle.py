@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import socket
 import struct
 from pathlib import Path
@@ -150,6 +151,14 @@ class IdleWatcher:
             self.stop()
 
 
+def qdbus_command() -> str:
+    """Qt 6's qdbus: `qdbus6` (Arch, openSUSE), `qdbus-qt6` (Fedora) or `qdbus` (Debian, Ubuntu)."""
+    for name in ("qdbus6", "qdbus-qt6", "qdbus"):
+        if shutil.which(name):
+            return name
+    return "qdbus6"
+
+
 async def _output(*argv: str) -> str:
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -163,14 +172,14 @@ async def _output(*argv: str) -> str:
 
 async def video_playing() -> bool:
     """True when a browser or video player reports it is playing."""
-    for line in (await _output("qdbus6")).splitlines():
+    for line in (await _output(qdbus_command())).splitlines():
         service = line.strip()
         if not service.startswith("org.mpris.MediaPlayer2."):
             continue
         if not any(name in service.lower() for name in VIDEO_PLAYERS):
             continue
         status = await _output(
-            "qdbus6", service, "/org/mpris/MediaPlayer2",
+            qdbus_command(), service, "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2.Player.PlaybackStatus",
         )
         if status == "Playing":
@@ -181,12 +190,13 @@ async def video_playing() -> bool:
 async def run_fullscreen_probe(script_path: Path) -> None:
     """Ask KWin to call `ReportFullscreen` on aurad once, for the active window."""
     script_path.write_text(KWIN_SCRIPT, encoding="utf-8")
-    scripting = ("qdbus6", "org.kde.KWin", "/Scripting")
+    qdbus = qdbus_command()
+    scripting = (qdbus, "org.kde.KWin", "/Scripting")
     await _output(*scripting, "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_NAME)
     script_id = await _output(
         *scripting, "org.kde.kwin.Scripting.loadScript", str(script_path), KWIN_SCRIPT_NAME
     )
     if script_id.isdigit():
         await _output(
-            "qdbus6", "org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run"
+            qdbus, "org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run"
         )

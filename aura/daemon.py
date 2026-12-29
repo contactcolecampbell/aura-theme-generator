@@ -329,7 +329,9 @@ class AuraDBusInterface(ServiceInterface):
     @method()
     async def RestoreDesktop(self) -> "s":
         self._daemon._cancel_theme_transition()
-        res = await restore_original_desktop(self._daemon.paths)
+        res = await restore_original_desktop(
+            self._daemon.paths, obsidian_vault_dir=self._daemon._obsidian_vault_dir()
+        )
         return json.dumps(res)
 
     @method()
@@ -497,7 +499,10 @@ class AuraDaemon:
         """Vault to theme: the AURA_OBSIDIAN_VAULT_DIR override, else the configured path."""
         if os.environ.get("AURA_OBSIDIAN_VAULT_DIR"):
             return self.paths.obsidian_vault_dir
-        return Path(os.path.expanduser(self.config.obsidian_vault_path))
+        configured = str(self.config.obsidian_vault_path or "").strip()
+        if not configured:
+            return self.paths.obsidian_vault_dir
+        return Path(os.path.expanduser(configured))
 
     def _effective_drift_mode(self) -> str:
         """Configured drift mode, or off when smooth transitions are disabled."""
@@ -1174,7 +1179,11 @@ class AuraDaemon:
 
         async def handle_restore(_: web.Request) -> web.Response:
             self._cancel_theme_transition()
-            return web.json_response(await restore_original_desktop(self.paths))
+            return web.json_response(
+                await restore_original_desktop(
+                    self.paths, obsidian_vault_dir=self._obsidian_vault_dir()
+                )
+            )
 
         async def handle_favorites_get(_: web.Request) -> web.Response:
             return web.json_response(self.handle_get_favorites())

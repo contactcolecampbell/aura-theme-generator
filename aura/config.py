@@ -15,7 +15,19 @@ VALID_SOLAR_MODES = ("auto", "light", "dark")
 # drift, keep easing toward the predicted next wallpaper's palette until the next rotation.
 VALID_DRIFT_MODES = ("off", "fast", "continuous")
 VALID_BRAVE_SEEDS = ("surface", "accent")
-DEFAULT_OBSIDIAN_VAULT_PATH = "/home/cole/Documents/Obsidian Vault/Cole Campbell"
+# Empty: no vault is themed until the user names one (Configure, or obsidian_vault_path).
+DEFAULT_OBSIDIAN_VAULT_PATH = ""
+
+
+def default_local_ai_dir() -> str:
+    """`<data folder>/local-model`, written with `~` so the config stays portable."""
+    path = get_paths().data_dir / "local-model"
+    try:
+        return "~/" + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 # How often an AI wallpaper gets one grounded imaginative touch (see aura/art_director.py).
 VALID_IMAGINATION_LEVELS = ("never", "sometimes", "often")
 # Keys of aura.ai_image.LOCAL_MODELS (kept here so the config does not import the generators).
@@ -98,7 +110,7 @@ class AuraConfig:
     cloudflare_account_id: str = ""
     # Local Z-Image Turbo fallback via stable-diffusion.cpp; only runs on AC power.
     local_ai_enabled: bool = True
-    local_ai_dir: str = "~/.local/share/aura/local-model"
+    local_ai_dir: str = field(default_factory=lambda: default_local_ai_dir())
     local_ai_model: str = "z-image-turbo"
     ai_imagination: str = "sometimes"
     # Full-size AI wallpapers the local model draws overnight, while the session is locked and the
@@ -178,7 +190,7 @@ class AuraConfig:
         )[:64]
         self.local_ai_enabled = bool(self.local_ai_enabled)
         if not isinstance(self.local_ai_dir, str) or not self.local_ai_dir.strip():
-            self.local_ai_dir = "~/.local/share/aura/local-model"
+            self.local_ai_dir = default_local_ai_dir()
         else:
             self.local_ai_dir = self.local_ai_dir.strip()
         self.interval_minutes = max(1, min(1440, int(self.interval_minutes)))
@@ -199,9 +211,7 @@ class AuraConfig:
         self.sync_t3 = bool(self.sync_t3)
         self.t3_fallback_theme = str(self.t3_fallback_theme or "").strip() or "omarchy"
         self.sync_obsidian = bool(self.sync_obsidian)
-        self.obsidian_vault_path = (
-            str(self.obsidian_vault_path or "").strip() or DEFAULT_OBSIDIAN_VAULT_PATH
-        )
+        self.obsidian_vault_path = str(self.obsidian_vault_path or "").strip()
         self.prefetch_target = max(1, min(25, int(self.prefetch_target)))
         self.cache_max_mb = max(50, min(20480, int(self.cache_max_mb)))
         self.replay_p_max = max(0.0, min(0.8, float(self.replay_p_max)))

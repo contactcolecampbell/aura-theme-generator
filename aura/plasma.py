@@ -60,8 +60,18 @@ def detect_display_resolution() -> tuple[int, int]:
 
 
 def is_custom_fade_plugin_installed(paths: AuraPaths | None = None) -> bool:
+    """True when the fade wallpaper plugin is in the user's folder or a system data folder."""
     p = paths or get_paths()
-    return (p.plasma_wallpapers_dir / "io.aura.fade" / "metadata.json").exists()
+    if (p.plasma_wallpapers_dir / "io.aura.fade" / "metadata.json").exists():
+        return True
+    if os.environ.get("AURA_PLASMA_WALLPAPERS_DIR"):
+        return False  # an explicit override (tests) is the only place to look
+    system_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return any(
+        (Path(d) / "plasma" / "wallpapers" / "io.aura.fade" / "metadata.json").exists()
+        for d in system_dirs.split(":")
+        if d
+    )
 
 
 async def _plasmashell_eval(script: str) -> str:
@@ -102,15 +112,27 @@ async def _run_cmd(args: list[str], timeout_s: float = 10.0) -> tuple[int, str, 
     )
 
 
+async def current_color_scheme() -> str:
+    """The colour scheme in use. A desktop that never changed it has no `ColorScheme` key."""
+    _, scheme, _ = await _run_cmd(
+        ["kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"]
+    )
+    if scheme:
+        return scheme
+    _, listing, _ = await _run_cmd(["plasma-apply-colorscheme", "--list-schemes"])
+    for line in listing.splitlines():
+        if "(current color scheme)" in line:
+            return line.replace("(current color scheme)", "").strip(" *\t")
+    return ""
+
+
 async def snapshot_original_desktop_if_needed(paths: AuraPaths | None = None) -> None:
     """Capture original Plasma wallpaper & color scheme once before Aura modifies anything."""
     p = paths or get_paths()
     if p.original_snapshot_path.exists():
         return
 
-    _, color_scheme, _ = await _run_cmd(
-        ["kreadconfig6", "--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"]
-    )
+    color_scheme = await current_color_scheme()
     _, look_and_feel, _ = await _run_cmd(
         ["kreadconfig6", "--file", "kdeglobals", "--group", "KDE", "--key", "LookAndFeelPackage"]
     )
@@ -442,15 +464,16 @@ async def apply_color_scheme_transition(
     return current_slot
 
 
-async def _remove_external_themes(p: AuraPaths) -> None:
+async def _remove_external_themes(p: AuraPaths, obsidian_vault_dir: Path | None = None) -> None:
     """Undo Aura's Brave, Obsidian, Alacritty and T3 Code theming (each step independent)."""
+    vault_dir = obsidian_vault_dir or p.obsidian_vault_dir
     try:
         if clear_brave_policy(p.brave_policy_file):
             await refresh_brave_policy()
     except Exception as exc:
         LOG.debug("Brave policy cleanup failed: %s", exc)
     for label, cleanup in (
-        ("Obsidian", lambda: remove_obsidian_snippet(p.obsidian_vault_dir)),
+        ("Obsidian", lambda: remove_obsidian_snippet(vault_dir)),
         ("Alacritty", lambda: clear_alacritty_theme(p.alacritty_theme_file)),
         ("T3 Code", lambda: remove_t3_theme(p.t3_themes_dir)),
     ):
@@ -460,11 +483,13 @@ async def _remove_external_themes(p: AuraPaths) -> None:
             LOG.debug("%s theme cleanup failed: %s", label, exc)
 
 
-async def restore_original_desktop(paths: AuraPaths | None = None) -> dict[str, Any]:
+async def restore_original_desktop(
+    paths: AuraPaths | None = None, *, obsidian_vault_dir: Path | None = None
+) -> dict[str, Any]:
     """Restore original Plasma color scheme and wallpaper captured on first Aura run."""
     p = paths or get_paths()
     remove_gtk4_accent_import(p.gtk4_dir)
-    await _remove_external_themes(p)
+    await _remove_external_themes(p, obsidian_vault_dir)
 
     if not p.original_snapshot_path.exists():
         await _run_cmd(["plasma-apply-colorscheme", "BreezeDark"])
@@ -474,23 +499,29 @@ async def restore_original_desktop(paths: AuraPaths | None = None) -> dict[str, 
     orig_scheme = snapshot.get("color_scheme") or "BreezeDark"
     await _run_cmd(["plasma-apply-colorscheme", orig_scheme])
 
-    desktops = snapshot.get("desktops") or []
+    desktops = [d for d in (snapshot.get("desktops") or []) if isinstance(d, dict)]
     if desktops:
-        first = desktops[0]
-        plugin = first.get("plugin") or "org.kde.image"
-        image = first.get("image") or "/usr/share/wallpapers/cachyos-wallpapers/north.png"
+        # Each screen gets back what it had; a screen added since then gets the first one's.
+        # An empty picture means Plasma's own default was showing, so the key is cleared.
+        saved = [
+            {"plugin": d.get("plugin") or "org.kde.image", "image": d.get("image") or ""}
+            for d in desktops
+        ]
         script = f"""
+        var saved = {json.dumps(saved)};
         var ds = desktops();
         for (var i = 0; i < ds.length; i++) {{
             var d = ds[i];
-            d.wallpaperPlugin = {json.dumps(plugin)};
-            d.currentConfigGroup = ['Wallpaper', {json.dumps(plugin)}, 'General'];
-            d.writeConfig('Image', {json.dumps(image)});
+            var s = saved[i] || saved[0];
+            d.wallpaperPlugin = s.plugin;
+            d.currentConfigGroup = ['Wallpaper', s.plugin, 'General'];
+            d.writeConfig('Image', s.image);
         }}
         """
         try:
             await _plasmashell_eval(script)
         except Exception:
+            image = saved[0]["image"]
             if image:
                 await _run_cmd(["plasma-apply-wallpaperimage", image.removeprefix("file://")])
     return {"restored": True, "color_scheme": orig_scheme, "desktops": len(desktops)}

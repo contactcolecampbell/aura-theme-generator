@@ -1,4 +1,8 @@
-"""CLI client (`aura`) talking to `io.aura.Daemon` over session D-Bus."""
+"""CLI client (`aura-theme-generator`) talking to `io.aura.Daemon` over session D-Bus.
+
+`setup`, `uninstall`, `doctor` and `daemon` run on their own; every other command asks the
+running daemon.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ import json
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from dbus_fast.aio import MessageBus
@@ -248,10 +253,45 @@ def _print_status(state: dict[str, Any]) -> None:
         print(f"Notice:    {state['last_error']}")
 
 
+PROGRAM_NAME = "aura-theme-generator"
+# Commands that do not talk to the daemon.
+LOCAL_COMMANDS = ("setup", "uninstall", "doctor", "daemon")
+
+
+def _program_name() -> str:
+    """The name this was started as: `aura` on older installs, else `aura-theme-generator`."""
+    name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
+    return name if name in ("aura", PROGRAM_NAME) else PROGRAM_NAME
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="aura", description="Control Aura wallpaper & theme daemon")
+    p = argparse.ArgumentParser(
+        prog=_program_name(), description="Control Aura wallpaper & theme daemon"
+    )
     p.add_argument("--json", action="store_true", help="Print raw JSON output")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    setup_p = sub.add_parser(
+        "setup", help="Switch Aura on for your desktop: widget, wallpaper plugin and service"
+    )
+    setup_p.add_argument(
+        "--no-panel", action="store_true", help="Do not add the widget to the panel"
+    )
+    setup_p.add_argument(
+        "--no-start", action="store_true", help="Write the service but do not start it"
+    )
+    setup_p.add_argument(
+        "--dry-run", action="store_true", help="Only show what would be installed and where"
+    )
+    uninstall_p = sub.add_parser(
+        "uninstall", help="Switch Aura off and restore your original wallpaper and colours"
+    )
+    uninstall_p.add_argument(
+        "--purge", action="store_true",
+        help="Also delete settings, saved wallpapers, history, cache and stored API keys",
+    )
+    sub.add_parser("doctor", help="Check that this computer has what Aura needs")
+    sub.add_parser("daemon", help="Run the Aura daemon (the service does this for you)")
 
     sub.add_parser("status", help="Show active theme, wallpaper, and solar phase")
     sub.add_parser("next", help="Smoothly crossfade to the next wallpaper")
@@ -374,6 +414,22 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.cmd in LOCAL_COMMANDS:
+        if args.cmd == "daemon":
+            from aura.daemon import main as daemon_main
+
+            return daemon_main()
+        from aura import install
+
+        if args.cmd == "doctor":
+            return install.doctor()
+        if args.cmd == "uninstall":
+            return install.uninstall(purge=args.purge)
+        if args.dry_run:
+            install.describe()
+            return 0
+        return install.setup(add_to_panel=not args.no_panel, start=not args.no_start)
 
     async def _run() -> int:
         if args.cmd == "status":
@@ -735,7 +791,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(_run())
     except Exception as exc:
-        print(f"Error communicating with aurad ({DBUS_NAME}): {exc}", file=sys.stderr)
+        print(f"Could not reach the Aura daemon ({DBUS_NAME}): {exc}", file=sys.stderr)
+        print(
+            f"If Aura is not set up yet, run `{PROGRAM_NAME} setup`; "
+            "otherwise check `systemctl --user status aura-theme-generator`.",
+            file=sys.stderr,
+        )
         return 1
 
 

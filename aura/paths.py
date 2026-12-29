@@ -6,6 +6,29 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Folder name under the XDG config, data and cache folders. The Arch `aura` package manager
+# owns `~/.config/aura/config.toml` and `~/.cache/aura`, so only installs made before the
+# rename (they have `aura/state.db`) keep the short name.
+APP_DIR_NAME = "aura-theme-generator"
+LEGACY_DIR_NAME = "aura"
+
+
+def app_dir_name(xdg_data: Path) -> str:
+    """`aura` for an install made before the rename, `aura-theme-generator` for everyone else."""
+    if (xdg_data / LEGACY_DIR_NAME / "state.db").exists() and not (xdg_data / APP_DIR_NAME).exists():
+        return LEGACY_DIR_NAME
+    return APP_DIR_NAME
+
+
+def share_dir() -> Path:
+    """Folder holding `assets/`, `plasma-applet/` and `plasma-plugin/`.
+
+    An installed package carries them in `aura/share/`; a source checkout has them beside `aura/`.
+    """
+    package_dir = Path(__file__).resolve().parent
+    bundled = package_dir / "share"
+    return bundled if bundled.is_dir() else package_dir.parent
+
 
 @dataclass(frozen=True)
 class AuraPaths:
@@ -44,9 +67,10 @@ def get_paths() -> AuraPaths:
     xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
     xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache"))
 
-    config_dir = Path(os.environ.get("AURA_CONFIG_DIR") or (xdg_config / "aura"))
-    data_dir = Path(os.environ.get("AURA_DATA_DIR") or (xdg_data / "aura"))
-    cache_dir = Path(os.environ.get("AURA_CACHE_DIR") or (xdg_cache / "aura"))
+    name = app_dir_name(xdg_data)
+    config_dir = Path(os.environ.get("AURA_CONFIG_DIR") or (xdg_config / name))
+    data_dir = Path(os.environ.get("AURA_DATA_DIR") or (xdg_data / name))
+    cache_dir = Path(os.environ.get("AURA_CACHE_DIR") or (xdg_cache / name))
     color_schemes_dir = Path(
         os.environ.get("AURA_COLOR_SCHEMES_DIR") or (xdg_data / "color-schemes")
     )
@@ -55,7 +79,7 @@ def get_paths() -> AuraPaths:
     plasma_wallpapers_dir = Path(
         os.environ.get("AURA_PLASMA_WALLPAPERS_DIR") or (xdg_data / "plasma" / "wallpapers")
     )
-    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    assets_dir = share_dir() / "assets"
     brave_policy_file = Path(
         os.environ.get("AURA_BRAVE_POLICY_FILE")
         or "/etc/brave/policies/managed/aura-theme.json"
@@ -64,8 +88,7 @@ def get_paths() -> AuraPaths:
         os.environ.get("AURA_T3_THEMES_DIR") or (home / ".t3" / "userdata" / "themes")
     )
     obsidian_vault_dir = Path(
-        os.environ.get("AURA_OBSIDIAN_VAULT_DIR")
-        or (home / "Documents" / "Obsidian Vault" / "Cole Campbell")
+        os.environ.get("AURA_OBSIDIAN_VAULT_DIR") or (home / "Documents" / "Obsidian Vault")
     )
 
     return AuraPaths(

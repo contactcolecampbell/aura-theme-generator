@@ -142,6 +142,21 @@ class SecretStore:
                 LOG.warning("Failed deleting secret for %s: %s", norm, exc)
                 return False
 
+    def delete_all_keys(self) -> int:
+        """Delete every secret Aura stored (uninstall --purge). Returns how many."""
+        self._cache.clear()
+        with self._collection_ctx() as collection:
+            if collection is None:
+                return 0
+            count = 0
+            try:
+                for item in collection.search_items({"application": APPLICATION_ID}):
+                    item.delete()
+                    count += 1
+            except Exception as exc:
+                LOG.warning("Failed deleting stored secrets: %s", exc)
+            return count
+
     def configured_providers(
         self, providers: Iterable[str] = OPTIONAL_KEY_PROVIDERS
     ) -> dict[str, bool]:
