@@ -13,8 +13,12 @@
 #                      about 58 s (Apache-2.0)
 # Pick the model in Configure Aura Wallpaper… → General → Local model.
 #
-# Model files are not backed up (they can be downloaded again). The sd-cli binary is built from
-# https://github.com/leejet/stable-diffusion.cpp with CUDA, inside the agent-os sandbox:
+# Most people do not run this by hand: `aura-theme-generator local-ai install` fetches a
+# ready-made sd-cli for the computer's graphics card (AMD, Intel or NVIDIA) and then runs this
+# script for the models, with AURA_LOCAL_AI_DIR set to the folder from Aura's settings.
+#
+# Model files are not backed up (they can be downloaded again). sd-cli can also be built by hand
+# from https://github.com/leejet/stable-diffusion.cpp, here with CUDA inside the agent-os sandbox:
 #   git clone --depth 1 --recurse-submodules https://github.com/leejet/stable-diffusion.cpp
 #   cmake -B build -DSD_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 \
 #         -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler      # sm_120 = RTX 50-series
@@ -79,5 +83,5 @@ for model in "${models[@]}"; do
   done <<<"$entries"
 done
 
-if [[ -x "$DEST/bin/sd-cli" ]]; then echo "ok       bin/sd-cli"; else echo "missing  bin/sd-cli (build it, see the top of this script)"; status=1; fi
+if [[ -x "$DEST/bin/sd-cli" ]]; then echo "ok       bin/sd-cli"; else echo "missing  bin/sd-cli (aura-theme-generator local-ai install fetches it, or build it: see the top of this script)"; status=1; fi
 exit $status

@@ -257,7 +257,7 @@ def _print_status(state: dict[str, Any]) -> None:
 
 PROGRAM_NAME = "aura-theme-generator"
 # Commands that do not talk to the daemon.
-LOCAL_COMMANDS = ("setup", "uninstall", "doctor", "daemon")
+LOCAL_COMMANDS = ("setup", "uninstall", "doctor", "daemon", "local-ai")
 
 
 def _program_name() -> str:
@@ -312,6 +312,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also delete settings, saved wallpapers, history, cache and stored API keys",
     )
     sub.add_parser("doctor", help="Check that this computer has what Aura needs")
+    local_p = sub.add_parser(
+        "local-ai",
+        help="Draw wallpapers on this computer's graphics card: status, install, devices, use",
+        description=(
+            "local-ai [status] shows the graphics cards, the drawing program and the models; "
+            "local-ai install downloads a ready-made drawing program for this computer's card "
+            "(AMD, Intel or NVIDIA) and a model, after asking; local-ai devices lists what the "
+            "program can draw on; local-ai use DEVICE picks one of them (or `auto`)."
+        ),
+    )
+    local_p.add_argument("action", nargs="?", default="status", choices=["status", "install", "devices", "use"])
+    local_p.add_argument("value", nargs="?", help="Device name for `use` (from `local-ai devices`), or auto")
+    local_p.add_argument(
+        "--backend", choices=["auto", "vulkan", "rocm", "cuda", "cpu"], default="auto",
+        help="Which build to install: vulkan (AMD, Intel, NVIDIA; the default for any card), "
+        "rocm (AMD with ROCm), cuda (NVIDIA, 1.1 GB) or cpu (no graphics card, slow)",
+    )
+    local_p.add_argument(
+        "--model", action="append", choices=["z-image-turbo", "krea2-turbo", "ernie-image-turbo"],
+        help="Model to download (default z-image-turbo, 7.9 GB); may be given more than once",
+    )
+    local_p.add_argument("--program-only", action="store_true", help="Only the drawing program")
+    local_p.add_argument("--models-only", action="store_true", help="Only the model files")
+    local_p.add_argument("--reinstall", action="store_true", help="Replace a drawing program that is already there")
+    local_p.add_argument("--yes", "-y", action="store_true", help="Download without asking")
     sub.add_parser("daemon", help="Run the Aura daemon (the service does this for you)")
 
     sub.add_parser("status", help="Show active theme, wallpaper, and solar phase")
@@ -445,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "doctor":
             return install.doctor()
+        if args.cmd == "local-ai":
+            from aura import local_ai
+
+            return local_ai.command(args, _program_name())
         if args.cmd == "uninstall":
             return install.uninstall(purge=args.purge)
         if args.dry_run:

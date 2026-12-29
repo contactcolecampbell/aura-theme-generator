@@ -37,6 +37,7 @@ from aura.ai_image import (
     generation_size,
     is_on_ac_power,
     _cpu_busy_fraction,
+    local_build,
     local_idle_reason,
     local_model_ram_gb,
     local_model_status,
@@ -1846,6 +1847,10 @@ class AuraDaemon:
         base = Path(os.path.expanduser(self.config.local_ai_dir))
         return base / "bin" / "sd-cli", base / "models"
 
+    def _local_backend(self) -> str:
+        """What the installed sd-cli draws on (cuda, vulkan, rocm or cpu)."""
+        return local_build(self._local_ai_paths()[0]).backend
+
     def _cloudflare_token(self) -> str | None:
         return self.secrets.get_key("cloudflare") if self.config.cloudflare_account_id else None
 
@@ -1895,6 +1900,12 @@ class AuraDaemon:
             "cloudflare": bool(self.config.cloudflare_account_id and self.secrets.get_key("cloudflare")),
             "cloudflare_account_id": self.config.cloudflare_account_id,
             "local_installed": bool(local["installed"]),
+            "local_backend": self._local_backend() if sd_binary.is_file() else "",
+            # What to type to get the drawing program and models (shown in Configure).
+            "local_install_command": (
+                ("aura" if self.paths.data_dir.name == "aura" else "aura-theme-generator")
+                + " local-ai install"
+            ),
             "local_enabled": bool(self.config.local_ai_enabled),
             "local_model": local["model"],
             "local_label": local["label"],
@@ -2056,7 +2067,9 @@ class AuraDaemon:
             # as a failure: look again after the gap.
             if not cfg.local_ai_enabled or not is_on_ac_power():
                 return False
-            busy = await local_idle_reason(local_model_ram_gb(DEFAULT_LOCAL_MODEL))
+            busy = await local_idle_reason(
+                local_model_ram_gb(DEFAULT_LOCAL_MODEL), self._local_backend()
+            )
             if busy:
                 LOG.debug("AI top-up waits for the local model: %s", busy)
                 self._last_ai_gen_at = time.time()
@@ -2576,7 +2589,9 @@ class AuraDaemon:
             return False
         if not is_on_ac_power():
             return False
-        busy = await local_idle_reason(local_model_ram_gb(DEFAULT_LOCAL_MODEL))
+        busy = await local_idle_reason(
+            local_model_ram_gb(DEFAULT_LOCAL_MODEL), self._local_backend()
+        )
         if busy:
             LOG.debug("Overnight batch %s", busy)
         return busy is None

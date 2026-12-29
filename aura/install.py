@@ -306,7 +306,11 @@ def print_checks(checks: Sequence[Check], out: Printer = print, *, problems_only
 
 
 def doctor(out: Printer = print) -> int:
+    from aura import local_ai
+
     checks = doctor_checks()
+    # Drawing wallpapers on this computer is optional, so these two rows only inform.
+    checks += [Check("ok", name, detail) for name, detail in local_ai.doctor_lines(local_ai.read_config(), APP_COMMAND)]
     print_checks(checks, out)
     failed = [c for c in checks if c.level == "fail"]
     if failed:
@@ -509,6 +513,7 @@ def setup(
     out("Aura is set up. The first wallpaper arrives within a minute or two.")
     out(f"  Status:     {APP_COMMAND} status")
     out("  API keys:   optional; right-click the widget → Configure → API Keys")
+    out(f"  Local AI:   optional; draw wallpapers on your own graphics card: {APP_COMMAND} local-ai install")
     out(f"  Remove:     {APP_COMMAND} uninstall")
     return 0
 

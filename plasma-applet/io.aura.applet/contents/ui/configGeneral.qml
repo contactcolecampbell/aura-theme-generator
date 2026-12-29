@@ -644,16 +644,22 @@ KCM.SimpleKCM {
                 const s = page.imageStatus;
                 const chosen = (s.local_models || []).find(m => m.key === page.localModelKey) || {};
                 const auto = chosen.key === "auto";
+                // The command that fetches the drawing program and models, from the service.
+                const install = s.local_install_command || "aura-theme-generator local-ai install";
+                if (!s.local_installed && !(s.local_models || []).some(m => m.installed)) {
+                    return "Nothing is installed for drawing on this computer yet. In a terminal, run: "
+                           + install + " (works with AMD, Intel and NVIDIA graphics cards).";
+                }
                 if (auto && !chosen.installed) {
-                    return "Neither heavier model is downloaded yet (scripts/setup-local-model.sh "
-                           + "krea2-turbo ernie-image-turbo), so Z-Image Turbo is used.";
+                    return "Neither heavier model is downloaded yet (" + install
+                           + " --model krea2-turbo --model ernie-image-turbo), so Z-Image Turbo is used.";
                 }
                 if (chosen.key && !chosen.installed) {
-                    return chosen.label + " is not downloaded yet (scripts/setup-local-model.sh "
+                    return chosen.label + " is not downloaded yet (" + install + " --model "
                            + chosen.key + "), so Z-Image Turbo is used.";
                 }
                 if (!s.local_installed) {
-                    return "No local model is installed (scripts/setup-local-model.sh).";
+                    return "No local model is installed (" + install + ").";
                 }
                 const power = s.on_ac_power ? "plugged in now" : "on battery now, so it waits";
                 const ram = chosen.ram_gb

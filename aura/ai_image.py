@@ -27,6 +27,8 @@ from typing import Any
 import aiohttp
 from PIL import Image
 
+from aura import gpu
+
 LOG = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_IMAGE_MODELS = (
@@ -200,6 +202,42 @@ def local_model(key: str | None) -> LocalModel:
     return LOCAL_MODELS.get(str(key or ""), LOCAL_MODELS[DEFAULT_LOCAL_MODEL])
 
 
+# Which graphics cards each kind of sd-cli build draws on.
+LOCAL_BACKENDS = ("cuda", "vulkan", "rocm", "cpu")
+# A note beside sd-cli saying what kind of build it is (`local-ai install` writes it).
+LOCAL_BUILD_FILE = "aura-build.json"
+# How much longer than the CUDA timings a render may take before Aura gives up on it. Only CUDA
+# has been measured (RTX 5070 Laptop); the others are generous guesses until someone measures them.
+LOCAL_TIMEOUT_SCALE = {"cuda": 1.0, "rocm": 2.0, "vulkan": 3.0, "cpu": 10.0}
+
+
+@dataclass(frozen=True)
+class LocalBuild:
+    """The sd-cli that is installed: what it draws on, and which device it was told to use."""
+
+    # An sd-cli with no note beside it was built by hand with CUDA, the only kind there was
+    # before 2026-12-29, so that stays the meaning of "no note".
+    backend: str = "cuda"
+    device: str = ""  # a name from `sd-cli --list-devices`; empty lets sd-cli choose
+    release: str = ""
+
+
+def local_build(sd_binary: Path) -> LocalBuild:
+    """Read the note beside sd-cli (a missing or broken note means a hand-built CUDA sd-cli)."""
+    try:
+        data = json.loads((sd_binary.parent / LOCAL_BUILD_FILE).read_text())
+    except (OSError, ValueError):
+        return LocalBuild()
+    if not isinstance(data, dict):
+        return LocalBuild()
+    backend = str(data.get("backend") or "").strip().lower()
+    return LocalBuild(
+        backend=backend if backend in LOCAL_BACKENDS else "cuda",
+        device=str(data.get("device") or "").strip(),
+        release=str(data.get("release") or "").strip(),
+    )
+
+
 def local_model_status(
     model_dir: Path, sd_binary: Path, model_key: str = DEFAULT_LOCAL_MODEL
 ) -> dict[str, Any]:
@@ -259,8 +297,12 @@ async def _cpu_busy_fraction(sample_s: float = 1.0) -> float:
     return max(0.0, min(1.0, 1.0 - idle / total))
 
 
-async def local_idle_reason(min_free_ram_gb: float) -> str | None:
-    """None when the computer is mostly idle (CPU, GPU and RAM); otherwise why it isn't."""
+async def local_idle_reason(min_free_ram_gb: float, backend: str = "cuda") -> str | None:
+    """None when the computer is mostly idle (CPU, GPU and RAM); otherwise why it isn't.
+
+    `backend` is the kind of sd-cli installed (see local_build): it decides which graphics
+    cards are asked whether they are busy.
+    """
     try:
         load_per_cpu = os.getloadavg()[0] / max(1, os.cpu_count() or 1)
     except OSError:
@@ -270,7 +312,7 @@ async def local_idle_reason(min_free_ram_gb: float) -> str | None:
     cpu = await _cpu_busy_fraction()
     if cpu > IDLE_MAX_CPU:
         return f"waiting: the CPU is busy ({cpu:.0%})"
-    if await _gpu_busy(IDLE_MAX_GPU_PERCENT):
+    if await _gpu_busy(IDLE_MAX_GPU_PERCENT, backend):
         return "waiting: the GPU is busy"
     free = _mem_available_gb()
     if free is not None and free < min_free_ram_gb:
@@ -818,8 +860,24 @@ def _nvidia_all_suspended(pci_root: Path = Path("/sys/bus/pci/devices")) -> bool
     return found_nvidia
 
 
-async def _gpu_busy(threshold: int = 40) -> bool:
-    """True when the NVIDIA GPU is already working hard (a game, a render): don't pile on."""
+async def _gpu_busy(threshold: int = 40, backend: str = "cuda") -> bool:
+    """True when a graphics card the local model would use is already working hard (a game, a
+    render): don't pile on.
+
+    A CUDA build only ever uses NVIDIA cards and a ROCm build only AMD ones. A Vulkan build can
+    land on any card, so every card is asked. A processor-only build uses none.
+    """
+    if backend in ("cuda", "vulkan") and await _nvidia_busy(threshold):
+        return True
+    if backend == "rocm":
+        return await gpu.any_busy(threshold, {"amd"})
+    if backend == "vulkan":
+        return await gpu.any_busy(threshold, {"amd", "intel"})
+    return False
+
+
+async def _nvidia_busy(threshold: int = 40) -> bool:
+    """True when an NVIDIA card (proprietary driver) is at or above `threshold` percent."""
     if _nvidia_all_suspended():
         return False
     exe = shutil.which("nvidia-smi")
@@ -885,11 +943,20 @@ def local_generation_command(
     height: int,
     seed: int,
     model_key: str = DEFAULT_LOCAL_MODEL,
+    build: LocalBuild | None = None,
 ) -> list[str]:
     """sd-cli arguments sized for an 8 GB GPU (weights offloaded to RAM, flash attention; renders
-    above about 2 MP decode the image in VAE tiles, as the 2560x1600 tests of 2026-12-03 did)."""
+    above about 2 MP decode the image in VAE tiles, as the 2560x1600 tests of 2026-12-03 did).
+
+    Flash attention is only asked for on CUDA, where it was measured: sd-cli's help warns it can
+    crash on a backend without it, so other builds keep sd-cli's own choice. A device chosen with
+    `local-ai use` is passed as --backend; otherwise sd-cli picks one graphics card itself.
+    """
+    build = build or LocalBuild()
     model = local_model(model_key)
     tiling = ["--vae-tiling"] if width * height > VAE_TILING_ABOVE_PX else []
+    flash = ["--diffusion-fa"] if build.backend == "cuda" else []
+    device = ["--backend", build.device] if build.device else []
     return [
         str(sd_binary),
         "--diffusion-model", str(model_dir / model.files["diffusion"]),
@@ -902,7 +969,8 @@ def local_generation_command(
         "-H", str(height),
         "--seed", str(seed),
         "--offload-to-cpu",
-        "--diffusion-fa",
+        *flash,
+        *device,
         *tiling,
         "-o", str(out_png),
     ]
@@ -936,12 +1004,13 @@ async def _generate_via_local(
     if not status["installed"]:
         return GenerationResult(image=None, error="not installed (" + ", ".join(status["missing"]) + ")")
     model = local_model(model_key)
-    busy = await local_idle_reason(local_model_ram_gb(model.key))
+    build = local_build(sd_binary)
+    busy = await local_idle_reason(local_model_ram_gb(model.key), build.backend)
     if busy:
         return GenerationResult(image=None, error=busy)
     if cancel_event is not None and cancel_event.is_set():
         return GenerationResult(image=None, error="cancelled: user returned", cancelled=True)
-    timeout_s = timeout_s or model.timeout_s
+    timeout_s = timeout_s or model.timeout_s * LOCAL_TIMEOUT_SCALE.get(build.backend, 1.0)
 
     width, height = generation_size(
         display_w, display_h, megapixels=local_render_mp(model.key, display_w, display_h, megapixels)
@@ -949,7 +1018,8 @@ async def _generate_via_local(
     uid = uuid.uuid4().hex[:12]
     out_png = cache_dir / f"ai_local_{uid}.png"
     cmd = local_generation_command(
-        sd_binary, model_dir, prompt, out_png, width, height, random.randint(1, 2**31 - 1), model.key
+        sd_binary, model_dir, prompt, out_png, width, height, random.randint(1, 2**31 - 1), model.key,
+        build=build,
     )
     started = time.monotonic()
     async with _local_lock():
