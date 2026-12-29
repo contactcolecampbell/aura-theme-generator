@@ -1,4 +1,6 @@
-# Aura — Sun-Tracking Adaptive Wallpaper & Subtle Theme Engine
+# Aura Theme Generator
+
+**Sun-tracking adaptive wallpaper and subtle theme engine for KDE Plasma 6.**
 
 Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine with sun-tracking Dark/Light transitions, multi-source discovery, thumbs-up/down preference learning, and smooth GPU crossfading.
 
@@ -6,9 +8,11 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
 
 Aura needs **KDE Plasma 6** (built and tested on Wayland) and Python 3.12 or newer. Nothing needs root.
 
-**Any distribution**, with [uv](https://docs.astral.sh/uv/) or pipx, from a copy of this project:
+**Any distribution**, with [uv](https://docs.astral.sh/uv/) or pipx:
 
 ```bash
+git clone https://github.com/contactcolecampbell/aura-theme-generator.git
+cd aura-theme-generator
 ./install.sh
 ```
 
@@ -284,3 +288,12 @@ systemctl --user disable --now aurad.service
 kpackagetool6 -t Plasma/Applet -r io.aura.applet
 kpackagetool6 -t Plasma/Wallpaper -r io.aura.fade
 ```
+
+## Licence
+
+Aura Theme Generator is free software under the GNU General Public License, version 2 or (at your
+option) any later version. See [LICENSE](LICENSE). It comes with no warranty.
+
+Wallpapers are fetched from their own sources (Wikimedia Commons, Wallhaven, Openverse and
+others) and keep their own licences; Aura shows each photo's title, author and source in the widget.
+
