@@ -184,9 +184,14 @@ def provision() -> None:
 
 
 def reset() -> None:
-    Monitor().human(f"loadvm {SNAPSHOT}")
+    monitor = Monitor()
+    monitor.human(f"loadvm {SNAPSHOT}")
     time.sleep(2)
+    # The saved desktop may be locked with its screen off, and Aura holds wallpaper changes
+    # (rechecking every two minutes) while it is: wake it and unlock it first.
+    monitor.human("sendkey shift")
     ssh("sudo hwclock --hctosys; sudo loginctl unlock-sessions", check=False)
+    time.sleep(3)
     print(f"back at {SNAPSHOT}")
 
 
