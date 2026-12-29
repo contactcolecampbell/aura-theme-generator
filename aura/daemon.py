@@ -179,6 +179,67 @@ async def _bad_json_is_400(request: web.Request, handler: Any) -> web.StreamResp
         return web.json_response({"ok": False, "error": f"invalid JSON body: {exc}"}, status=400)
 
 
+# Names a program on this computer uses to reach the API.
+_LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
+# The one address a browser is sent to on purpose: Spotify's sign-in ends by opening it. It
+# carries a one-time `state` value that is checked there.
+_BROWSER_LANDING_PATHS = frozenset({"/api/music/spotify/callback"})
+
+
+def _host_name(value: str) -> str:
+    """The name part of a Host header: '127.0.0.1:49731' -> '127.0.0.1', '[::1]:80' -> '[::1]'."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value.split("]", 1)[0] + "]"
+    return value.rsplit(":", 1)[0] if ":" in value else value
+
+
+def web_page_refusal(request: web.BaseRequest) -> str | None:
+    """Why a request is refused as coming from a web page; None lets it through.
+
+    The API listens on this computer only, but every web page open in a browser on it can
+    still send requests here. The widget, the command line and scripts are programs, not pages,
+    and none of them send the headers below; browsers always do.
+
+    - Host: a page that points its own domain at 127.0.0.1 (DNS rebinding) still sends that
+      domain's name, never a loopback one.
+    - Origin: browsers add it to every WebSocket and every POST from another site. Only an
+      origin equal to this very server would be acceptable, and no such page exists.
+    - Sec-Fetch-Site: browsers say where a request came from; "none" is somebody typing the
+      address in to look at it, anything else but "same-origin" is another site.
+    """
+    host = request.headers.get("Host", "")
+    if _host_name(host) not in _LOOPBACK_NAMES:
+        return f"unexpected Host {host!r}"
+    if request.path in _BROWSER_LANDING_PATHS and request.method == "GET":
+        return None
+    origin = request.headers.get("Origin")
+    if origin is not None and origin.strip().lower() != f"http://{host.strip().lower()}":
+        return f"request from web page {origin!r}"
+    site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        return f"request from another website ({site})"
+    return None
+
+
+_REFUSALS_LOGGED: set[str] = set()
+
+
+@web.middleware
+async def _programs_only(request: web.Request, handler: Any) -> web.StreamResponse:
+    """Refuse web pages before any handler runs (see web_page_refusal)."""
+    reason = web_page_refusal(request)
+    if reason is None:
+        return await handler(request)
+    if reason not in _REFUSALS_LOGGED and len(_REFUSALS_LOGGED) < 50:
+        _REFUSALS_LOGGED.add(reason)  # say each kind once, not once per request
+        LOG.warning("Refused %s %s: %s", request.method, request.path, reason)
+    return web.json_response(
+        {"ok": False, "error": "Aura only answers programs on this computer, not web pages."},
+        status=403,
+    )
+
+
 class AuraDBusInterface(ServiceInterface):
     """Session D-Bus interface exposed by `aurad` at `io.aura.Daemon`."""
 
@@ -960,7 +1021,7 @@ class AuraDaemon:
 
     def build_http_app(self) -> web.Application:
         """Build loopback HTTP + WebSocket API for native Plasma tray applet."""
-        app = web.Application(middlewares=[_bad_json_is_400])
+        app = web.Application(middlewares=[_programs_only, _bad_json_is_400])
 
         async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             ws = web.WebSocketResponse(heartbeat=30.0)
