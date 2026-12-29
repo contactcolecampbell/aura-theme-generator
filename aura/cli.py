@@ -285,6 +285,22 @@ def build_parser() -> argparse.ArgumentParser:
     setup_p.add_argument(
         "--dry-run", action="store_true", help="Only show what would be installed and where"
     )
+    setup_p.add_argument(
+        "--ask", action="store_true",
+        help="Ask the first-time questions again (AI, theme, panel)",
+    )
+    setup_p.add_argument(
+        "--yes", "-y", action="store_true", help="Ask nothing; take the defaults"
+    )
+    setup_p.add_argument(
+        "--ai", choices=("none", "cloud", "local"),
+        help="AI features without being asked: none, cloud (your API key) or local (Ollama)",
+    )
+    setup_p.add_argument(
+        "--provider", choices=("anthropic", "gemini", "openai"),
+        help="Cloud service to use with --ai cloud (add the key afterwards with `keys set`)",
+    )
+    setup_p.add_argument("--theme", help="First theme, e.g. \"misty forests\"")
     uninstall_p = sub.add_parser(
         "uninstall", help="Switch Aura off and restore your original wallpaper and colours"
     )
@@ -431,7 +447,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             install.describe()
             return 0
-        return install.setup(add_to_panel=not args.no_panel, start=not args.no_start)
+        if args.provider and not args.ai:
+            args.ai = "cloud"
+        return install.guided_setup(
+            ask=args.ask,
+            assume_yes=args.yes,
+            ai=args.ai,
+            provider=args.provider,
+            theme=args.theme,
+            add_to_panel=not args.no_panel,
+            start=not args.no_start,
+        )
 
     async def _run() -> int:
         if args.cmd == "status":

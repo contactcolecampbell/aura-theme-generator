@@ -1592,6 +1592,20 @@ PlasmaExtras.Representation {
                 ]
             }
 
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                visible: String(chatCol.llm.active_provider || "") === "none"
+                type: Kirigami.MessageType.Information
+                text: "Chat needs an AI model. Add an API key or a local model; photos and colours work without one."
+                actions: [
+                    Kirigami.Action {
+                        text: "Configure…"
+                        icon.name: "configure"
+                        onTriggered: Plasmoid.internalAction("configure").trigger()
+                    }
+                ]
+            }
+
             // On a music theme: what is playing, in one slim row, with a quick Save.
             RowLayout {
                 Layout.fillWidth: true

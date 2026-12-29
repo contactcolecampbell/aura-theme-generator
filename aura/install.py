@@ -513,6 +513,115 @@ def setup(
     return 0
 
 
+def _save_key(provider: str, key: str) -> bool:
+    from aura.secrets import SecretStore
+
+    return SecretStore().set_key(provider, key)
+
+
+def set_first_theme(theme: str, out: Printer = print, *, wait_s: float = 25.0) -> bool:
+    """Ask the freshly started daemon for a theme; it needs a few seconds to come up."""
+    import time
+
+    from aura import cli
+
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            result = asyncio.run(cli._call_daemon("set_theme", theme))
+        except Exception:  # not up yet: try again until the deadline
+            result = None
+        if result is not None:
+            if not isinstance(result, dict) or result.get("ok", True):
+                out(f"Theme: {theme}")
+                return True
+            out(f"Theme: not set ({result.get('error') or 'the service refused it'}).")
+            return False
+        if time.monotonic() >= deadline:
+            out(f"Theme: could not be set yet. Run `{APP_COMMAND} theme \"{theme}\"` in a moment.")
+            return False
+        time.sleep(1.5)
+
+
+def guided_setup(
+    *,
+    ask: bool = False,
+    assume_yes: bool = False,
+    ai: str | None = None,
+    provider: str | None = None,
+    theme: str | None = None,
+    add_to_panel: bool = True,
+    start: bool = True,
+    out: Printer = print,
+    interactive: bool | None = None,
+    prompter: object | None = None,
+    setup_fn: Callable[..., int] | None = None,
+    save_key: Callable[[str, str], bool] = _save_key,
+    pull: Callable[[str], bool] | None = None,
+    set_theme: Callable[[str, Printer], bool] = set_first_theme,
+    ollama: object | None = None,
+    precheck: Callable[[], list[Check]] | None = None,
+) -> int:
+    """`setup` as a person meets it: ask the first-time questions, then install.
+
+    Questions are asked on the first setup (no settings file yet) or with `--ask`, and only
+    in a terminal. A later run, which is also how an update is applied, keeps every choice.
+    """
+    from aura import setup_questions as questions
+    from aura.config import load_config, save_config
+
+    setup_fn = setup_fn or setup
+    paths = get_paths()
+    first_time = not paths.config_file.exists()
+    chosen_on_command_line = ai is not None or provider is not None
+
+    if not (first_time or ask or chosen_on_command_line):
+        if theme:
+            out("Keeping your settings. (The theme is only set on first setup or with --ask.)")
+        return setup_fn(add_to_panel=add_to_panel, start=start, out=out)
+
+    # Don't ask five questions and then discover Plasma is missing.
+    if any(c.level == "fail" for c in (precheck or doctor_checks)()):
+        return setup_fn(add_to_panel=add_to_panel, start=start, out=out)
+
+    if interactive is None:
+        interactive = sys.stdin.isatty() or os.environ.get("AURA_SETUP_INTERACTIVE") == "1"
+    config = load_config(paths.config_file)
+    state = ollama or questions.ollama_state(config.ollama_url)
+
+    if interactive and not assume_yes and not chosen_on_command_line:
+        out("Aura Theme Generator setup")
+        out("Three short questions; press Enter to take the answer in [brackets].")
+        answers = questions.ask(
+            prompter or questions.Prompter(out=out),
+            state,
+            questions.ollama_install_hint(),
+            first_time=first_time,
+            ai_wallpapers_now=config.ai_wallpapers_enabled,
+        )
+        if theme:
+            answers.theme = theme
+    else:
+        answers = questions.unattended(ai, provider, theme, state)
+        if answers.ai == "local" and not state.has(answers.ollama_model):
+            out(
+                f"Local model chosen, but {answers.ollama_model} is not downloaded. "
+                f"Run `ollama pull {answers.ollama_model}`."
+            )
+    if not add_to_panel:
+        answers.add_to_panel = False
+
+    save_config(questions.apply_to_config(answers, config), paths.config_file)
+    questions.apply_extras(
+        answers, out, save_key=save_key, pull=pull or questions.pull_model
+    )
+
+    code = setup_fn(add_to_panel=answers.add_to_panel, start=start, out=out)
+    if code == 0 and start and answers.theme:
+        set_theme(answers.theme, out)
+    return code
+
+
 # --------------------------------------------------------------------------------------------
 # uninstall
 # --------------------------------------------------------------------------------------------

@@ -452,9 +452,12 @@ class CommandLine(unittest.TestCase):
         with mock.patch.object(install, "doctor", return_value=0) as doctor:
             self.assertEqual(cli.main(["doctor"]), 0)
         doctor.assert_called_once()
-        with mock.patch.object(install, "setup", return_value=0) as setup:
-            self.assertEqual(cli.main(["setup", "--no-panel"]), 0)
-        setup.assert_called_once_with(add_to_panel=False, start=True)
+        with mock.patch.object(install, "guided_setup", return_value=0) as setup:
+            self.assertEqual(cli.main(["setup", "--no-panel", "--provider", "openai", "--theme", "misty forests"]), 0)
+        setup.assert_called_once_with(
+            ask=False, assume_yes=False, ai="cloud", provider="openai", theme="misty forests",
+            add_to_panel=False, start=True,
+        )
         with mock.patch.object(install, "uninstall", return_value=0) as uninstall:
             self.assertEqual(cli.main(["uninstall", "--purge"]), 0)
         uninstall.assert_called_once_with(purge=True)

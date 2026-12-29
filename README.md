@@ -26,6 +26,30 @@ aura-theme-generator setup   # --no-panel leaves your panel alone
 its dependencies from the official repositories. After installing it, each user runs
 `aura-theme-generator setup` once.
 
+**First-time questions.** The first `setup` asks three things, each with a default you take by
+pressing Enter:
+
+1. **AI features:** none (photos only, the default), a cloud model with your own API key
+   (Anthropic, Google or OpenAI; the key goes into your KDE wallet, never a file), or a local
+   model through [Ollama](https://ollama.com).
+2. **First theme:** a few words for what your wallpapers should show.
+3. **Panel:** whether to add the widget to your panel.
+
+Later runs of `setup` (which is also how an update is applied) keep your choices;
+`aura-theme-generator setup --ask` asks again. For scripts, answer on the command line instead:
+
+```bash
+aura-theme-generator setup --yes                       # no questions, safe defaults
+aura-theme-generator setup --ai cloud --provider gemini --theme "misty forests"
+aura-theme-generator setup --ai local --no-panel
+```
+
+**What gets downloaded.** The installer fetches Aura's Python libraries and nothing else. It does
+not install system programs: if you choose a local model and Ollama is missing, setup prints the
+command for your distribution and carries on without AI. The one large download it can start is
+the Ollama model (`qwen3.5:9b`, 6.6 GB), and only after you say yes. Drawing wallpapers on your
+own graphics card is a separate, manual step (`scripts/setup-local-model.sh`, NVIDIA only for now).
+
 `aura-theme-generator doctor` checks what your computer has and what is missing. Aura works
 without any API keys; adding them is optional (see below).
 
