@@ -52,7 +52,34 @@ theme. A text-only model works for chat and picks; the photo check is skipped fo
 not install system programs: if you choose a local model and Ollama is missing, setup prints the
 command for your distribution and carries on without AI. The one large download it can start is
 the Ollama model (`qwen3.5:9b`, 6.6 GB), and only after you say yes. Drawing wallpapers on your
-own graphics card is a separate, manual step (`scripts/setup-local-model.sh`, NVIDIA only for now).
+own graphics card is a separate step with its own command, described next.
+
+**Drawing wallpapers on your own graphics card (optional).**
+
+```bash
+aura-theme-generator local-ai            # your graphics cards, and what is installed
+aura-theme-generator local-ai install    # asks, then downloads the drawing program and a model
+```
+
+`install` fetches a ready-made `sd-cli` from [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s
+own releases (one pinned release, checked against its SHA-256) and the Z-Image Turbo model
+(7.9 GB), into Aura's data folder. Nothing needs root.
+
+| Graphics card | Build | State |
+|---|---|---|
+| NVIDIA | CUDA, built by hand | What Aura was developed on (RTX 5070 Laptop, 8 GB). The timings below are from it. |
+| AMD, Intel, NVIDIA | Vulkan (40.7 MB), the default | **Not yet run on a real card.** The build installs, starts and accepts Aura's options on a clean Arch system. |
+| AMD with ROCm 10.1 | ROCm (`--backend rocm`, 129 MB) | Not tried. |
+| NVIDIA | CUDA 12 from upstream (`--backend cuda`, 1.1 GB) | Not tried. |
+| none | Processor only (`--backend cpu`) | Not tried; expect many minutes a wallpaper. |
+
+The Vulkan build needs your card's Vulkan driver (on Arch: `vulkan-radeon`, `vulkan-intel` or
+`nvidia-utils`, plus `vulkan-icd-loader`); `install` says so when one is missing. On a computer
+with two cards, `aura-theme-generator local-ai devices` lists what `sd-cli` can draw on and
+`local-ai use DEVICE` picks one. Aura only draws while the computer is plugged in and idle, and
+"idle" includes the graphics card: NVIDIA is asked through `nvidia-smi`, AMD through the driver's
+`gpu_busy_percent`, Intel through the kernel's per-program counters. If you try an AMD or Intel
+card, a report of how it went is very welcome.
 
 `aura-theme-generator doctor` checks what your computer has and what is missing. Aura works
 without any API keys; adding them is optional (see below).
@@ -127,9 +154,11 @@ When "Mix in AI-generated wallpapers" is on, Aura tries each image generator in 
      interiors, festive), and the other model still gets an occasional turn (Thompson sampling,
      `aura/model_chooser.py`). If the chosen model does not fit in the RAM free right now, the other one
      draws. Configure shows how many each drew and how they were voted on; the log says why each was picked.
-   `scripts/setup-local-model.sh <key>` downloads and checksums a model into `~/.local/share/aura/local-model/`
-   (`bin/sd-cli` is built with CUDA, see the script). A heavy model that is not downloaded falls back to
-   Z-Image Turbo.
+   `aura-theme-generator local-ai install --model <key>` downloads and checksums a model (and the drawing
+   program, if there is none yet) into the `local-model` folder of Aura's data folder; see Install above for
+   which graphics cards that covers. It runs `scripts/setup-local-model.sh`, which also works by hand. The
+   timings above are for a hand-built CUDA `sd-cli`; other builds are untimed and get three to ten times as
+   long before a render is given up on. A heavy model that is not downloaded falls back to Z-Image Turbo.
 A generator that hits its quota is skipped until its cooldown ends (Cloudflare: until its daily reset).
 
 **How much AI:** `ai_wallpaper_ratio` (Configure → General → "At most", or `aura ai ratio 25`) is the most

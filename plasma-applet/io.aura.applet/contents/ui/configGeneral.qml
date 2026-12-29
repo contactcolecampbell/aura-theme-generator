@@ -647,8 +647,12 @@ KCM.SimpleKCM {
                 // The command that fetches the drawing program and models, from the service.
                 const install = s.local_install_command || "aura-theme-generator local-ai install";
                 if (!s.local_installed && !(s.local_models || []).some(m => m.installed)) {
-                    return "Nothing is installed for drawing on this computer yet. In a terminal, run: "
-                           + install + " (works with AMD, Intel and NVIDIA graphics cards).";
+                    // local_backend is only set once the drawing program itself is there.
+                    return (s.local_backend
+                            ? "The drawing program is installed, but no model is downloaded yet."
+                            : "Nothing is installed for drawing on this computer yet.")
+                           + " In a terminal, run: " + install
+                           + " (for AMD, Intel and NVIDIA graphics cards).";
                 }
                 if (auto && !chosen.installed) {
                     return "Neither heavier model is downloaded yet (" + install
