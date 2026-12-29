@@ -18,13 +18,15 @@ from typing import Any
 
 from dbus_fast.aio import MessageBus
 
+from aura.paths import session_bus_address
+
 DBUS_NAME = "io.aura.Daemon"
 DBUS_PATH = "/io/aura/Daemon"
 DBUS_IFACE = "io.aura.Daemon"
 
 
 async def _call_daemon(method_name: str, *args: Any) -> Any:
-    bus = await MessageBus().connect()
+    bus = await MessageBus(bus_address=session_bus_address()).connect()
     try:
         intro = await bus.introspect(DBUS_NAME, DBUS_PATH)
         obj = bus.get_proxy_object(DBUS_NAME, DBUS_PATH, intro)
@@ -791,7 +793,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(_run())
     except Exception as exc:
-        print(f"Could not reach the Aura daemon ({DBUS_NAME}): {exc}", file=sys.stderr)
+        reason = str(exc) or type(exc).__name__
+        print(f"Could not reach the Aura daemon ({DBUS_NAME}): {reason}", file=sys.stderr)
         print(
             f"If Aura is not set up yet, run `{PROGRAM_NAME} setup`; "
             "otherwise check `systemctl --user status aura-theme-generator`.",

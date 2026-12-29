@@ -273,7 +273,7 @@ class AuraDBusInterface(ServiceInterface):
 
     @method()
     async def SetApiKey(self, provider: "s", key: "s") -> "s":
-        ok = self._daemon.secrets.set_key(str(provider), str(key))
+        ok = await asyncio.to_thread(self._daemon.secrets.set_key, str(provider), str(key))
         self._daemon._clear_ai_error_state()
         self._daemon.emit_state_changed()
         return json.dumps(
@@ -1126,8 +1126,8 @@ class AuraDaemon:
 
         async def handle_key(request: web.Request) -> web.Response:
             data = await request.json()
-            ok = self.secrets.set_key(
-                str(data.get("provider", "")), str(data.get("key", ""))
+            ok = await asyncio.to_thread(
+                self.secrets.set_key, str(data.get("provider", "")), str(data.get("key", ""))
             )
             self._clear_ai_error_state()
             self.emit_state_changed()

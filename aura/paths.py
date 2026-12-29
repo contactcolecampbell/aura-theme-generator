@@ -20,6 +20,20 @@ def app_dir_name(xdg_data: Path) -> str:
     return APP_DIR_NAME
 
 
+def session_bus_address() -> str | None:
+    """Address of the user's D-Bus session bus when the environment does not name it.
+
+    A terminal inside the desktop has DBUS_SESSION_BUS_ADDRESS; an SSH login or a bare
+    service may not, but systemd keeps the bus at `$XDG_RUNTIME_DIR/bus`. None means "use the
+    default" (the variable is set, or no bus was found).
+    """
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return None
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    bus = Path(runtime_dir) / "bus"
+    return f"unix:path={bus}" if bus.exists() else None
+
+
 def share_dir() -> Path:
     """Folder holding `assets/`, `plasma-applet/` and `plasma-plugin/`.
 

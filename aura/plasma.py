@@ -34,7 +34,7 @@ from aura.palette import (
     write_gtk4_accent_css,
     write_konsole_scheme,
 )
-from aura.paths import AuraPaths, get_paths
+from aura.paths import AuraPaths, get_paths, session_bus_address
 
 LOG = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ async def _plasmashell_eval(script: str) -> str:
     """Execute a PlasmaShell desktop script over session D-Bus."""
     from dbus_fast.aio import MessageBus
 
-    bus = await MessageBus().connect()
+    bus = await MessageBus(bus_address=session_bus_address()).connect()
     try:
         intro = await bus.introspect("org.kde.plasmashell", "/PlasmaShell")
         obj = bus.get_proxy_object("org.kde.plasmashell", "/PlasmaShell", intro)

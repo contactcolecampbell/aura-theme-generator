@@ -170,6 +170,10 @@ def doctor_checks(
         )
     else:
         session = (env.get("XDG_SESSION_TYPE") or "").lower()
+        if session not in ("wayland", "x11") and runtime_dir:
+            # An SSH login says "tty"; the desktop it is setting up may still be Wayland.
+            if any(Path(runtime_dir).glob("wayland-*")):
+                session = "wayland"
         if session == "wayland":
             checks.append(Check("ok", "Desktop session", "Wayland"))
         else:
