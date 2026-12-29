@@ -68,6 +68,7 @@ from aura.theme_card import card_inputs, write_theme_card
 from aura.imaging import ImageFeatures, analyze_image, features_from_dict
 from aura.intelligence import (
     apply_steer_deterministic,
+    build_broader_queries,
     build_deterministic_queries,
     classify_feedback_scope,
     classify_feedback_scope_llm,
@@ -3378,30 +3379,67 @@ class AuraDaemon:
                 self.db.bump_search_page(theme["id"], solar_phase, max_page=8)
 
                 # Skip candidates already downloaded/queued/shown for same source+id
-                for cand in candidates:
-                    existing_wp = self.db.get_wallpaper_by_external(cand.source, cand.external_id)
-                    if existing_wp is not None:
-                        if existing_wp["status"] == "banned":
+                taken: set[tuple[str, str]] = set()
+
+                def take_fresh(found: list[Candidate]) -> None:
+                    for cand in found:
+                        key = (cand.source, cand.external_id)
+                        if key in taken:
                             continue
-                        if exclude_seen and (
-                            existing_wp["show_count"] > 0 or existing_wp["status"] != "queued"
-                        ):
-                            continue
-                        if (
-                            existing_wp["status"] == "queued"
-                            and self._resolve_wallpaper_file(existing_wp)
-                        ):
-                            if luma_matches_solar(
-                                existing_wp.get("mean_luma"),
-                                (existing_wp.get("palette") or {}).get("p90_luma"),
-                                solar_phase,
-                                effective_is_dark,
+                        taken.add(key)
+                        existing_wp = self.db.get_wallpaper_by_external(
+                            cand.source, cand.external_id
+                        )
+                        if existing_wp is not None:
+                            if existing_wp["status"] == "banned":
+                                continue
+                            if exclude_seen and (
+                                existing_wp["show_count"] > 0 or existing_wp["status"] != "queued"
                             ):
-                                self.db.link_wallpaper_theme(
-                                    existing_wp["id"], theme["id"], solar_phase, 1.0
-                                )
-                            continue
-                    fresh_cands.append(cand)
+                                continue
+                            if (
+                                existing_wp["status"] == "queued"
+                                and self._resolve_wallpaper_file(existing_wp)
+                            ):
+                                if luma_matches_solar(
+                                    existing_wp.get("mean_luma"),
+                                    (existing_wp.get("palette") or {}).get("p90_luma"),
+                                    solar_phase,
+                                    effective_is_dark,
+                                ):
+                                    self.db.link_wallpaper_theme(
+                                        existing_wp["id"], theme["id"], solar_phase, 1.0
+                                    )
+                                continue
+                        fresh_cands.append(cand)
+
+                take_fresh(candidates)
+                if len(fresh_cands) < needed:
+                    # The free sources match every word: "alpine mountains night" can find one
+                    # photo where "mountains night" finds dozens. Ask more broadly, but only when
+                    # the theme's own queries came back too thin to fill the pool.
+                    broader = build_broader_queries(theme["prompt"], phase_suffix, tried=queries)
+                    if broader:
+                        LOG.info(
+                            "Only %d new photo(s) for %s at %s; also searching %s",
+                            len(fresh_cands),
+                            theme.get("name") or theme.get("slug") or "the theme",
+                            solar_phase,
+                            ", ".join(repr(q) for q in broader),
+                        )
+                        for broader_page in dict.fromkeys((page, 1)):
+                            found = await self.providers.search_all(
+                                self.session,
+                                broader,
+                                solar_phase=solar_phase,
+                                db=self.db,
+                                exclude_seen=exclude_seen,
+                                page=broader_page,
+                                limit_per_provider=12,
+                            )
+                            if found:
+                                take_fresh(found)
+                                break
 
                 # Pre-score via thumbnail analysis (fast & catches pHash bans/dupes & day/night mismatch before full download)
                 scored_cands: list[tuple[float, Candidate]] = []

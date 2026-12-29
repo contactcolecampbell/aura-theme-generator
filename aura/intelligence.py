@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 import aiohttp
@@ -164,6 +165,27 @@ def build_deterministic_queries(
                 deduped.append(qn)
         queries[phase_key] = deduped[:6] or [core]
     return queries
+
+
+def build_broader_queries(
+    prompt: str, phase_suffix: str = "", tried: Iterable[str] = ()
+) -> list[str]:
+    """Single-subject queries for when a theme's own queries find too few photos.
+
+    The free photo sources match every word, so "alpine mountains night" can return one photo where
+    "mountains night" returns dozens. The last word comes first: in a two-word theme it is usually
+    the subject ("alpine mountains", "misty forests"). Queries already tried are left out, so a
+    one-word theme has nothing broader to offer.
+    """
+    clean = sanitize_search_query(prompt, max_words=3)
+    terms = [t for t in extract_keywords(clean, limit=3) if t not in _META_QUERY_WORDS]
+    done = {str(q).strip().lower() for q in tried}
+    out: list[str] = []
+    for term in reversed(terms):
+        query = f"{term} {phase_suffix}".strip()
+        if query.lower() not in done and query not in out:
+            out.append(query)
+    return out
 
 
 def build_discover_queries(
