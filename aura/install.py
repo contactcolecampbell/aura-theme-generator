@@ -114,14 +114,22 @@ def qdbus_name(which: Which | None = None) -> str | None:
 
 
 def plasma_version(run: Runner = run_command) -> tuple[int, ...] | None:
-    """(6, 8, 4) from `plasmashell --version`, None when Plasma is not installed."""
-    rc, out, _ = run(["plasmashell", "--version"])
-    if rc != 0:
-        return None
-    for word in out.split():
-        parts = word.split(".")
-        if parts[0].isdigit():
-            return tuple(int(p) for p in parts if p.isdigit())
+    """(6, 8, 4) from `plasmashell --version`, None when it could not be read.
+
+    plasmashell is a graphical program: without a display (an SSH login) it only answers when
+    told to run offscreen, so that is tried second.
+    """
+    for argv in (
+        ["plasmashell", "--version"],
+        ["env", "QT_QPA_PLATFORM=offscreen", "plasmashell", "--version"],
+    ):
+        rc, out, _ = run(argv)
+        if rc != 0:
+            continue
+        for word in out.split():
+            parts = word.split(".")
+            if parts[0].isdigit():
+                return tuple(int(p) for p in parts if p.isdigit())
     return None
 
 
@@ -144,10 +152,14 @@ def doctor_checks(
             Check("fail", "User", "Run this as your own user, not as root or with sudo.")
         )
 
-    version = plasma_version(run)
-    if version is None:
+    version = plasma_version(run) if which("plasmashell") else None
+    if not which("plasmashell"):
         checks.append(
             Check("fail", "KDE Plasma", "plasmashell was not found. Aura needs KDE Plasma 6.")
+        )
+    elif version is None:
+        checks.append(
+            Check("warn", "KDE Plasma", "found, but its version could not be read. Aura needs Plasma 6.")
         )
     elif version[0] < 6:
         found = ".".join(str(n) for n in version)

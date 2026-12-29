@@ -16,8 +16,8 @@ from aura.paths import APP_DIR_NAME, LEGACY_DIR_NAME, app_dir_name, get_paths, s
 
 PLASMA_6 = (0, "plasmashell 6.8.4", "")
 ALL_TOOLS = {
-    "kpackagetool6", "plasma-apply-colorscheme", "kreadconfig6", "systemctl", "qdbus6",
-    "kscreen-doctor", "pw-record",
+    "plasmashell", "kpackagetool6", "plasma-apply-colorscheme", "kreadconfig6", "systemctl",
+    "qdbus6", "kscreen-doctor", "pw-record",
 }
 
 
@@ -124,8 +124,25 @@ class Doctor(HomeCase):
     def test_plasma_5_or_missing_fails(self) -> None:
         old = FakeRunner({("plasmashell", "--version"): (0, "plasmashell 5.27.11", "")})
         self.assertEqual(self.failures(run=old), ["KDE Plasma"])
-        none = FakeRunner({("plasmashell", "--version"): (127, "", "not found")})
-        self.assertEqual(self.failures(run=none), ["KDE Plasma"])
+        self.assertEqual(self.failures(which=which_from(ALL_TOOLS - {"plasmashell"})), ["KDE Plasma"])
+
+    def test_plasma_version_is_read_offscreen_when_there_is_no_display(self) -> None:
+        # over SSH `plasmashell --version` fails for want of a display
+        ssh = FakeRunner({
+            ("plasmashell", "--version"): (1, "", "could not connect to display"),
+            ("env", "QT_QPA_PLATFORM=offscreen", "plasmashell"): (0, "plasmashell 6.8.4", ""),
+        })
+        self.assertEqual([c for c in self.checks(run=ssh) if c.level != "ok"], [])
+        self.assertEqual(install.plasma_version(ssh), (6, 8, 4))
+
+    def test_unreadable_plasma_version_only_warns(self) -> None:
+        broken = FakeRunner({
+            ("plasmashell", "--version"): (1, "", ""),
+            ("env", "QT_QPA_PLATFORM=offscreen", "plasmashell"): (1, "", ""),
+        })
+        checks = self.checks(run=broken)
+        self.assertEqual([c.name for c in checks if c.level == "fail"], [])
+        self.assertEqual([c.name for c in checks if c.level == "warn"], ["KDE Plasma"])
 
     def test_no_desktop_session_fails(self) -> None:
         env = {k: v for k, v in self.env.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
@@ -198,7 +215,7 @@ class Setup(HomeCase):
         self.assertEqual(runner.ran("kpackagetool6"), [])
 
     def test_failed_check_changes_nothing(self) -> None:
-        runner = FakeRunner({("plasmashell", "--version"): (127, "", "not found")})
+        runner = FakeRunner({("plasmashell", "--version"): (0, "plasmashell 5.27.11", "")})
         code, runner = self.run_setup(runner)
         self.assertEqual(code, 1)
         self.assertEqual(runner.ran("kpackagetool6"), [])
