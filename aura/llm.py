@@ -275,7 +275,9 @@ class LLMClient:
                     return parsed, provider
                 LOG.warning("LLM %s (%s) returned non-JSON payload; trying fallback", provider, model)
             except Exception as exc:
-                LOG.warning("LLM %s (%s) request failed (%s); trying fallback", provider, model, exc)
+                # A timeout has no message of its own: name it rather than log "()".
+                reason = str(exc) or type(exc).__name__
+                LOG.warning("LLM %s (%s) request failed (%s); trying fallback", provider, model, reason)
 
         return None, "none"
 
