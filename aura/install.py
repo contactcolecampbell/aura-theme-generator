@@ -113,6 +113,18 @@ def qdbus_name(which: Which | None = None) -> str | None:
     return None
 
 
+# Where distributions keep Qt 6's QML modules (Arch, Fedora/openSUSE, Debian/Ubuntu multiarch).
+QML_DIR_PATTERNS = ("usr/lib/qt6/qml", "usr/lib64/qt6/qml", "usr/lib/*/qt6/qml")
+
+
+def qml_module_installed(module: str, root: Path = Path("/")) -> bool | None:
+    """True/False when Qt's QML folder was found, None when it was not (nothing to say)."""
+    qml_dirs = [d for pattern in QML_DIR_PATTERNS for d in root.glob(pattern) if d.is_dir()]
+    if not qml_dirs:
+        return None
+    return any((d / module / "qmldir").exists() for d in qml_dirs)
+
+
 def plasma_version(run: Runner = run_command) -> tuple[int, ...] | None:
     """(6, 8, 4) from `plasmashell --version`, None when it could not be read.
 
@@ -140,6 +152,7 @@ def doctor_checks(
     which: Which | None = None,
     is_root: bool | None = None,
     loc: Locations | None = None,
+    root: Path = Path("/"),
 ) -> list[Check]:
     """Everything `setup` relies on, checked without changing anything."""
     which = which or shutil.which
@@ -210,6 +223,18 @@ def doctor_checks(
             checks.append(
                 Check("fail", tool, f"not found (usually in the {package_hint} package).")
             )
+
+    # The widget talks to the daemon over a WebSocket; without the module it does not load.
+    if qml_module_installed("QtWebSockets", root) is False:
+        checks.append(
+            Check(
+                "fail",
+                "Qt WebSockets",
+                "the QML module is missing; the widget cannot load without it. Install "
+                "qt6-websockets (Arch), qt6-qtwebsockets (Fedora) or "
+                "qml6-module-qtwebsockets (Debian, Ubuntu).",
+            )
+        )
 
     if qdbus_name(which):
         checks.append(Check("ok", "qdbus", qdbus_name(which) or ""))

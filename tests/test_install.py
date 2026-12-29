@@ -111,7 +111,10 @@ class FolderNames(HomeCase):
 
 class Doctor(HomeCase):
     def checks(self, **kwargs):
-        defaults = dict(run=FakeRunner(), env=self.env, which=which_from(ALL_TOOLS), is_root=False)
+        defaults = dict(
+            run=FakeRunner(), env=self.env, which=which_from(ALL_TOOLS), is_root=False,
+            root=self.home / "root",
+        )
         return install.doctor_checks(**{**defaults, **kwargs})
 
     def failures(self, **kwargs) -> list[str]:
@@ -164,6 +167,16 @@ class Doctor(HomeCase):
     def test_fedora_qdbus_name_counts(self) -> None:
         tools = (ALL_TOOLS - {"qdbus6"}) | {"qdbus-qt6"}
         self.assertEqual(install.qdbus_name(which_from(tools)), "qdbus-qt6")
+
+    def test_missing_websockets_module_fails_only_when_qt_was_found(self) -> None:
+        root = self.home / "root"
+        self.assertEqual(self.failures(root=root), [])  # no Qt folder found: nothing to say
+        (root / "usr/lib/x86_64-linux-gnu/qt6/qml/QtQuick").mkdir(parents=True)
+        self.assertEqual(self.failures(root=root), ["Qt WebSockets"])
+        module = root / "usr/lib/x86_64-linux-gnu/qt6/qml/QtWebSockets"
+        module.mkdir()
+        (module / "qmldir").write_text("module QtWebSockets\n")
+        self.assertEqual(self.failures(root=root), [])
 
     def test_missing_required_tool_fails(self) -> None:
         self.assertEqual(
