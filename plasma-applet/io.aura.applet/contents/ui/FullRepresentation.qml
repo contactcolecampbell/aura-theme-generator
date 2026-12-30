@@ -837,7 +837,19 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents3.Label {
                     Layout.fillWidth: true
-                    text: (rep.activeThemeObj && rep.activeThemeObj.description) ? rep.activeThemeObj.description : "Aura is writing a description…"
+                    text: {
+                        const t = rep.activeThemeObj;
+                        if (t && t.description) {
+                            return t.description;
+                        }
+                        // Descriptions are written by the AI model. Without one nothing is being
+                        // written, so say what the theme searches for instead of a promise.
+                        const llm = rep.plasmoidRoot.llmStatus || ({});
+                        if (String(llm.active_provider || "") === "none") {
+                            return (t && t.prompt) ? "Looking for: " + t.prompt : "";
+                        }
+                        return "Aura is writing a description…";
+                    }
                     font.pointSize: rep.metaPt
                     opacity: (rep.activeThemeObj && rep.activeThemeObj.description) ? 0.8 : 0.55
                     wrapMode: Text.WordWrap
