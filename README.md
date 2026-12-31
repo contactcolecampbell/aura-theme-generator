@@ -6,6 +6,8 @@ Aura is a lightweight KDE Plasma 6 (Wayland) wallpaper & adaptive color engine w
 
 **New here?** [Getting started with Aura](docs/tutorial.md) walks through installing it and using the widget, with screenshots.
 
+**Installing with an AI assistant?** Point it at [AGENTS.md](AGENTS.md), which tells it what to ask you first and how to install without a terminal.
+
 ## Install
 
 Aura needs **KDE Plasma 6** (built and tested on Wayland) and Python 3.12 or newer. Nothing needs root.
