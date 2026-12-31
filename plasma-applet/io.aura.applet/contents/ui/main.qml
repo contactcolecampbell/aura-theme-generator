@@ -24,6 +24,9 @@ PlasmoidItem {
     property bool busy: false
     property bool chatBusy: false
     property string activeTab: "chat"  // "chat" | "saved" | "controls" | "settings"
+    // Chat needs an AI model, so a photos-only setup opens on Controls instead. Decided once,
+    // when the AI status first arrives, and never after the person has picked a tab themselves.
+    property bool _startTabSettled: false
     property string statusNotice: ""
     property string _lastChatThemeSlug: ""
     property int _lastFavCount: -1
@@ -443,7 +446,22 @@ PlasmoidItem {
         });
     }
 
+    onLlmStatusChanged: {
+        if (_startTabSettled) {
+            return;
+        }
+        const provider = String((llmStatus || {}).active_provider || "");
+        if (!provider) {
+            return;  // not known yet
+        }
+        _startTabSettled = true;
+        if (provider === "none" && activeTab === "chat") {
+            activeTab = "controls";
+        }
+    }
+
     onActiveTabChanged: {
+        _startTabSettled = true;
         if (activeTab === "chat") {
             fetchChat();
         } else if (activeTab === "saved") {
