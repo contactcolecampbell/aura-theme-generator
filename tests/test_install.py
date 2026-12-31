@@ -208,6 +208,19 @@ class Setup(HomeCase):
         )
         self.assertIn("added to your panel", self.text())
 
+    def test_closing_lines_say_where_to_look_next(self) -> None:
+        self.run_setup()
+        self.assertIn("click the Aura icon on your panel", self.text())
+        self.assertIn(install.GUIDE_URL, self.text())
+
+    def test_closing_lines_do_not_name_a_panel_icon_that_is_not_there(self) -> None:
+        self.run_setup(script=lambda s: "error: no panel", add_to_panel=True)
+        self.assertNotIn("click the Aura icon", self.text())
+        self.out.clear()
+        self.run_setup(add_to_panel=False)
+        self.assertNotIn("click the Aura icon", self.text())
+        self.assertIn(install.GUIDE_URL, self.text())
+
     def test_second_setup_updates_instead_of_failing(self) -> None:
         for d in (self.loc.applet_dir, self.loc.wallpaper_dir):
             d.mkdir(parents=True)

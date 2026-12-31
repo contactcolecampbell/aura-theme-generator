@@ -27,6 +27,8 @@ APPLET_ID = "io.aura.applet"
 WALLPAPER_ID = "io.aura.fade"
 ICON_FILE = "aura-symbolic.svg"
 SERVICE_NAME = "aura-theme-generator.service"
+# The getting-started guide, named in setup's closing lines.
+GUIDE_URL = "https://github.com/contactcolecampbell/aura-theme-generator/blob/main/docs/tutorial.md"
 # The hand-installed service on machines set up before there was a `setup` command.
 LEGACY_SERVICE_NAME = "aurad.service"
 COLOR_SCHEME_FILES = ("AuraDynamicA.colors", "AuraDynamicB.colors")
@@ -493,11 +495,13 @@ def setup(
         return 1
 
     manual_panel = "right-click the panel, choose Add Widgets… and pick Aura Wallpaper"
+    on_panel = False
     if add_to_panel:
         try:
             result = script(PANEL_ADD_SCRIPT)
         except Exception as exc:  # Plasma not reachable; the widget can still be added by hand
             result = f"error: {exc}"
+        on_panel = result in ("added", "present")
         if result == "added":
             out("Panel: the Aura Wallpaper widget was added to your panel")
         elif result == "present":
@@ -511,6 +515,9 @@ def setup(
         out("The widget was updated: log out and back in to load its new version.")
     out("")
     out("Aura is set up. The first wallpaper arrives within a minute or two.")
+    if on_panel:
+        out("  Open it:    click the Aura icon on your panel")
+    out(f"  Guide:      {GUIDE_URL}")
     out(f"  Status:     {APP_COMMAND} status")
     out("  API keys:   optional; right-click the widget → Configure → API Keys")
     out(f"  Local AI:   optional; draw wallpapers on your own graphics card: {APP_COMMAND} local-ai install")
